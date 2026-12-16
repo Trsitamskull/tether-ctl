@@ -1,5 +1,6 @@
-# Configuración de ejemplo para tetherctl v0.3.0 (tether.toml)
+# Configuración de ejemplo para tetherctl v0.3.1 (tether.toml)
 # Todas las rutas con ~ se expanden al directorio HOME en Linux y Windows.
+# En servicios SYSTEM de Windows usa rutas absolutas (ej. C:\tetherctl\keys\id_ed25519).
 # NUNCA guardes contraseñas, tokens ni API keys aquí. Usa variables TETHER_* o el keyring del SO.
 
 [cloud]
@@ -11,20 +12,21 @@ default_os = "ubuntu-24.04"
 ssh_key_path = "~/.ssh/id_ed25519.pub"
 # hourly_rate_usd = 0.007
 
-# Agente de control local (corre en el endpoint interno y abre canal -R hacia el VPS)
+# Agente de control local (corre en el endpoint interno y abre canal -R hacia el VPS en 127.0.0.1:9010)
 [agent]
 listen = "127.0.0.1:9010"
 control_port = 9010
 token_env = "TETHER_AGENT_TOKEN"
-ssh_host = "auto"                # o hostname/IP del VPS (ej. mi-equipo.duckdns.org)
-ssh_port = 22
+ssh_host = "auto"                # o IP/dominio del VPS (ej. 203.0.113.10 o mi-equipo.duckdns.org)
+ssh_port = 8080
 ssh_user = "root"
 identity_file = "~/.ssh/id_ed25519"
-profiles = ["lab-http", "lab-ethernet"]
+profiles = ["lab-reverse", "lab-ethernet"]
 allow_remote_destroy = false
 name = "endpoint-c"
 
-# Registro de endpoints remotos accesibles desde Fedora/externo vía `tetherctl remote --endpoint <nombre> ...`
+# Registro de endpoints remotos en el equipo controlador (Linux o Windows)
+# Se usa con `tetherctl remote --endpoint endpoint-c <status|start|stop|health|logs|report>`
 [endpoints.endpoint-c]
 vps_host = "203.0.113.10"
 vps_port = 8080
@@ -33,7 +35,8 @@ identity_file = "~/.ssh/id_ed25519"
 control_port = 9010
 token_env = "TETHER_AGENT_TOKEN"
 
-# Perfil efímero con fallback de puertos, jitter en keepalive, tope duro de costo y control remoto
+# Perfil local (-L) en el equipo controlador:
+# Trae a 127.0.0.1:8080 del controlador lo que el endpoint interno expuso en 127.0.0.1:9000 del VPS.
 [profiles.lab-http]
 mode = "local"
 ssh_host = "auto"
@@ -63,9 +66,12 @@ ssh_port = 8080
 tunnel_ports = [8080, 443]
 ssh_user = "root"
 identity_file = "~/.ssh/id_ed25519"
-local_bind = "127.0.0.1:8080"
+# En mode = "reverse":
+# - local_bind  = servicio/host alcanzable DESDE el endpoint interno (puede ser otra IP de su red LAN)
+# - remote_bind = socket loopback en el VPS donde escuchará el forward inverso
+local_bind = "198.51.100.20:80"
 remote_bind = "127.0.0.1:9000"
-health_url = "http://127.0.0.1:8080/login.php"
+health_url = "http://198.51.100.20/login.php"
 check_interval_secs = 20
 max_failures = 3
 keepalive_jitter_secs = 3
@@ -75,15 +81,64 @@ label_prefix = "tether"
 duckdns_domain = "mi-equipo"
 remote_agent = "endpoint-c"
 
-# Perfil directo sin aprovisionamiento cloud (host estático RFC 5737)
+# Perfil reverse directo a destino interno no-local (ejemplo RFC 5737)
 [profiles.lab-reverse]
 mode = "reverse"
 ssh_host = "203.0.113.10"
-ssh_port = 22
-ssh_user = "audit"
+ssh_port = 8080
+ssh_user = "root"
 identity_file = "~/.ssh/id_ed25519"
-local_bind = "127.0.0.1:8000"
-remote_bind = "127.0.0.1:18000"
-health_url = "http://127.0.0.1:8000/healthz"
+local_bind = "198.51.100.20:80"
+remote_bind = "127.0.0.1:9000"
+health_url = "http://198.51.100.20/login.php"
 check_interval_secs = 20
 max_failures = 3
+
+# ==============================================================================
+# PLANTILLAS COMENTADAS PARA LAS 4 COMBINACIONES (COPIAR AL USO REAL)
+# ==============================================================================
+#
+# --- A) Endpoint Interno Windows (paths absolutos para servicio Task Scheduler S4U) ---
+# [agent]
+# listen = "127.0.0.1:9010"
+# control_port = 9010
+# token_env = "TETHER_AGENT_TOKEN"
+# ssh_host = "<VPS_IP>"
+# ssh_port = 8080
+# ssh_user = "root"
+# identity_file = "C:\\tetherctl\\keys\\id_ed25519"
+# known_hosts_file = "C:\\tetherctl\\known_hosts"
+# profiles = ["target-rev"]
+# allow_remote_destroy = false
+#
+# [profiles.target-rev]
+# mode = "reverse"
+# ssh_host = "<VPS_IP>"
+# ssh_port = 8080
+# ssh_user = "root"
+# identity_file = "C:\\tetherctl\\keys\\id_ed25519"
+# known_hosts_file = "C:\\tetherctl\\known_hosts"
+# local_bind = "<INTERNAL_TARGET_IP>:80"
+# remote_bind = "127.0.0.1:9000"
+# health_url = "http://<INTERNAL_TARGET_IP>/login.php"
+# cloud_ttl_hours = 0
+#
+# --- B) Equipo Controlador Externo (Linux o Windows) ---
+# [endpoints.endpoint-c]
+# vps_host = "<VPS_IP>"
+# vps_port = 8080
+# vps_user = "root"
+# identity_file = "~/.ssh/id_ed25519"      # o C:\tetherctl\keys\id_ed25519 en Windows
+# control_port = 9010
+# token_env = "TETHER_AGENT_TOKEN"
+#
+# [profiles.jump-local]
+# mode = "local"
+# ssh_host = "<VPS_IP>"
+# ssh_port = 8080
+# ssh_user = "root"
+# identity_file = "~/.ssh/id_ed25519"
+# local_bind = "127.0.0.1:8080"
+# remote_bind = "127.0.0.1:9000"
+# health_url = "http://127.0.0.1:8080/login.php"
+# remote_agent = "endpoint-c"

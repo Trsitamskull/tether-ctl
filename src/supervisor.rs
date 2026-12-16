@@ -1214,6 +1214,27 @@ pub async fn run_doctor(
         }
     }
 
+    if profile.mode == TunnelMode::Reverse {
+        match check_tcp_port(&profile.local_bind, Duration::from_secs(3)).await {
+            Ok(()) => checks.push(DoctorCheck {
+                name: "reverse_target".to_string(),
+                status: CheckStatus::Pass,
+                detail: format!(
+                    "Destino interno {} alcanzable por TCP desde este equipo",
+                    profile.local_bind
+                ),
+            }),
+            Err(err) => checks.push(DoctorCheck {
+                name: "reverse_target".to_string(),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "Destino interno {} no responde en TCP desde este equipo: {err}",
+                    profile.local_bind
+                ),
+            }),
+        }
+    }
+
     let health_url = profile.effective_health_url();
     let health = check_health(&health_url, Duration::from_secs(3)).await;
     if health.reachable {
@@ -1675,5 +1696,55 @@ mod tests {
         assert!(matches!(res, Err(russh::keys::Error::KeyChanged { .. })));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn doctor_checks_reverse_target_reachability() {
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+
+        let mut cfg = Config {
+            cloud: None,
+            agent: None,
+            endpoints: Default::default(),
+            remote_endpoints: Default::default(),
+            profiles: Default::default(),
+        };
+        cfg.profiles.insert(
+            "rev".to_string(),
+            ProfileConfig {
+                mode: TunnelMode::Reverse,
+                ssh_host: "127.0.0.1".to_string(),
+                ssh_port: 1,
+                tunnel_port: None,
+                tunnel_ports: vec![],
+                ssh_user: "root".to_string(),
+                identity_file: None,
+                local_bind: target_addr.to_string(),
+                remote_bind: "127.0.0.1:9000".to_string(),
+                health_url: Some(format!("http://{target_addr}/")),
+                check_interval_secs: 20,
+                max_failures: 3,
+                backend: SshBackend::Russh,
+                known_hosts_file: None,
+                cloud_ttl_hours: 0,
+                auto_destroy_on_stop: false,
+                label_prefix: "tether".to_string(),
+                cloud_region: None,
+                cloud_plan: None,
+                cloud_os: None,
+                duckdns_domain: None,
+                remote_agent: None,
+                max_cost_usd: None,
+                keepalive_jitter_secs: 0,
+                proxy_command: None,
+            },
+        );
+
+        let rep = run_doctor(Path::new("tether.toml"), &cfg, "rev").await;
+        assert!(rep
+            .checks
+            .iter()
+            .any(|c| c.name == "reverse_target" && c.status == CheckStatus::Pass));
     }
 }

@@ -32,8 +32,8 @@ use tui_popup::Popup;
 use crate::agent::{AgentRuntimeState, AgentStateStore};
 use crate::cloud::{
     BILLING_WARNING, CloudInstanceState, CloudStateStore, build_vultr_provider,
-    cloud_create_with_provider, cloud_destroy_with_provider, cloud_reap_with_provider,
-    cloud_recreate_with_provider, cloud_update_dns, session_start,
+    cfg_control_ports_for_profile, cloud_create_with_provider, cloud_destroy_with_provider,
+    cloud_reap_with_provider, cloud_recreate_with_provider, cloud_update_dns, session_start,
 };
 use crate::config::{Config, ProfileConfig, SshBackend, TunnelMode};
 use crate::health::{check_health, sanitize_text};
@@ -551,7 +551,11 @@ pub async fn run_tui(
         app.push_app_log("Sin perfiles previos: completa el asistente para crear tu primer perfil.");
     } else {
         app.push_app_log(
-            "TUI v0.3.0 lista. ':' paleta de comandos | '?' ayuda | 'n' nuevo | 'D' doctor.",
+            concat!(
+                "TUI v",
+                env!("CARGO_PKG_VERSION"),
+                " lista. ':' paleta de comandos | '?' ayuda | 'n' nuevo | 'D' doctor."
+            ),
         );
     }
     spawn_remote_poll(&mut app);
@@ -1903,6 +1907,7 @@ fn spawn_create_task(app: &mut AppState, profile_name: String, recreate: bool) {
     let Some(profile_cfg) = app.cfg.profiles.get(&profile_name).cloned() else {
         return;
     };
+    let ctrl_ports = cfg_control_ports_for_profile(&app.cfg, &profile_cfg);
     let action = if recreate { "Recreando" } else { "Creando" };
     app.busy_label = Some(format!("{action} instancia cloud para '{profile_name}'..."));
 
@@ -1924,6 +1929,7 @@ fn spawn_create_task(app: &mut AppState, profile_name: String, recreate: bool) {
                         &cloud_cfg,
                         &profile_name,
                         &profile_cfg,
+                        &ctrl_ports,
                         Some(&prog_tx),
                     )
                     .await
@@ -1934,6 +1940,7 @@ fn spawn_create_task(app: &mut AppState, profile_name: String, recreate: bool) {
                         &profile_name,
                         &profile_cfg,
                         None,
+                        &ctrl_ports,
                         Some(&prog_tx),
                     )
                     .await
@@ -2477,7 +2484,7 @@ fn draw_top_bar(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
 
     let line = Line::from(vec![
         Span::styled(
-            " tetherctl v0.3 ",
+            concat!(" tetherctl v", env!("CARGO_PKG_VERSION"), " "),
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Cyan)
@@ -3145,7 +3152,7 @@ fn draw_modal(frame: &mut ratatui::Frame, app: &AppState) {
                     Style::default().fg(Color::Black).bg(Color::Yellow),
                 ),
                 ModalKind::Help => (
-                    " Ayuda — Atajos tetherctl v0.3.0 ",
+                    concat!(" Ayuda — Atajos tetherctl v", env!("CARGO_PKG_VERSION"), " "),
                     concat!(
                         ": o Ctrl+P      : Abrir Paleta de Comandos (todas las acciones)\n",
                         "Tab / Shift+Tab : Cambiar panel (Perfiles/Endpoints/Cloud/Túneles/Logs)\n",

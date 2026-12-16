@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::config::{CloudConfig, Config, ProfileConfig};
+use crate::config::{CloudConfig, Config, ProfileConfig, parse_host_port};
 use crate::health::{HealthResult, check_health, check_tcp_port, sanitize_text};
 use crate::ssh::select_reachable_tunnel_port;
 use crate::supervisor::{
@@ -243,10 +243,66 @@ pub fn resolve_api_key(env_name: &str) -> Result<String> {
     );
 }
 
-/// Build the OpenSSH `authorized_keys` restriction prefix locking the key to port forwarding only.
-pub fn build_authorized_keys_options(tunnel_ports: &[u16]) -> String {
+/// Collect all ports that `authorized_keys` must allow in `permitlisten="127.0.0.1:<p>"`:
+/// SSH tunnel ports, `remote_bind` port (for `-R` data tunnels), and `control_port`s
+/// (defaulting to `9010` for `tetherctl agent` when `extra_control_ports` is empty).
+pub fn collect_permit_listen_ports(
+    profile: &ProfileConfig,
+    extra_control_ports: &[u16],
+) -> Vec<u16> {
     let mut ports = Vec::new();
-    for &p in tunnel_ports {
+    let mut push_unique = |p: u16| {
+        if p != 0 && !ports.contains(&p) {
+            ports.push(p);
+        }
+    };
+
+    for p in profile.effective_tunnel_ports() {
+        push_unique(p);
+    }
+    if let Ok((_, rport)) = parse_host_port(&profile.remote_bind) {
+        push_unique(rport);
+    }
+    if extra_control_ports.is_empty() {
+        push_unique(9010);
+    } else {
+        for &cp in extra_control_ports {
+            push_unique(cp);
+        }
+    }
+    ports
+}
+
+/// Collect configured agent `control_port`s from `[agent]`, `[endpoints]`, and `[remote_endpoints]`.
+pub fn cfg_control_ports_for_profile(cfg: &Config, profile: &ProfileConfig) -> Vec<u16> {
+    let mut ports = Vec::new();
+    if let Some(ag) = &cfg.agent
+        && ag.control_port != 0
+    {
+        ports.push(ag.control_port);
+    }
+    if let Some(ep_name) = profile.remote_agent.as_deref() {
+        if let Some(ep) = cfg.endpoints.get(ep_name)
+            && !ports.contains(&ep.control_port)
+        {
+            ports.push(ep.control_port);
+        }
+        if let Some(ep) = cfg.remote_endpoints.get(ep_name)
+            && !ports.contains(&ep.control_port)
+        {
+            ports.push(ep.control_port);
+        }
+    }
+    if ports.is_empty() {
+        ports.push(9010);
+    }
+    ports
+}
+
+/// Build the OpenSSH `authorized_keys` restriction prefix locking the key to port forwarding only.
+pub fn build_authorized_keys_options(permit_listen_ports: &[u16]) -> String {
+    let mut ports = Vec::new();
+    for &p in permit_listen_ports {
         if p != 0 && !ports.contains(&p) {
             ports.push(p);
         }
@@ -262,9 +318,14 @@ pub fn build_authorized_keys_options(tunnel_ports: &[u16]) -> String {
 }
 
 /// Render hardened cloud-init script that configures OpenSSH on port 22 and every port in `tunnel_ports`,
-/// enables `AllowTcpForwarding yes`, disables `GatewayPorts`, restricts `/root/.ssh/authorized_keys`
-/// with `restrict,port-forwarding,permitlisten="127.0.0.1:<p>"`, and configures `ufw`.
-pub fn render_cloud_init_user_data(tunnel_ports: &[u16], public_key: &str) -> String {
+/// disables `ssh.socket` on Ubuntu 24.04+, enables `AllowTcpForwarding yes`, disables `GatewayPorts`,
+/// restricts `/root/.ssh/authorized_keys` with `restrict,port-forwarding,permitlisten="127.0.0.1:<p>"`
+/// (covering `tunnel_ports`, `remote_bind`, and agent `control_port`), and configures `ufw`.
+pub fn render_cloud_init_user_data(
+    tunnel_ports: &[u16],
+    permit_listen_ports: &[u16],
+    public_key: &str,
+) -> String {
     let mut unique_ports = Vec::new();
     for &p in tunnel_ports {
         if p != 0 && !unique_ports.contains(&p) {
@@ -281,7 +342,12 @@ pub fn render_cloud_init_user_data(tunnel_ports: &[u16], public_key: &str) -> St
         }
     }
 
-    let auth_opts = build_authorized_keys_options(&unique_ports);
+    let permit_src = if permit_listen_ports.is_empty() {
+        &unique_ports[..]
+    } else {
+        permit_listen_ports
+    };
+    let auth_opts = build_authorized_keys_options(permit_src);
     let clean_key = public_key.trim().replace('\'', "");
     let restricted_key_line = format!("{auth_opts} {clean_key}");
 
@@ -307,13 +373,21 @@ runcmd:
   - chmod 0600 /root/.ssh/authorized_keys
   - ufw allow 22/tcp
 {ufw_extra}  - ufw --force enable || true
+  - systemctl disable --now ssh.socket || true
+  - systemctl enable --now ssh.service || true
   - systemctl restart ssh || systemctl restart sshd
 "#
     )
 }
 
-pub fn encode_cloud_init_b64(tunnel_ports: &[u16], public_key: &str) -> String {
-    BASE64.encode(render_cloud_init_user_data(tunnel_ports, public_key).as_bytes())
+pub fn encode_cloud_init_b64(
+    tunnel_ports: &[u16],
+    permit_listen_ports: &[u16],
+    public_key: &str,
+) -> String {
+    BASE64.encode(
+        render_cloud_init_user_data(tunnel_ports, permit_listen_ports, public_key).as_bytes(),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -766,6 +840,7 @@ pub async fn cloud_create_with_provider<P: Provider>(
     profile_name: &str,
     profile: &ProfileConfig,
     ttl_override: Option<u64>,
+    extra_control_ports: &[u16],
     progress: Option<&ProgressTx>,
 ) -> Result<CloudInstanceState> {
     let store = CloudStateStore::default_store();
@@ -794,6 +869,7 @@ pub async fn cloud_create_with_provider<P: Provider>(
     let label = profile.cloud_label(profile_name);
     let tags = build_cloud_tags(profile_name);
     let tunnel_ports = profile.effective_tunnel_ports();
+    let permit_ports = collect_permit_listen_ports(profile, extra_control_ports);
     let region = profile
         .cloud_region
         .clone()
@@ -839,7 +915,7 @@ pub async fn cloud_create_with_provider<P: Provider>(
         plan: plan.clone(),
         os: os.clone(),
         ssh_key_id,
-        user_data_b64: encode_cloud_init_b64(&tunnel_ports, &public_key),
+        user_data_b64: encode_cloud_init_b64(&tunnel_ports, &permit_ports, &public_key),
         tags: tags.clone(),
     };
     let created = provider.create_instance(&req).await?;
@@ -1056,13 +1132,23 @@ pub async fn cloud_recreate_with_provider<P: Provider>(
     cloud_cfg: &CloudConfig,
     profile_name: &str,
     profile: &ProfileConfig,
+    extra_control_ports: &[u16],
     progress: Option<&ProgressTx>,
 ) -> Result<CloudInstanceState> {
     let cloud_store = CloudStateStore::default_store();
     if cloud_store.load_state(profile_name).is_some() {
         cloud_destroy_with_provider(provider, profile_name, true, progress).await?;
     }
-    cloud_create_with_provider(provider, cloud_cfg, profile_name, profile, None, progress).await
+    cloud_create_with_provider(
+        provider,
+        cloud_cfg,
+        profile_name,
+        profile,
+        None,
+        extra_control_ports,
+        progress,
+    )
+    .await
 }
 
 /// Adopt an existing provider instance and reconstruct local state.
@@ -1302,6 +1388,7 @@ pub async fn session_start(
 
     let cloud_instance = if let Some(cloud_cfg) = &cfg.cloud {
         let provider = build_vultr_provider(cloud_cfg)?;
+        let ctrl_ports = cfg_control_ports_for_profile(cfg, profile);
         let existing = cloud_store.load_state(profile_name);
         if fresh {
             if existing.is_some() {
@@ -1314,6 +1401,7 @@ pub async fn session_start(
                     profile_name,
                     profile,
                     ttl_override,
+                    &ctrl_ports,
                     None,
                 )
                 .await?,
@@ -1329,6 +1417,7 @@ pub async fn session_start(
                         profile_name,
                         profile,
                         ttl_override,
+                        &ctrl_ports,
                         None,
                     )
                     .await?,
@@ -1342,6 +1431,7 @@ pub async fn session_start(
                     profile_name,
                     profile,
                     ttl_override,
+                    &ctrl_ports,
                     None,
                 )
                 .await?,
@@ -1483,7 +1573,11 @@ mod tests {
 
     #[test]
     fn cloud_init_hardens_sshd_firewall_and_authorized_keys() {
-        let script = render_cloud_init_user_data(&[8080, 443], "ssh-ed25519 AAAA_KEY user@host");
+        let script = render_cloud_init_user_data(
+            &[8080, 443],
+            &[8080, 443, 9000, 9010],
+            "ssh-ed25519 AAAA_KEY user@host",
+        );
         assert!(script.contains("Port 22"));
         assert!(script.contains("Port 8080"));
         assert!(script.contains("Port 443"));
@@ -1491,8 +1585,9 @@ mod tests {
         assert!(script.contains("GatewayPorts no"));
         assert!(script.contains("ufw allow 8080/tcp"));
         assert!(script.contains("ufw allow 443/tcp"));
+        assert!(script.contains("systemctl disable --now ssh.socket || true"));
         assert!(script.contains(
-            "restrict,port-forwarding,permitlisten=\"127.0.0.1:8080\",permitlisten=\"127.0.0.1:443\" ssh-ed25519 AAAA_KEY user@host"
+            "restrict,port-forwarding,permitlisten=\"127.0.0.1:8080\",permitlisten=\"127.0.0.1:443\",permitlisten=\"127.0.0.1:9000\",permitlisten=\"127.0.0.1:9010\" ssh-ed25519 AAAA_KEY user@host"
         ));
     }
 
@@ -1662,7 +1757,7 @@ mod tests {
                 plan: "vc2-1c-1gb".to_string(),
                 os: "ubuntu-24.04".to_string(),
                 ssh_key_id: key_id,
-                user_data_b64: encode_cloud_init_b64(&[8080], "ssh-ed25519 AAAATEST"),
+                user_data_b64: encode_cloud_init_b64(&[8080], &[8080, 9000, 9010], "ssh-ed25519 AAAATEST"),
                 tags: vec!["owner:alice".to_string(), "profile:test".to_string()],
             })
             .await

@@ -27,10 +27,10 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 use crate::agent::run_agent;
 use crate::cli::{Cli, CloudCommands, Commands, RemoteCommands, SessionCommands};
 use crate::cloud::{
-    BILLING_WARNING, CloudStateStore, Provider, build_vultr_provider, cloud_adopt_with_provider,
-    cloud_create_with_provider, cloud_destroy_with_provider, cloud_reap_with_provider,
-    cloud_recreate_with_provider, cloud_update_dns, run_cloud_watchdog, session_start,
-    session_stop,
+    BILLING_WARNING, CloudStateStore, Provider, build_vultr_provider, cfg_control_ports_for_profile,
+    cloud_adopt_with_provider, cloud_create_with_provider, cloud_destroy_with_provider,
+    cloud_reap_with_provider, cloud_recreate_with_provider, cloud_update_dns, run_cloud_watchdog,
+    session_start, session_stop,
 };
 use crate::config::{Config, ProfileConfig, SshBackend, TunnelMode};
 use crate::health::check_health;
@@ -558,8 +558,17 @@ async fn handle_cloud_command(
             let cloud_cfg = cfg.require_cloud()?;
             let (name, prof) = cfg.get_profile(profile.as_deref())?;
             let provider = build_vultr_provider(cloud_cfg)?;
-            let state =
-                cloud_create_with_provider(&provider, cloud_cfg, name, prof, ttl, None).await?;
+            let ctrl_ports = cfg_control_ports_for_profile(&cfg, prof);
+            let state = cloud_create_with_provider(
+                &provider,
+                cloud_cfg,
+                name,
+                prof,
+                ttl,
+                &ctrl_ports,
+                None,
+            )
+            .await?;
             println!("Instancia creada: {} ({})", state.instance_id, state.ip);
             println!(
                 "Región: {} | Plan: {} | Puerto activo: {} | Modo: {}",
@@ -601,8 +610,16 @@ async fn handle_cloud_command(
                 ))?;
             }
             let provider = build_vultr_provider(cloud_cfg)?;
-            let state =
-                cloud_recreate_with_provider(&provider, cloud_cfg, name, prof, None).await?;
+            let ctrl_ports = cfg_control_ports_for_profile(&cfg, prof);
+            let state = cloud_recreate_with_provider(
+                &provider,
+                cloud_cfg,
+                name,
+                prof,
+                &ctrl_ports,
+                None,
+            )
+            .await?;
             println!("Nueva instancia lista: {} | Nueva IP: {}", state.instance_id, state.ip);
             println!("{BILLING_WARNING}");
             Ok(ExitCode::SUCCESS)

@@ -12,14 +12,15 @@ Diseñada para **diagnóstico de conectividad y auditoría de infraestructura au
 2. [Vista previa de la TUI y qué puedes hacer desde ella](#vista-previa-de-la-tui-y-qué-puedes-hacer-desde-ella)
 3. [Arquitectura y matriz multiplataforma (Windows / Linux 2×2)](#arquitectura-y-matriz-multiplataforma-windows--linux-22)
 4. [Guía paso a paso: Endpoint Interno ↔ Equipo Externo (Linux & Windows)](#guía-paso-a-paso-endpoint-interno--equipo-externo-linux--windows)
-5. [Instalación en Linux y Windows](#instalación-en-linux-y-windows)
-6. [Referencia completa de `tether.toml` y variables `TETHER_*`](#referencia-completa-de-tethertoml-y-variables-tether_)
-7. [Comandos CLI (`init`, `clean`, `attach`, `doctor`, `cloud`, `session`, `report`)](#comandos-cli-init-clean-attach-doctor-cloud-session-report)
-8. [Modos de vida, resiliencia con jitter y túneles por Ethernet](#modos-de-vida-resiliencia-con-jitter-y-túneles-por-ethernet)
-9. [Contratos de estado, logs rotativos y esquemas JSON/Reporte](#contratos-de-estado-logs-rotativos-y-esquemas-jsonreporte)
-10. [Guía de operación para Agentes de IA y automatización](#guía-de-operación-para-agentes-de-ia-y-automatización)
-11. [Seguridad, invariantes y puntos de extensión](#seguridad-invariantes-y-puntos-de-extensión)
-12. [Estructura del repositorio y licencia](#estructura-del-repositorio-y-licencia)
+5. [Runbooks operativos por combinación de sistemas operativos](#runbooks-operativos-por-combinación-de-sistemas-operativos)
+6. [Instalación en Linux y Windows](#instalación-en-linux-y-windows)
+7. [Referencia completa de `tether.toml` y variables `TETHER_*`](#referencia-completa-de-tethertoml-y-variables-tether_)
+8. [Comandos CLI (`init`, `clean`, `attach`, `doctor`, `cloud`, `session`, `report`)](#comandos-cli-init-clean-attach-doctor-cloud-session-report)
+9. [Modos de vida, resiliencia con jitter y túneles por Ethernet](#modos-de-vida-resiliencia-con-jitter-y-túneles-por-ethernet)
+10. [Contratos de estado, logs rotativos y esquemas JSON/Reporte](#contratos-de-estado-logs-rotativos-y-esquemas-jsonreporte)
+11. [Guía de operación para Agentes de IA y automatización](#guía-de-operación-para-agentes-de-ia-y-automatización)
+12. [Seguridad, invariantes y puntos de extensión](#seguridad-invariantes-y-puntos-de-extensión)
+13. [Estructura del repositorio y licencia](#estructura-del-repositorio-y-licencia)
 
 ---
 
@@ -172,14 +173,14 @@ El endpoint interno empuja el canal de control (`tetherctl agent`) y uno o más 
 
    [profiles.lab-http]
    mode = "reverse"
-   ssh_host = "149.28.100.218"
+   ssh_host = "<VPS_IP>"
    ssh_port = 8080
    tunnel_ports = [8080, 443, 22]
    ssh_user = "root"
    identity_file = "/home/usuario/.ssh/id_ed25519"
-   local_bind = "127.0.0.1:8080"   # servicio local dentro del endpoint interno
-   remote_bind = "127.0.0.1:9000"  # puerto expuesto solo en localhost del VPS
-   health_url = "http://127.0.0.1:8080/"
+   local_bind = "<INTERNAL_TARGET_IP>:80"   # destino alcanzable DESDE el endpoint interno (puede ser otra IP de su red)
+   remote_bind = "127.0.0.1:9000"            # bind en 127.0.0.1 del VPS
+   health_url = "http://<INTERNAL_TARGET_IP>/login.php"
    cloud_ttl_hours = 0
    ```
 3. Exporta `TETHER_AGENT_TOKEN` y registra el servicio `systemd`:
@@ -218,14 +219,14 @@ El endpoint interno empuja el canal de control (`tetherctl agent`) y uno o más 
 
    [profiles.win-http]
    mode = "reverse"
-   ssh_host = "149.28.100.218"
+   ssh_host = "<VPS_IP>"
    ssh_port = 8080
    ssh_user = "root"
    identity_file = "C:\\tetherctl\\keys\\id_ed25519"
    known_hosts_file = "C:\\tetherctl\\known_hosts"
-   local_bind = "127.0.0.1:8080"
+   local_bind = "<INTERNAL_TARGET_IP>:80"   # destino alcanzable DESDE el Windows interno
    remote_bind = "127.0.0.1:9000"
-   health_url = "http://127.0.0.1:8080/"
+   health_url = "http://<INTERNAL_TARGET_IP>/login.php"
    cloud_ttl_hours = 0
    ```
 4. Persiste `TETHER_AGENT_TOKEN` a nivel de máquina y registra la Scheduled Task (`LogonType=S4U`, corre al arrancar sin sesión abierta) en PowerShell **como Administrador**:
@@ -386,6 +387,494 @@ Todo el ciclo de vida —tanto lo existente en versiones previas como las capaci
    - En `Logs`, usa **rueda del ratón** o `j`/`k` para hacer scroll, **`l`** para rotar nivel (`TODOS`/`INFO`/`WARN`/`ERROR`), **`/`** para buscar y **`Ctrl+L`** para limpiar la vista.
    - Pulsa **`R`** para abrir el visor de reporte Markdown en tiempo real: **`y`/`c`** lo copia al portapapeles y **`w`** guarda directamente `report-<perfil>.md` y `report-<perfil>.json` (con SHA-256 y fila `registro_pruebas.md`).
    - Usa **`:` → `clean`** para borrar estado/logs locales en disco sin tocar instancias cloud, **`r`** para refrescar manualmente y **`P`** (**Botón de Pánico**) para detener todos los túneles y destruir todas las instancias efímeras de una vez.
+
+---
+
+## Runbooks operativos por combinación de sistemas operativos
+
+Esta sección describe el procedimiento completo de auditoría autorizada en laboratorio para reemplazar dos sesiones OpenSSH manuales por `tetherctl` en las cuatro combinaciones posibles:
+1. **Endpoint interno Linux → Controlador externo Linux**
+2. **Endpoint interno Windows → Controlador externo Linux**
+3. **Endpoint interno Windows → Controlador externo Windows**
+4. **Endpoint interno Linux → Controlador externo Windows**
+
+Los pasos principales usan marcadores portables (`<VPS_IP>`, `<INTERNAL_TARGET_IP>`, `<SSH_PORT>`, `<CONTROL_PORT>`, `<REMOTE_BIND_PORT>`, `<LOCAL_BIND_PORT>`, `<TOKEN>`). Al final encontrarás el **Apéndice con un ejemplo concreto de laboratorio**.
+
+---
+
+### A) Arquitectura general y semántica de puertos
+
+```text
++-----------------------------------+        +----------------------------------+        +-----------------------------------+
+| Endpoint Interno (Linux o Win)    |        | VPS Relay (Ubuntu / Linux)       |        | Equipo Externo / Controlador      |
+| Acceso a <INTERNAL_TARGET_IP>:80  |        | sshd en 22 y <SSH_PORT> (ej.8080)|        | (Linux o Windows)                 |
+|                                   |        | AllowTcpForwarding yes           |        |                                   |
+| 1) tetherctl agent                |--SSH-R>| GatewayPorts no (solo 127.0.0.1) |<--SSH-L| [endpoints.endpoint-c]            |
+|    listen = 127.0.0.1:<CTRL_PORT> |        |  └ 127.0.0.1:<CONTROL_PORT>      |        | tetherctl remote / TUI            |
+|                                   |        |                                  |        |                                   |
+| 2) perfil mode = "reverse"        |--SSH-R>|  └ 127.0.0.1:<REMOTE_BIND_PORT>  |<--SSH-L| perfil mode = "local"             |
+|    local_bind = <INTERNAL_TARGET> |        |                                  |        |  local_bind = 127.0.0.1:<LOCAL_P> |
++-----------------------------------+        +----------------------------------+        |  tetherctl attach --wait          |
+                                                                                         +-----------------------------------+
+```
+
+#### Los tres puertos de la topología
+| Puerto | Dónde vive y rol | Ejemplo típico |
+| --- | --- | --- |
+| **`ssh_port` / `tunnel_port`** | Puerto TCP en el que escucha `sshd` del VPS para las conexiones salientes desde el interno y el externo (útil usar `8080` o `443` si el sitio bloquea `22`). | `8080` (y `22`) |
+| **`remote_bind`** | Socket **loopback (`127.0.0.1`) dentro del VPS** donde el túnel inverso (`-R`) del interno queda escuchando y al cual apunta el salto local (`-L`) del externo. Nunca se expone a `0.0.0.0`. | `127.0.0.1:9000` |
+| **`control_port`** | Socket **loopback (`127.0.0.1`) dentro del VPS** reservado exclusivamente para el canal JSON-RPC de `tetherctl agent`, independiente de los túneles de datos. | `9010` |
+
+#### Semántica explícita de `mode = "reverse"` vs `mode = "local"`
+- **En `mode = "reverse"` (lado interno):**
+  - `local_bind` = **destino TCP alcanzable desde el equipo interno** hacia donde el túnel reenvía las conexiones (puede ser otro servidor de la LAN interna como `<INTERNAL_TARGET_IP>:80`, **no necesariamente `127.0.0.1`**).
+  - `remote_bind` = **dirección loopback en el VPS** donde `sshd` escuchará (siempre `127.0.0.1:<REMOTE_BIND_PORT>`).
+  - Equivale exactamente a `ssh -p <SSH_PORT> -N -R 127.0.0.1:<REMOTE_BIND_PORT>:<INTERNAL_TARGET_IP>:80 root@<VPS_IP>`.
+  - El comando `tetherctl doctor` (`v0.3.1+`) valida `reverse_target` sondeando por TCP `local_bind` directamente desde el interno, y `tetherctl health` prueba la salud de ese destino interno antes o durante la sesión.
+- **En `mode = "local"` (lado externo):**
+  - `local_bind` = puerto local en tu estación externa (`127.0.0.1:<LOCAL_BIND_PORT>`).
+  - `remote_bind` = socket loopback del VPS que empuja el interno (`127.0.0.1:<REMOTE_BIND_PORT>`).
+  - Equivale exactamente a `ssh -N -L <LOCAL_BIND_PORT>:127.0.0.1:<REMOTE_BIND_PORT> root@<VPS_IP>`.
+
+---
+
+### B) Preparación del VPS (una sola vez, si no se crea con `cloud create`)
+
+#### Opción 1: VPS ya existente creado manualmente
+Ejecuta una sola vez como `root` en el VPS (Ubuntu 24.04/26.04 o Debian):
+
+```bash
+cat <<'EOF' > /etc/ssh/sshd_config.d/99-tether.conf
+Port 22
+Port <SSH_PORT>
+AllowTcpForwarding yes
+GatewayPorts no
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+ClientAliveInterval 15
+ClientAliveCountMax 3
+EOF
+
+# En Ubuntu 24.04/26.04 deshabilita socket activation para que sshd abra todos los Port de inmediato:
+systemctl disable --now ssh.socket || true
+systemctl enable --now ssh.service
+
+# Validar sintaxis y abrir firewall:
+sshd -t
+ufw allow <SSH_PORT>/tcp
+ufw reload
+systemctl restart ssh || systemctl restart sshd
+
+# Confirmar que sshd escucha en 22 y <SSH_PORT>:
+ss -tlnp | grep sshd
+```
+
+> **Gestión del ciclo de vida cuando el VPS fue creado a mano:** `tetherctl cloud` no conoce instancias creadas fuera de su flujo. Al finalizar la auditoría tienes dos opciones:
+> - **(a)** Destruirlo manualmente desde el panel web del proveedor cloud.
+> - **(b)** Adoptarlo en tu estado local con `tetherctl cloud adopt --profile <perfil> --instance-id <INSTANCE_ID>` (requiere `TETHER_VULTR_API_KEY` y sección `[cloud]`) y luego destruirlo con `tetherctl cloud destroy --profile <perfil> --yes`.
+
+#### Opción 2: VPS aprovisionado automáticamente con `tetherctl cloud create`
+A partir de **`v0.3.1`**, `cloud create` genera `cloud-init` con:
+- `/etc/ssh/sshd_config.d/99-tetherctl.conf` abriendo `Port 22` + todos los puertos de `tunnel_ports`, `AllowTcpForwarding yes` y `GatewayPorts no`.
+- Deshabilitación de `ssh.socket` y habilitación de `ssh.service`.
+- Reglas `ufw allow <p>/tcp` para cada puerto de `tunnel_ports`.
+- `/root/.ssh/authorized_keys` endurecido con `restrict,port-forwarding` y **`permitlisten` explícito** para cada puerto en `tunnel_ports`, el puerto de **`remote_bind`** (ej. `9000`) **y el `control_port` del agente** (ej. `9010`), evitando rechazos al abrir `-R 127.0.0.1:9010:...`.
+
+---
+
+### C) Runbook 1 — Endpoint interno Linux → Controlador externo Linux
+
+#### Paso 1 (Interno Linux)
+1. Instala `tetherctl` en `/usr/local/bin/tetherctl` (ver [Instalación en Linux y Windows](#instalación-en-linux-y-windows)).
+2. Genera llave Ed25519 **sin passphrase** para ejecución desatendida e instálala en el VPS:
+   ```bash
+   ssh-keygen -t ed25519 -N "" -f ~/.ssh/tether_ed25519
+   chmod 700 ~/.ssh && chmod 600 ~/.ssh/tether_ed25519
+   # Copia ~/.ssh/tether_ed25519.pub en /root/.ssh/authorized_keys del VPS (si es manual):
+   ssh-copy-id -i ~/.ssh/tether_ed25519.pub root@<VPS_IP>
+   ```
+3. Crea `/etc/tetherctl/tether.toml` (ajusta `<USER>` al dueño real de la llave si no usas ruta bajo `/etc/tetherctl/keys/`):
+   ```toml
+   [agent]
+   listen = "127.0.0.1:<CONTROL_PORT>"
+   control_port = <CONTROL_PORT>
+   token_env = "TETHER_AGENT_TOKEN"
+   ssh_host = "<VPS_IP>"
+   ssh_port = <SSH_PORT>
+   ssh_user = "root"
+   identity_file = "/home/<USER>/.ssh/tether_ed25519"
+   profiles = ["target-rev"]
+   allow_remote_destroy = false
+   name = "endpoint-c"
+
+   [profiles.target-rev]
+   mode = "reverse"
+   ssh_host = "<VPS_IP>"
+   ssh_port = <SSH_PORT>
+   tunnel_ports = [<SSH_PORT>, 22]
+   ssh_user = "root"
+   identity_file = "/home/<USER>/.ssh/tether_ed25519"
+   local_bind = "<INTERNAL_TARGET_IP>:80"
+   remote_bind = "127.0.0.1:<REMOTE_BIND_PORT>"
+   health_url = "http://<INTERNAL_TARGET_IP>/visionweb/login.php"
+   check_interval_secs = 20
+   max_failures = 3
+   keepalive_jitter_secs = 3
+   cloud_ttl_hours = 0
+   auto_destroy_on_stop = false
+   ```
+4. Exporta el token e instala **ambos servicios** (`agent` y túnel `reverse`):
+   ```bash
+   export TETHER_AGENT_TOKEN="<TOKEN>"
+
+   # Preflight antes de instalar:
+   tetherctl --config /etc/tetherctl/tether.toml doctor --profile target-rev
+
+   # Instalar agente + perfil como servicios de sistema:
+   sudo tetherctl --config /etc/tetherctl/tether.toml install-service --agent --system
+   sudo tetherctl --config /etc/tetherctl/tether.toml install-service --profile target-rev --system
+
+   # Persistir TETHER_AGENT_TOKEN en systemd para el agente:
+   sudo systemctl edit tetherctl-agent.service
+   # Añade:
+   # [Service]
+   # Environment="TETHER_AGENT_TOKEN=<TOKEN>"
+   sudo systemctl restart tetherctl-agent
+
+   # Si decides usar servicios de usuario (sin --system), habilita linger tras cerrar sesión:
+   # loginctl enable-linger "$USER"
+   ```
+5. Verifica en el interno:
+   ```bash
+   tetherctl --config /etc/tetherctl/tether.toml status --json
+   ```
+
+#### Paso 2 (Externo Linux)
+1. Configura `~/tether/tether.toml` en el controlador Linux:
+   ```toml
+   [endpoints.endpoint-c]
+   vps_host = "<VPS_IP>"
+   vps_port = <SSH_PORT>
+   vps_user = "root"
+   identity_file = "~/.ssh/tether_ed25519"
+   control_port = <CONTROL_PORT>
+   token_env = "TETHER_AGENT_TOKEN"
+
+   [profiles.salto-local]
+   mode = "local"
+   ssh_host = "<VPS_IP>"
+   ssh_port = <SSH_PORT>
+   ssh_user = "root"
+   identity_file = "~/.ssh/tether_ed25519"
+   local_bind = "127.0.0.1:<LOCAL_BIND_PORT>"
+   remote_bind = "127.0.0.1:<REMOTE_BIND_PORT>"
+   health_url = "http://127.0.0.1:<LOCAL_BIND_PORT>/visionweb/login.php"
+   check_interval_secs = 20
+   max_failures = 3
+   cloud_ttl_hours = 0
+   auto_destroy_on_stop = false
+   remote_agent = "endpoint-c"
+   ```
+2. Exporta el token, verifica canal remoto y abre el salto local:
+   ```bash
+   export TETHER_AGENT_TOKEN="<TOKEN>"
+   tetherctl --config ~/tether/tether.toml doctor --profile salto-local
+   tetherctl --config ~/tether/tether.toml remote --endpoint endpoint-c status --json
+
+   # Espera hasta 120s a que el VPS reciba el -R del interno y levanta el -L local:
+   tetherctl --config ~/tether/tether.toml attach --profile salto-local --wait --timeout 120
+   ```
+3. En otra terminal (o en la TUI), verifica el endpoint final y genera el reporte:
+   ```bash
+   curl -i "http://127.0.0.1:<LOCAL_BIND_PORT>/visionweb/login.php"
+   tetherctl --config ~/tether/tether.toml report --profile salto-local --pru-id PRU-001 --out report.md --json out.json
+   ```
+
+#### Comportamiento ante eventos (ya NO necesitas dejar terminales abiertas)
+- **Reinicio del interno:** `systemd` arranca `tetherctl-agent` y `tetherctl-target-rev` tras `network-online.target`, esperando con `ExecStartPre` (`nc -z <VPS_IP> <SSH_PORT>`) a que la red responda.
+- **Suspensión o caída de Ethernet/Wi-Fi:** el watchdog detecta el salto de reloj o el fallo del túnel cada `20s`, cierra sockets muertos y reconecta con backoff `3, 5, 10, 20, 30s` (±20% jitter).
+- **Reinicio del VPS:** ambos equipos reintentan automáticamente hasta que `sshd` vuelva a aceptar conexiones.
+- **Cierre de terminal:** los servicios corren como unidades `systemd` independientes; ninguna ventana SSH debe permanecer abierta.
+
+---
+
+### D) Runbook 2 — Endpoint interno Windows → Controlador externo Linux
+
+#### Paso 1 (Interno Windows — PowerShell como Administrador)
+`tetherctl.exe` usa `russh` embebido: **no requiere `ssh.exe`, WSL ni Git Bash**.
+1. Coloca `tetherctl.exe` en `C:\tetherctl\tetherctl.exe` y desbloquea descarga / exclusión Defender (evita falsos positivos sobre binarios sin firma corporativa y bloqueos de SmartScreen):
+   ```powershell
+   Unblock-File -Path "C:\tetherctl\tetherctl.exe"
+   Add-MpPreference -ExclusionPath "C:\tetherctl"
+   New-Item -ItemType Directory -Force -Path "C:\tetherctl\keys" | Out-Null
+   ```
+   > Si Windows muestra el aviso interactivo de **SmartScreen** al abrirlo por primera vez en entorno gráfico, pulsa *Más información → Ejecutar de todas formas* (o usa `Unblock-File` antes de ejecutarlo).
+2. Copia/genera la llave Ed25519 **sin passphrase** en ruta absoluta (evita `~` en servicios `SYSTEM`/`S4U`) y bloquea su ACL con `icacls`:
+   ```powershell
+   ssh-keygen -t ed25519 -N '""' -f "C:\tetherctl\keys\id_ed25519"
+   icacls "C:\tetherctl\keys\id_ed25519" /inheritance:r /grant:r "SYSTEM:(R)" "$($env:USERNAME):(R)"
+   # Copia el contenido de C:\tetherctl\keys\id_ed25519.pub a /root/.ssh/authorized_keys del VPS.
+   ```
+3. Crea `C:\tetherctl\tether.toml` con **todas las rutas absolutas**:
+   ```toml
+   [agent]
+   listen = "127.0.0.1:<CONTROL_PORT>"
+   control_port = <CONTROL_PORT>
+   token_env = "TETHER_AGENT_TOKEN"
+   ssh_host = "<VPS_IP>"
+   ssh_port = <SSH_PORT>
+   ssh_user = "root"
+   identity_file = "C:\\tetherctl\\keys\\id_ed25519"
+   known_hosts_file = "C:\\tetherctl\\known_hosts"
+   profiles = ["target-rev"]
+   allow_remote_destroy = false
+   name = "endpoint-win"
+
+   [profiles.target-rev]
+   mode = "reverse"
+   ssh_host = "<VPS_IP>"
+   ssh_port = <SSH_PORT>
+   tunnel_ports = [<SSH_PORT>, 22]
+   ssh_user = "root"
+   identity_file = "C:\\tetherctl\\keys\\id_ed25519"
+   known_hosts_file = "C:\\tetherctl\\known_hosts"
+   local_bind = "<INTERNAL_TARGET_IP>:80"
+   remote_bind = "127.0.0.1:<REMOTE_BIND_PORT>"
+   health_url = "http://<INTERNAL_TARGET_IP>/visionweb/login.php"
+   check_interval_secs = 20
+   max_failures = 3
+   keepalive_jitter_secs = 3
+   cloud_ttl_hours = 0
+   auto_destroy_on_stop = false
+   ```
+4. Define variables de entorno a nivel de máquina (visibles para Scheduled Tasks `S4U` tras reinicio) e instala los servicios:
+   ```powershell
+   setx /M TETHER_AGENT_TOKEN "<TOKEN>"
+   setx /M TETHER_CONFIG "C:\tetherctl\tether.toml"
+   $env:TETHER_AGENT_TOKEN = "<TOKEN>"
+   $env:TETHER_CONFIG = "C:\tetherctl\tether.toml"
+
+   C:\tetherctl\tetherctl.exe doctor --profile target-rev
+   C:\tetherctl\tetherctl.exe install-service --agent --system
+   C:\tetherctl\tetherctl.exe install-service --profile target-rev --system
+   C:\tetherctl\tetherctl.exe status --json
+   ```
+   > Las tareas registradas con `schtasks` usan `<BootTrigger>` y `<LogonType>S4U</LogonType>`: arrancan al encender Windows incluso sin usuario logueado y sobreviven al cierre de PowerShell o Git Bash.
+
+#### Paso 2 (Externo Linux)
+Exactamente igual al **Paso 2 del Runbook 1 (C)**. Desde Linux verificas con `tetherctl remote --endpoint endpoint-c status --json` y enlazas tu navegador local con `tetherctl attach --profile salto-local --wait --timeout 120`.
+
+---
+
+### E) Runbook 3 — Endpoint interno Windows → Controlador externo Windows
+
+#### Paso 1 (Interno Windows)
+Idéntico al **Paso 1 del Runbook 2 (D)** (`C:\tetherctl`, `icacls`, `setx /M TETHER_AGENT_TOKEN`, `install-service --agent --system` y `--profile target-rev --system`).
+
+#### Paso 2 (Externo Windows — Windows Terminal / PowerShell)
+No requiere `ssh.exe` ni Git Bash: todo el túnel corre sobre `russh` embebido en `C:\tetherctl\tetherctl.exe`.
+1. Instala `tetherctl.exe` en `C:\tetherctl\` (ver sección de instalación + `Unblock-File C:\tetherctl\tetherctl.exe`).
+2. Crea `C:\tetherctl\tether.toml`:
+   ```toml
+   [endpoints.endpoint-win]
+   vps_host = "<VPS_IP>"
+   vps_port = <SSH_PORT>
+   vps_user = "root"
+   identity_file = "C:\\tetherctl\\keys\\id_ed25519"
+   known_hosts_file = "C:\\tetherctl\\known_hosts"
+   control_port = <CONTROL_PORT>
+   token_env = "TETHER_AGENT_TOKEN"
+
+   [profiles.salto-local]
+   mode = "local"
+   ssh_host = "<VPS_IP>"
+   ssh_port = <SSH_PORT>
+   ssh_user = "root"
+   identity_file = "C:\\tetherctl\\keys\\id_ed25519"
+   known_hosts_file = "C:\\tetherctl\\known_hosts"
+   local_bind = "127.0.0.1:<LOCAL_BIND_PORT>"
+   remote_bind = "127.0.0.1:<REMOTE_BIND_PORT>"
+   health_url = "http://127.0.0.1:<LOCAL_BIND_PORT>/visionweb/login.php"
+   check_interval_secs = 20
+   max_failures = 3
+   cloud_ttl_hours = 0
+   auto_destroy_on_stop = false
+   remote_agent = "endpoint-win"
+   ```
+3. Configura `TETHER_AGENT_TOKEN` y ejecuta en PowerShell / Windows Terminal:
+   ```powershell
+   setx TETHER_AGENT_TOKEN "<TOKEN>"
+   $env:TETHER_AGENT_TOKEN = "<TOKEN>"
+
+   C:\tetherctl\tetherctl.exe --config C:\tetherctl\tether.toml doctor --profile salto-local
+   C:\tetherctl\tetherctl.exe --config C:\tetherctl\tether.toml remote --endpoint endpoint-win status --json
+   C:\tetherctl\tetherctl.exe --config C:\tetherctl\tether.toml attach --profile salto-local --wait --timeout 120
+   ```
+4. En otra pestaña de Windows Terminal valida el endpoint HTTP y genera el reporte:
+   ```powershell
+   curl.exe -i "http://127.0.0.1:<LOCAL_BIND_PORT>/visionweb/login.php"
+   C:\tetherctl\tetherctl.exe --config C:\tetherctl\tether.toml report --profile salto-local --pru-id PRU-001 --out report.md --json out.json
+   ```
+   > También puedes abrir la TUI completa ejecutando `C:\tetherctl\tetherctl.exe --config C:\tetherctl\tether.toml` en Windows Terminal y operar tanto `[LOCAL]` como `endpoint-win` con teclado y ratón.
+
+---
+
+### F) Runbook 4 — Endpoint interno Linux → Controlador externo Windows
+
+- **En el Interno Linux:** sigue exactamente el **Paso 1 del Runbook 1 (C)** (`tetherctl` en `/usr/local/bin/`, `/etc/tetherctl/tether.toml`, `install-service --agent --system` y `--profile target-rev --system`, `Environment="TETHER_AGENT_TOKEN=<TOKEN>"` en `systemd`).
+- **En el Externo Windows:** sigue exactamente el **Paso 2 del Runbook 3 (E)** (`C:\tetherctl\tetherctl.exe`, `[endpoints.endpoint-c]`, `remote --endpoint ...`, `attach --wait`, `curl.exe` y TUI en Windows Terminal).
+
+---
+
+### G) Tabla de equivalencia OpenSSH manual ↔ `tetherctl`
+
+| Procedimiento manual (OpenSSH) | Configuración y comando equivalente en `tetherctl` |
+| --- | --- |
+| `ssh -p 8080 -N -R 127.0.0.1:9000:172.31.75.151:80 root@<VPS_IP>` en interno | Perfil `mode = "reverse"`: `ssh_host = "<VPS_IP>"`, `ssh_port = 8080`, `local_bind = "172.31.75.151:80"`, `remote_bind = "127.0.0.1:9000"` |
+| `ssh -N -L 8080:127.0.0.1:9000 root@<VPS_IP>` en externo | Perfil `mode = "local"`: `ssh_host = "<VPS_IP>"`, `ssh_port = 22` o `8080`, `local_bind = "127.0.0.1:8080"`, `remote_bind = "127.0.0.1:9000"` (`tetherctl attach --wait`) |
+| Sesión SSH adicional `-R 127.0.0.1:9010:127.0.0.1:9010` | Automática con `tetherctl agent` (`control_port = 9010`, `listen = "127.0.0.1:9010"`, auth JSON-RPC por `TETHER_AGENT_TOKEN`) |
+| Configurar `sshd_config` 22/8080 + `ufw allow 8080` + `permitlisten` | Manual una vez en VPS existente (sección B.1), o automático vía `cloud-init` en `cloud create` (`tunnel_ports = [8080]` + `permitlisten` para `remote_bind` y `control_port`) |
+| Mantener dos terminales abiertas y relanzar a mano si cae la red | `install-service` (`systemd` en Linux, Task Scheduler `S4U` en Windows) + watchdog anti-zombi cada `20s` + backoff exponencial con jitter ±20% |
+
+---
+
+### H) Monitoreo para 2 días / semanas y desmontaje completo
+
+#### Monitoreo continuo (horas, días o semanas)
+- **Desde la TUI (`tetherctl`):** vigila el panel `Endpoints` (`[OK]` verde vs `[CAIDO]` rojo), el `Sparkline` de latencia HTTP (últimos 60 checks) y la barra `Gauge` (`persistente` cuando `cloud_ttl_hours = 0`).
+- **Por CLI automatizada:** consulta periódicamente `tetherctl status --json` y `tetherctl remote --endpoint <nombre> status --json`.
+- **Al cerrar la ventana de auditoría:** emite el paquete de evidencia:
+  ```bash
+  tetherctl report --profile salto-local --pru-id PRU-001 --out report-PRU-001.md --json report-PRU-001.json
+  ```
+  El reporte incluye `session_started_at`, `session_ended_at`, `reconnect_count`, `effective_uptime`, `tunnel_port_active`, `sanitized_payload_sha256` y la fila Markdown `registro_pruebas_row`.
+
+#### Desmontaje paso a paso (sin dejar residuos ni cobros)
+> **Recuerda:** apagar un VPS **NO detiene el cobro**; solo destruirlo detiene el cobro.
+
+1. **Detener túneles activos:**
+   ```bash
+   tetherctl remote --endpoint <nombre> stop --profile target-rev
+   tetherctl session stop --profile salto-local
+   ```
+2. **Desinstalar servicios en ambos equipos:**
+   - Linux (`sudo` si usaste `--system`):
+     ```bash
+     sudo tetherctl --config /etc/tetherctl/tether.toml uninstall-service --profile target-rev --system
+     sudo tetherctl --config /etc/tetherctl/tether.toml uninstall-service --agent --system
+     ```
+   - Windows (PowerShell como Administrador):
+     ```powershell
+     C:\tetherctl\tetherctl.exe uninstall-service --profile target-rev --system
+     C:\tetherctl\tetherctl.exe uninstall-service --agent --system
+     ```
+3. **Limpiar estados locales y logs rotados en ambos equipos (`--yes`, no toca cloud):**
+   ```bash
+   tetherctl clean --all --yes
+   ```
+4. **Destruir el VPS relay:**
+   - Si el VPS se creó con `cloud create`: `tetherctl cloud destroy --profile <perfil> --yes --force`.
+   - Si el VPS se creó manualmente en Vultr: adóptalo desde el CLI sin entrar a destruirlo al panel con el `INSTANCE_ID`:
+     ```bash
+     tetherctl cloud adopt --profile salto-local --instance-id <INSTANCE_ID>
+     tetherctl cloud destroy --profile salto-local --yes --force
+     ```
+     (O destrúyelo directamente en el panel del proveedor si no usas Vultr API).
+5. **Revocar accesos si conservas el VPS:** elimina la llave pública de prueba de `/root/.ssh/authorized_keys` en el VPS.
+6. **Rotar secretos de laboratorio:** cambia o elimina `TETHER_AGENT_TOKEN` (Linux drop-in / Windows `setx /M TETHER_AGENT_TOKEN ""`) y, si aplica, rota `TETHER_VULTR_API_KEY`.
+
+---
+
+### I) Troubleshooting por combinación
+
+| Síntoma | Dónde ocurre | Diagnóstico y solución |
+| --- | --- | --- |
+| Timeout conectando al VPS en `<SSH_PORT>` | Linux o Windows | Linux: `nc -zv <VPS_IP> <SSH_PORT>` · Windows: `Test-NetConnection <VPS_IP> -Port <SSH_PORT>`. Revisa `ufw status` y Firewall Group de Vultr. |
+| `sshd` solo escucha en 22 aunque configuraste 8080 | VPS Ubuntu 24.04/26.04 | Verifica `ss -tlnp \| grep sshd`. Ejecuta `systemctl disable --now ssh.socket && systemctl enable --now ssh.service && systemctl restart ssh`. |
+| `remote: Canal de control rechazado en 127.0.0.1:9010` | VPS con `authorized_keys` restringido | Asegura que la línea en `/root/.ssh/authorized_keys` incluya `permitlisten="127.0.0.1:9010"` y `permitlisten="127.0.0.1:9000"` (`v0.3.1+` lo genera solo). |
+| `ALERTA MITM` / `known_hosts` con llave cambiada | Reconstrucción de VPS con misma IP | `tetherctl doctor` reporta la línea exacta en `known_hosts`. Si reinstalaste tú el VPS, ejecuta `ssh-keygen -R [<VPS_IP>]:<SSH_PORT>`. |
+| `Permission denied` o llave ignorada por permisos abiertos | Interno/Externo Linux o Windows | Linux: `chmod 600 <llave>` · Windows: `icacls C:\tetherctl\keys\id_ed25519 /inheritance:r /grant:r "SYSTEM:(R)" "$($env:USERNAME):(R)"`. |
+| Agente remoto falla con token inválido al arrancar como servicio | Servicio `systemd` o Scheduled Task `S4U` | En Linux añade `Environment="TETHER_AGENT_TOKEN=..."` con `systemctl edit tetherctl-agent`; en Windows usa `setx /M TETHER_AGENT_TOKEN "..."` (nivel Máquina, no solo sesión). |
+| Fallo `No existe la llave` al correr como `SYSTEM` en Windows | Task Scheduler S4U con `~` en rutas | En servicios `SYSTEM` `~` apunta a `C:\Windows\System32\config\systemprofile`. Usa rutas absolutas `C:\\tetherctl\\...`. |
+| Servicio no encuentra `tether.toml` | Servicio en Windows o Linux | Pasa `--config /ruta/tether.toml` (el instalador lo incluye) y/o fija `setx /M TETHER_CONFIG "C:\tetherctl\tether.toml"`. |
+| Firewall corporativo bloquea puerto `22` o `443` | Red del sitio interno | Configura `tunnel_ports = [8080, 8443, 2222, 443, 22]` en el VPS y en el perfil para usar `8080`. |
+| Windows bloquea o oculta `tetherctl.exe` | Windows Defender / SmartScreen | Ejecuta `Unblock-File C:\tetherctl\tetherctl.exe` y `Add-MpPreference -ExclusionPath C:\tetherctl`. |
+| El túnel de usuario muere al cerrar sesión SSH en Linux | `install-service` sin `--system` | Ejecuta `loginctl enable-linger "$USER"` o reinstala con `--system`. |
+| `attach --wait` agota timeout | Externo esperando al interno | Confirma que en el interno `target-rev` está `running` y revisa en el VPS `ss -tln \| grep 9000`. |
+
+---
+
+### J) Apéndice: Ejemplo completo del laboratorio (sustituir valores)
+
+> **Advertencia:** sustituye estos valores por los de tu entorno autorizado y **nunca subas IPs internas o tokens reales a repositorios públicos**.
+
+| Parámetro del laboratorio | Valor de referencia |
+| --- | --- |
+| **VPS Relay** | `149.28.100.218` (Ubuntu 26.04 LTS, `sshd` en `22` y `8080`, `ufw allow 8080/tcp`) |
+| **Servicio interno objetivo** | `172.31.75.151:80` (health check `http://172.31.75.151/visionweb/login.php`) |
+| **Túnel inverso equivalente** | `ssh -p 8080 -N -R 127.0.0.1:9000:172.31.75.151:80 root@149.28.100.218` |
+| **Salto local equivalente** | `ssh -N -L 8080:127.0.0.1:9000 root@149.28.100.218` |
+| **Canal de control del agente** | `127.0.0.1:9010` en el VPS (`TETHER_AGENT_TOKEN`) |
+| **Ciclo de vida (2 días / semanas)** | `cloud_ttl_hours = 0`, `auto_destroy_on_stop = false` |
+
+**`tether.toml` mínimo del Endpoint Interno (ejemplo del laboratorio):**
+```toml
+[agent]
+listen = "127.0.0.1:9010"
+control_port = 9010
+token_env = "TETHER_AGENT_TOKEN"
+ssh_host = "149.28.100.218"
+ssh_port = 8080
+ssh_user = "root"
+identity_file = "~/.ssh/id_ed25519"   # en Windows servicio S4U usar C:\\tetherctl\\keys\\id_ed25519
+profiles = ["visionweb-rev"]
+allow_remote_destroy = false
+name = "endpoint-c"
+
+[profiles.visionweb-rev]
+mode = "reverse"
+ssh_host = "149.28.100.218"
+ssh_port = 8080
+tunnel_ports = [8080, 22]
+ssh_user = "root"
+identity_file = "~/.ssh/id_ed25519"   # en Windows servicio S4U usar C:\\tetherctl\\keys\\id_ed25519
+local_bind = "172.31.75.151:80"
+remote_bind = "127.0.0.1:9000"
+health_url = "http://172.31.75.151/visionweb/login.php"
+check_interval_secs = 20
+max_failures = 3
+keepalive_jitter_secs = 3
+cloud_ttl_hours = 0
+auto_destroy_on_stop = false
+```
+
+**`tether.toml` mínimo del Controlador Externo (ejemplo del laboratorio):**
+```toml
+[endpoints.endpoint-c]
+vps_host = "149.28.100.218"
+vps_port = 8080
+vps_user = "root"
+identity_file = "~/.ssh/id_ed25519"
+control_port = 9010
+token_env = "TETHER_AGENT_TOKEN"
+
+[profiles.visionweb-local]
+mode = "local"
+ssh_host = "149.28.100.218"
+ssh_port = 8080
+ssh_user = "root"
+identity_file = "~/.ssh/id_ed25519"
+local_bind = "127.0.0.1:8080"
+remote_bind = "127.0.0.1:9000"
+health_url = "http://127.0.0.1:8080/visionweb/login.php"
+check_interval_secs = 20
+max_failures = 3
+cloud_ttl_hours = 0
+auto_destroy_on_stop = false
+remote_agent = "endpoint-c"
+```
 
 ---
 
@@ -638,8 +1127,8 @@ tetherctl doctor --profile lab-http --json
 ```
 
 ### Endurecimiento cloud, `tags`, `tunnel_ports`, `max_cost_usd`, `cloud reap` y DuckDNS
-- **Restricción en `/root/.ssh/authorized_keys`:** `cloud create` genera `cloud-init` abriendo todos los puertos de `tunnel_ports` en `sshd` y `ufw`, y antepone a la clave pública:
-  `restrict,port-forwarding,permitlisten="127.0.0.1:<p>"` (repitiendo `permitlisten` por cada puerto configurado).
+- **Restricción en `/root/.ssh/authorized_keys`:** `cloud create` (`v0.3.1+`) genera `cloud-init` deshabilitando `ssh.socket`, abriendo todos los puertos de `tunnel_ports` en `sshd` y `ufw`, y anteponiendo a la clave pública:
+  `restrict,port-forwarding,permitlisten="127.0.0.1:<p>"` para cada puerto de **`tunnel_ports`**, el puerto de **`remote_bind`** y el **`control_port`** del agente (default `9010`).
 - **Fallback de puertos (`tunnel_ports`):** al conectar o crear, se prueban en orden y se guarda el primero alcanzable en `active_tunnel_port`.
 - **Etiquetado cloud (`tags`):** además del `label` (`<label_prefix>-<perfil>`), `cloud create` envía tags `["owner:<TETHER_OWNER>", "profile:<perfil>", "purpose:<TETHER_PURPOSE>"]` (incluyendo `owner` y `purpose` cuando sus variables están definidas) y los muestra en `cloud status` (`TAGS`) y en el panel Cloud de la TUI.
 - **Tope duro de costo (`max_cost_usd`):** si el costo estimado alcanza `max_cost_usd`, `cloud watchdog` detiene los túneles, destruye la instancia y registra el evento en `state/<perfil>.json`.
@@ -697,9 +1186,10 @@ tetherctl doctor --profile lab-http --json
 ```text
 tether-ctl/
 ├── .github/workflows/release.yml   # CI (Ubuntu/Windows) y publicación de releases estáticos
-├── tether.toml.example             # Plantilla v0.3.0 ([cloud], [agent], [endpoints], [profiles])
+├── CHANGELOG.md                    # Historial de cambios (v0.1.0 – v0.3.1)
+├── tether.toml.example             # Plantilla v0.3.1 ([cloud], [agent], [endpoints], [profiles] y combos)
 ├── LICENSE                         # MIT
-├── Cargo.toml                      # Crate binario tetherctl v0.3.0 (edición 2024)
+├── Cargo.toml                      # Crate binario tetherctl v0.3.1 (edición 2024)
 ├── README.md                       # Manual técnico completo (TUI, Win/Linux 2x2 y CLI)
 └── src/
     ├── main.rs                     # Entrypoint, onboarding zero-config, logger rotativo y despacho CLI
