@@ -12,7 +12,7 @@ Diseñada para **diagnóstico de conectividad y auditoría de infraestructura au
 2. [Vista previa de la TUI y qué puedes hacer desde ella](#vista-previa-de-la-tui-y-qué-puedes-hacer-desde-ella)
 3. [Arquitectura y matriz multiplataforma (Windows / Linux 2×2)](#arquitectura-y-matriz-multiplataforma-windows--linux-22)
 4. [Guía paso a paso: Endpoint Interno ↔ Equipo Externo (Linux & Windows)](#guía-paso-a-paso-endpoint-interno--equipo-externo-linux--windows)
-5. [Instalación y compilación](#instalación-y-compilación)
+5. [Instalación en Linux y Windows](#instalación-en-linux-y-windows)
 6. [Referencia completa de `tether.toml` y variables `TETHER_*`](#referencia-completa-de-tethertoml-y-variables-tether_)
 7. [Comandos CLI (`init`, `clean`, `attach`, `doctor`, `cloud`, `session`, `report`)](#comandos-cli-init-clean-attach-doctor-cloud-session-report)
 8. [Modos de vida, resiliencia con jitter y túneles por Ethernet](#modos-de-vida-resiliencia-con-jitter-y-túneles-por-ethernet)
@@ -315,25 +315,133 @@ $env:TETHER_AGENT_TOKEN = "cambia-este-token-largo-aleatorio"
 
 ---
 
-## Instalación y compilación
+## Instalación en Linux y Windows
+
+`tetherctl` se distribuye como **un único binario estático** sin dependencias de Python, Node, Git Bash ni `ssh.exe`. Puedes instalar los binarios precompilados de GitHub Releases o compilar desde código fuente.
+
+### Opción A — Binario estático precompilado (recomendado, no requiere Rust)
+
+Descarga el paquete de tu arquitectura desde [`Releases`](https://github.com/Trsitamskull/tether-ctl/releases/latest) (`tetherctl-linux-x86_64.tar.gz` o `tetherctl-windows-x86_64.zip` + `SHA256SUMS.txt`).
+
+#### En Linux (`x86_64`, binario musl estático)
+
+```bash
+# 1. Descargar paquete y checksums desde el último release
+curl -fsSLO https://github.com/Trsitamskull/tether-ctl/releases/latest/download/tetherctl-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/Trsitamskull/tether-ctl/releases/latest/download/SHA256SUMS.txt
+
+# 2. Verificar integridad SHA-256
+sha256sum -c --ignore-missing SHA256SUMS.txt
+
+# 3. Descomprimir en un directorio temporal
+mkdir -p /tmp/tetherctl-dist
+tar -xzf tetherctl-linux-x86_64.tar.gz -C /tmp/tetherctl-dist
+
+# 4A. Instalación global en el sistema (requiere sudo):
+sudo install -m 0755 /tmp/tetherctl-dist/tetherctl /usr/local/bin/tetherctl
+
+# 4B. O instalación por usuario sin root:
+mkdir -p ~/.local/bin
+install -m 0755 /tmp/tetherctl-dist/tetherctl ~/.local/bin/tetherctl
+export PATH="$HOME/.local/bin:$PATH"   # añade esta línea a ~/.bashrc o ~/.zshrc
+
+# 5. Verificar instalación
+tetherctl --version
+tetherctl --help
+```
+
+#### En Windows (`x86_64`, MSVC CRT estático — PowerShell / Windows Terminal)
+
+No requiere Git Bash ni OpenSSH cliente instalado para el motor `russh` embebido:
+
+```powershell
+# 1. Descargar archivo ZIP y checksums del último release
+New-Item -ItemType Directory -Force -Path "$env:TEMP\tetherctl-dist" | Out-Null
+Invoke-WebRequest "https://github.com/Trsitamskull/tether-ctl/releases/latest/download/tetherctl-windows-x86_64.zip" -OutFile "$env:TEMP\tetherctl-dist\tetherctl.zip"
+Invoke-WebRequest "https://github.com/Trsitamskull/tether-ctl/releases/latest/download/SHA256SUMS.txt" -OutFile "$env:TEMP\tetherctl-dist\SHA256SUMS.txt"
+
+# 2. Verificar hash SHA-256 (compáralo con la línea de tetherctl-windows-x86_64.zip)
+Get-FileHash "$env:TEMP\tetherctl-dist\tetherctl.zip" -Algorithm SHA256
+Get-Content "$env:TEMP\tetherctl-dist\SHA256SUMS.txt" | Select-String "windows"
+
+# 3. Extraer en C:\tetherctl\
+New-Item -ItemType Directory -Force -Path "C:\tetherctl" | Out-Null
+Expand-Archive "$env:TEMP\tetherctl-dist\tetherctl.zip" -DestinationPath "C:\tetherctl" -Force
+
+# 4. Añadir C:\tetherctl al PATH permanente del usuario (o usa "Machine" como Administrador)
+$currentPath = [Environment]::GetEnvironmentVariable("Path", "User")
+if ($currentPath -notlike "*C:\tetherctl*") {
+    [Environment]::SetEnvironmentVariable("Path", "$currentPath;C:\tetherctl", "User")
+}
+
+# 5. Abre una nueva ventana de Windows Terminal / PowerShell y verifica:
+tetherctl --version
+tetherctl --help
+```
+
+---
+
+### Opción B — Compilar e instalar desde código fuente (Rust `stable`)
+
+#### En Linux
+
+Requisitos previos: `git`, compilador C (`gcc` o `clang`) y toolchain Rust (`https://rustup.rs`).
 
 ```bash
 git clone https://github.com/Trsitamskull/tether-ctl.git
 cd tether-ctl
 
+# Instalación directa en ~/.cargo/bin/tetherctl:
+cargo install --path .
+
+# O compilar release y copiar manualmente a /usr/local/bin:
 cargo build --release
-./target/release/tetherctl --help
+sudo install -m 0755 target/release/tetherctl /usr/local/bin/tetherctl
+
+# (Opcional) Binario musl 100% estático (requiere cargo-zigbuild + zig):
+cargo zigbuild --release --target x86_64-unknown-linux-musl
 ```
 
-Binarios estáticos sin dependencias externas:
-```bash
-# Linux musl
-cargo zigbuild --release --target x86_64-unknown-linux-musl
+#### En Windows (PowerShell)
 
-# Windows MSVC con CRT estático
+Requisitos previos: `git`, **Visual Studio Build Tools** (carga de trabajo *Desktop development with C++*) y Rust (`rustup-init.exe`).
+
+```powershell
+git clone https://github.com/Trsitamskull/tether-ctl.git
+cd tether-ctl
+
+# Compilar binario estático MSVC (+crt-static):
 $env:RUSTFLAGS = "-C target-feature=+crt-static"
 cargo build --release --target x86_64-pc-windows-msvc
+
+# Copiar a C:\tetherctl\ (o usar `cargo install --path .` en %USERPROFILE%\.cargo\bin):
+New-Item -ItemType Directory -Force -Path "C:\tetherctl" | Out-Null
+Copy-Item target\x86_64-pc-windows-msvc\release\tetherctl.exe C:\tetherctl\tetherctl.exe
+Copy-Item tether.toml.example C:\tetherctl\tether.toml.example
+
+# Verificar:
+C:\tetherctl\tetherctl.exe --help
 ```
+
+---
+
+### Primer arranque, actualización y desinstalación
+
+- **Primer arranque:** ejecuta `tetherctl` sin argumentos (abre el asistente interactivo en la TUI si aún no hay `tether.toml`) o `tetherctl init --out tether.toml` en modo CLI. También puedes partir de `tether.toml.example`.
+- **Actualización:** basta con repetir el paso de descarga/compilación y reemplazar el único ejecutable (`tetherctl` / `tetherctl.exe`).
+- **Desinstalación limpia (Linux y Windows):**
+  ```bash
+  # 1. Detener y eliminar servicios o tareas programadas instaladas (si aplica):
+  tetherctl uninstall-service --profile <perfil> [--system]
+  tetherctl uninstall-service --agent [--system]
+
+  # 2. (Opcional) Limpiar estado local y logs rotados (NO toca instancias cloud):
+  tetherctl clean --all --yes
+
+  # 3. Borrar el binario:
+  # Linux:   sudo rm -f /usr/local/bin/tetherctl   # o rm -f ~/.local/bin/tetherctl
+  # Windows: Remove-Item C:\tetherctl -Recurse -Force
+  ```
 
 ---
 
