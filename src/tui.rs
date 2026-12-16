@@ -2348,7 +2348,7 @@ fn spawn_remote_logs_viewer(app: &mut AppState, endpoint_name: String) {
                     .map(|arr| {
                         arr.iter()
                             .filter_map(Value::as_str)
-                            .map(|s| sanitize_text(s))
+                            .map(sanitize_text)
                             .collect()
                     })
                     .unwrap_or_else(|| vec!["(Sin líneas de log devueltas)".to_string()]);
