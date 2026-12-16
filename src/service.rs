@@ -56,6 +56,7 @@ impl ServiceSpec {
         })
     }
 
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub fn systemd_unit_name(&self) -> String {
         match self.kind {
             ServiceKind::Tunnel => format!("tetherctl-{}.service", self.service_id),
@@ -102,6 +103,7 @@ pub fn sanitize_service_id(profile: &str) -> Result<String> {
 }
 
 /// Render a systemd service unit file (`After=network-online.target`, `Restart=always`, `RestartSec=5`).
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub fn render_systemd_unit(spec: &ServiceSpec) -> String {
     let wanted_by = if spec.system_scope {
         "multi-user.target"
@@ -143,6 +145,7 @@ pub fn render_systemd_unit(spec: &ServiceSpec) -> String {
     unit
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn quote_systemd_arg(arg: &str) -> String {
     if arg.contains([' ', '\t', '"', '\\']) {
         let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");

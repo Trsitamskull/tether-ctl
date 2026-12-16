@@ -55,7 +55,7 @@ impl Default for CloudConfig {
 
 impl CloudConfig {
     pub fn validate(&self) -> Result<()> {
-        if self.provider.trim().to_ascii_lowercase() != "vultr" {
+        if !self.provider.trim().eq_ignore_ascii_case("vultr") {
             bail!(
                 "Proveedor cloud '{}' no soportado (actualmente solo 'vultr')",
                 self.provider
