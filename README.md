@@ -315,6 +315,80 @@ $env:TETHER_AGENT_TOKEN = "cambia-este-token-largo-aleatorio"
 
 ---
 
+### 4. Recetas completas por combinación (`Linux × Linux`, `Windows × Windows`, `Windows × Linux`, `Linux × Windows`)
+
+#### Caso A — **Linux interno × Linux externo**
+1. **En el VPS puente:** crea el relay con `tetherctl cloud create --profile <p>` (o pulsa `c` en la TUI del equipo externo) y anota su IP (o configura DuckDNS).
+2. **En el Linux interno (Opción 2A):**
+   ```bash
+   sudo install -m 0755 tetherctl /usr/local/bin/tetherctl
+   chmod 700 ~/.ssh && chmod 600 ~/.ssh/id_ed25519
+   export TETHER_AGENT_TOKEN="token-compartido-largo"
+   sudo tetherctl --config /etc/tetherctl/tether.toml install-service --agent --system
+   # Persistir TETHER_AGENT_TOKEN en systemd para sobrevivir a reinicios:
+   sudo systemctl edit tetherctl-agent.service   # añade [Service]\nEnvironment="TETHER_AGENT_TOKEN=..."
+   sudo systemctl restart tetherctl-agent
+   ```
+   La unidad incluye `ExecStartPre` con `nc -z <ssh_host> <ssh_port>` antes de levantar el canal `-R :9010`.
+3. **En el Linux externo (Opción 3A):**
+   ```bash
+   export TETHER_AGENT_TOKEN="token-compartido-largo"
+   eval "$(ssh-agent -s)" && ssh-add ~/.ssh/id_ed25519   # si la llave tiene passphrase
+   tetherctl --config tether.toml                        # abre la TUI
+   ```
+4. **Operación desde la TUI:** con `Tab` enfoca `Endpoints`, selecciona `endpoint-c`, pulsa `s` para arrancar el túnel inverso en el Linux interno, `h` para verificar salud remota, `L` para leer sus logs y luego `Tab` → selecciona tu perfil `-L` local → `s` para abrir tu salto hacia `127.0.0.1:8080`.
+
+#### Caso B — **Windows interno × Windows externo**
+1. **En el Windows interno (Opción 2B — PowerShell como Administrador, sin Git Bash ni `ssh.exe`):**
+   ```powershell
+   icacls "C:\tetherctl\keys\id_ed25519" /inheritance:r /grant:r "SYSTEM:(R)" "$($env:USERNAME):(R)"
+   [Environment]::SetEnvironmentVariable("TETHER_AGENT_TOKEN", "token-compartido-largo", "Machine")
+   $env:TETHER_AGENT_TOKEN = "token-compartido-largo"
+   C:\tetherctl\tetherctl.exe --config C:\tetherctl\tether.toml install-service --agent --system
+   ```
+   La Scheduled Task usa `<BootTrigger>` y `<LogonType>S4U</LogonType>`: mantiene el canal de control `-R` y los túneles `-R` vivos aunque no haya sesión gráfica iniciada o cambie la red.
+2. **En el Windows externo (Opción 3B — Windows Terminal / PowerShell):**
+   ```powershell
+   $env:TETHER_AGENT_TOKEN = "token-compartido-largo"
+   # Opcional si tu llave usa passphrase:
+   # Start-Service ssh-agent; ssh-add "$env:USERPROFILE\.ssh\id_ed25519"
+   .\tetherctl.exe --config C:\tetherctl\tether.toml
+   ```
+3. **Operación desde la TUI (y alternativa CLI `attach`):** dentro de Windows Terminal ves `[OK] endpoint-c` en `Endpoints`; desde allí lanzas `s` / `x` / `h` / `L` sobre el Windows interno, y en el perfil local (`salto-desde-vps`) pulsas `s` para enlazar `localhost:8080` (o en CLI ejecutas `.\tetherctl.exe attach --profile salto-desde-vps --wait`).
+
+#### Caso C — **Windows interno × Linux externo**
+- **Interno (Windows):** sigue exactamente la **Opción 2B** (Scheduled Task `S4U` con `TETHER_AGENT_TOKEN` a nivel `Machine`).
+- **Externo (Linux):** sigue la **Opción 3A** (`tetherctl --config tether.toml` o `tetherctl remote --endpoint endpoint-c ...`). Desde la TUI de Fedora/Ubuntu controlas el agente Windows sin tocar la máquina Windows.
+
+#### Caso D — **Linux interno × Windows externo**
+- **Interno (Linux):** sigue la **Opción 2A** (`systemd` + `ExecStartPre` + `TETHER_AGENT_TOKEN` en drop-in).
+- **Externo (Windows):** abre **Windows Terminal** siguiendo la **Opción 3B**. Desde la TUI en Windows ves y controlas el servidor Linux remoto (`s`, `x`, `h`, `L`, `d` doble confirmación).
+
+---
+
+### 5. Flujo operativo 100% desde la TUI (funciones previas + nuevas `v0.3.0`)
+
+Todo el ciclo de vida —tanto lo existente en versiones previas como las capacidades nuevas de `v0.3.0`— puede ejecutarse sin salir de `tetherctl` (ya sea con atajo directo o abriendo la **Paleta de Comandos** con **`:`** o **`Ctrl+P`**):
+
+1. **Primer arranque y gestión de perfiles (`n`, `e`, `Enter`)**
+   - Si no existe `tether.toml`, `tetherctl` abre automáticamente el **`Asistente: Nuevo perfil`** (`n` en cualquier momento). Rellena `nombre_perfil`, `mode` (`local`/`reverse`), `ssh_host`, `ssh_port`, `ssh_user`, `identity_file`, `local_bind`, `remote_bind`, `health_url` y `cloud_ttl_hours`, navega con `Tab`/`↑`/`↓` y guarda con `Enter` (valida antes de escribir).
+   - Pulsa **`e`** para modificar un perfil existente (`ssh_host`, `tunnel_ports` CSV, `max_cost_usd`, TTL) y **`Enter`** para ver su detalle completo (incluyendo `keepalive_jitter_secs` y `proxy_command`).
+2. **Preflight diagnóstico antes de conectar (`D` o `: doctor`)**
+   - Pulsa **`D`** para ejecutar `doctor` en segundo plano con spinner en la barra superior: abre un modal coloreado (`PASS` verde, `WARN` amarillo, `FAIL` rojo) comprobando config, llave privada, `known_hosts`, DNS, puertos TCP y estado cloud.
+3. **Ciclo de vida Cloud y sesión de un solo paso (`c`, `S`, `u`, `: cloud-reap`)**
+   - Pulsa **`c`** para crear o recrear la instancia Vultr (muestra etiquetas `Tags:` como `owner:...`, `profile:...`, `purpose:...` y la barra `Gauge` de Costo/TTL con alertas al **75%** y **90%**).
+   - Pulsa **`S`** (`: session-start`) para ejecutar el flujo completo: crea instancia si falta, arranca el túnel y lanza el health check inicial mostrando un **toast** en la barra superior.
+   - Si recreaste el VPS y cambió la IP, pulsa **`u`** (`: cloud-dns`) para actualizar DuckDNS al instante; si quedaron instancias huérfanas, usa **`:` → `cloud-reap`** con modal de confirmación.
+4. **Operación de túneles Locales y Remotos (`Tab` → `Endpoints`, `s`, `x`, `h`, `L`, `d`)**
+   - Con **`Tab` / `Shift+Tab`** muévete entre `Perfiles`, `Endpoints`, `Cloud`, `Túneles` y `Logs` (la barra inferior adapta las teclas mostradas al panel activo `▶`).
+   - Elige `Este equipo [LOCAL]` o un endpoint remoto (`endpoint-c`): **`s`** inicia, **`x`** detiene, **`h`** ejecuta health check y alimenta la gráfica **Sparkline** (últimos 60 checks), **`L`** trae las últimas 80 líneas de log del agente remoto en un modal desplazable, y **`d`** destruye la nube (**doble confirmación** en endpoints remotos).
+5. **Logs, reportes exportables, limpieza y pánico (`l`, `/`, `Ctrl+L`, `R` → `y`/`w`, `: clean`, `P`)**
+   - En `Logs`, usa **rueda del ratón** o `j`/`k` para hacer scroll, **`l`** para rotar nivel (`TODOS`/`INFO`/`WARN`/`ERROR`), **`/`** para buscar y **`Ctrl+L`** para limpiar la vista.
+   - Pulsa **`R`** para abrir el visor de reporte Markdown en tiempo real: **`y`/`c`** lo copia al portapapeles y **`w`** guarda directamente `report-<perfil>.md` y `report-<perfil>.json` (con SHA-256 y fila `registro_pruebas.md`).
+   - Usa **`:` → `clean`** para borrar estado/logs locales en disco sin tocar instancias cloud, **`r`** para refrescar manualmente y **`P`** (**Botón de Pánico**) para detener todos los túneles y destruir todas las instancias efímeras de una vez.
+
+---
+
 ## Instalación en Linux y Windows
 
 `tetherctl` se distribuye como **un único binario estático** sin dependencias de Python, Node, Git Bash ni `ssh.exe`. Puedes instalar los binarios precompilados de GitHub Releases o compilar desde código fuente.
