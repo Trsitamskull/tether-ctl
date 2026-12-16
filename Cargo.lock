@@ -2750,6 +2750,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ratatui-textarea"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "81f352556099c227d581a48fc7791c8f8569ad9a472a85fa8e4910c33fe1b19a"
+dependencies = [
+ "ratatui-core",
+ "ratatui-crossterm",
+ "ratatui-widgets",
+ "unicode-segmentation",
+ "unicode-width",
+]
+
+[[package]]
 name = "ratatui-widgets"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3712,7 +3725,7 @@ dependencies = [
 
 [[package]]
 name = "tetherctl"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3721,12 +3734,15 @@ dependencies = [
  "comfy-table",
  "crossterm",
  "dirs",
+ "hex",
  "keyring",
  "ratatui",
+ "ratatui-textarea",
  "reqwest",
  "russh",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "socket2 0.5.10",
  "thiserror 2.0.21",
  "throbber-widgets-tui",

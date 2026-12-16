@@ -13,12 +13,16 @@ use tokio::process::{Child, Command};
 use tracing::{info, warn};
 
 use crate::cloud::CloudStateStore;
-use crate::config::{ProfileConfig, SshBackend, TunnelMode};
+use crate::config::{Config, ProfileConfig, SshBackend, TunnelMode, parse_host_port};
 use crate::health::{HealthResult, check_health, check_tcp_port, sanitize_text};
-use crate::ssh;
+use crate::ssh::{
+    self, HostKeyCheckStatus, connect_russh_session, open_direct_tcpip_channel, probe_host_key_status,
+    probe_ssh_banner, select_reachable_tunnel_port,
+};
 
 const BACKOFF_STEPS_SECS: [u64; 5] = [3, 5, 10, 20, 30];
 const MAX_RECENT_ERRORS: usize = 20;
+const MAX_LATENCY_HISTORY: usize = 60;
 const HEALTHY_RESET_SECS: u64 = 60;
 const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_LOG_ROTATIONS: usize = 3;
@@ -74,7 +78,7 @@ pub struct SanitizedError {
     pub message: String,
 }
 
-/// Persistent runtime snapshot for a tunnel profile, read by `status`, `tui`, and `report`.
+/// Persistent runtime snapshot for a tunnel profile, read by `status`, `tui`, `agent`, and `report`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileRuntimeState {
     pub profile: String,
@@ -83,14 +87,24 @@ pub struct ProfileRuntimeState {
     pub remote_bind: String,
     pub ssh_host: String,
     pub ssh_port: u16,
+    #[serde(default)]
+    pub active_tunnel_port: Option<u16>,
+    #[serde(default)]
+    pub control_channel_connected: bool,
+    #[serde(default)]
+    pub remote_endpoint_name: Option<String>,
     pub state: TunnelState,
     pub supervisor_pid: Option<u32>,
     pub tunnel_pid: Option<u32>,
     pub started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub session_ended_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
     pub restart_count: u64,
     pub consecutive_failures: u32,
     pub last_health: Option<HealthResult>,
+    #[serde(default)]
+    pub latency_history: Vec<u64>,
     pub recent_errors: Vec<SanitizedError>,
 }
 
@@ -104,7 +118,7 @@ impl ProfileRuntimeState {
         Some(secs.max(0) as u64)
     }
 
-    fn push_error(&mut self, msg: String) {
+    pub fn push_error(&mut self, msg: String) {
         let clean = sanitize_text(msg.trim());
         if clean.is_empty() {
             return;
@@ -116,6 +130,19 @@ impl ProfileRuntimeState {
         if self.recent_errors.len() > MAX_RECENT_ERRORS {
             let drain_count = self.recent_errors.len() - MAX_RECENT_ERRORS;
             self.recent_errors.drain(0..drain_count);
+        }
+    }
+
+    pub fn record_external_error(&mut self, msg: String) {
+        self.push_error(msg);
+        self.updated_at = Utc::now();
+    }
+
+    pub fn push_latency(&mut self, latency_ms: u64) {
+        self.latency_history.push(latency_ms);
+        if self.latency_history.len() > MAX_LATENCY_HISTORY {
+            let drain = self.latency_history.len() - MAX_LATENCY_HISTORY;
+            self.latency_history.drain(0..drain);
         }
     }
 }
@@ -310,6 +337,12 @@ impl StateStore {
                 self.dir.display()
             )
         })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700));
+        }
+
         let target = self.state_path(&state.profile);
         let tmp = target.with_extension("json.tmp");
         let payload = serde_json::to_string_pretty(state)?;
@@ -426,8 +459,7 @@ pub fn terminate_pid(pid: u32) -> Result<()> {
     Ok(())
 }
 
-/// Spawn a detached background supervisor (`tetherctl --config <cfg> up --profile <p>`)
-/// used by `session start` and the TUI `s` shortcut.
+/// Spawn a detached background supervisor (`tetherctl --config <cfg> up --profile <p>`).
 pub fn spawn_detached_supervisor(config_path: &Path, profile_name: &str) -> Result<u32> {
     let store = StateStore::default_store();
     if let Some(existing) = store.load_state(profile_name)
@@ -485,7 +517,6 @@ pub fn stop_profile_tunnel(profile_name: &str) -> Result<bool> {
         stopped_any = true;
     }
 
-    // Brief wait so child processes release ports cleanly.
     for _ in 0..10 {
         let sup_alive = state.supervisor_pid.is_some_and(is_pid_alive);
         let tun_alive = state.tunnel_pid.is_some_and(is_pid_alive);
@@ -499,22 +530,43 @@ pub fn stop_profile_tunnel(profile_name: &str) -> Result<bool> {
     Ok(stopped_any)
 }
 
-/// Resolve `ssh_host = "auto"` using local cloud state when present.
-pub fn resolve_effective_profile(profile_name: &str, profile: &ProfileConfig) -> Result<ProfileConfig> {
-    if profile.ssh_host.trim().eq_ignore_ascii_case("auto") {
-        let cloud_store = CloudStateStore::default_store();
-        if let Some(cloud_state) = cloud_store.load_state(profile_name)
-            && !cloud_state.ip.trim().is_empty()
-            && cloud_state.ip != "0.0.0.0"
-        {
-            let port = profile.effective_tunnel_port();
-            return Ok(profile.with_ssh_override(cloud_state.ip, port));
+/// Resolve `ssh_host = "auto"` and fallback `tunnel_ports` using live cloud state and TCP reachability.
+pub async fn resolve_effective_profile(
+    profile_name: &str,
+    profile: &ProfileConfig,
+) -> Result<ProfileConfig> {
+    let cloud_store = CloudStateStore::default_store();
+    let cloud_state = cloud_store.load_state(profile_name);
+
+    let (host, candidate_ports) = if profile.ssh_host.trim().eq_ignore_ascii_case("auto") {
+        let Some(cs) = cloud_state else {
+            bail!(
+                "El perfil '{profile_name}' usa ssh_host = \"auto\" pero no hay instancia cloud activa. Ejecuta 'tetherctl cloud create --profile {profile_name}' o 'tetherctl session start --profile {profile_name}'."
+            );
+        };
+        if cs.ip.trim().is_empty() || cs.ip == "0.0.0.0" {
+            bail!("La instancia cloud de '{profile_name}' aún no tiene IP pública válida.");
         }
-        bail!(
-            "El perfil '{profile_name}' usa ssh_host = \"auto\" pero no hay instancia cloud activa. Ejecuta 'tetherctl cloud create --profile {profile_name}' o 'tetherctl session start --profile {profile_name}'."
-        );
-    }
-    Ok(profile.clone())
+        let mut ports = profile.effective_tunnel_ports();
+        if !ports.contains(&cs.tunnel_port) {
+            ports.insert(0, cs.tunnel_port);
+        }
+        (cs.ip, ports)
+    } else {
+        let mut ports = profile.effective_tunnel_ports();
+        if ports.is_empty() {
+            ports.push(profile.ssh_port);
+        }
+        (profile.ssh_host.clone(), ports)
+    };
+
+    let (selected_port, _) = if candidate_ports.len() > 1 {
+        select_reachable_tunnel_port(&host, &candidate_ports, Duration::from_secs(2)).await
+    } else {
+        (candidate_ports[0], true)
+    };
+
+    Ok(profile.with_ssh_override(host, selected_port))
 }
 
 /// Format seconds into `Xd Xh Xm Xs` or `Xh Xm Xs`.
@@ -535,13 +587,13 @@ pub fn format_duration(secs: u64) -> String {
 }
 
 /// Supervise a tunnel profile with exponential backoff (3s..30s), zombie-tunnel watchdog,
-/// suspend/wake detection, and clean shutdown handling.
+/// suspend/wake detection, port fallback tracking, and clean shutdown handling.
 pub async fn run_supervisor(
     config_path: &Path,
     profile_name: &str,
     profile: &ProfileConfig,
 ) -> Result<()> {
-    let effective_profile = resolve_effective_profile(profile_name, profile)?;
+    let effective_profile = resolve_effective_profile(profile_name, profile).await?;
     let abs_config = fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
     let store = StateStore::default_store();
     let mut backoff = BackoffSchedule::new();
@@ -553,14 +605,19 @@ pub async fn run_supervisor(
         remote_bind: effective_profile.remote_bind.clone(),
         ssh_host: effective_profile.ssh_host.clone(),
         ssh_port: effective_profile.ssh_port,
+        active_tunnel_port: Some(effective_profile.ssh_port),
+        control_channel_connected: false,
+        remote_endpoint_name: effective_profile.remote_agent.clone(),
         state: TunnelState::Reconnecting,
         supervisor_pid: Some(std::process::id()),
         tunnel_pid: None,
         started_at: None,
+        session_ended_at: None,
         updated_at: Utc::now(),
         restart_count: 0,
         consecutive_failures: 0,
         last_health: None,
+        latency_history: Vec::new(),
         recent_errors: Vec::new(),
     };
     let _ = store.save_state(&state);
@@ -569,11 +626,12 @@ pub async fn run_supervisor(
     tokio::pin!(shutdown);
 
     loop {
-        // Re-resolve in case a cloud recreate updated the IP between restarts.
         let active_profile = resolve_effective_profile(profile_name, profile)
+            .await
             .unwrap_or_else(|_| effective_profile.clone());
         state.ssh_host = active_profile.ssh_host.clone();
         state.ssh_port = active_profile.ssh_port;
+        state.active_tunnel_port = Some(active_profile.ssh_port);
 
         let mut child = match spawn_tunnel_child(&abs_config, profile_name, &active_profile) {
             Ok(c) => c,
@@ -615,7 +673,10 @@ pub async fn run_supervisor(
 
         state.state = TunnelState::Running;
         state.tunnel_pid = child_pid;
-        state.started_at = Some(Utc::now());
+        if state.started_at.is_none() {
+            state.started_at = Some(Utc::now());
+        }
+        state.session_ended_at = None;
         state.consecutive_failures = 0;
         state.updated_at = Utc::now();
         let _ = store.save_state(&state);
@@ -765,6 +826,7 @@ async fn run_probe_cycle(profile: &ProfileConfig, state: &mut ProfileRuntimeStat
                 state.push_error(format!("Health HTTP falló: {err}"));
             }
         }
+        state.push_latency(health.latency_ms);
         state.last_health = Some(health);
     }
 
@@ -772,6 +834,381 @@ async fn run_probe_cycle(profile: &ProfileConfig, state: &mut ProfileRuntimeStat
         state.consecutive_failures += 1;
     } else {
         state.consecutive_failures = 0;
+    }
+}
+
+/// Attach a local (`-L`) profile to a VPS only once `<vps>:<remote_bind>` is actually listening
+/// (pushed by the remote reverse endpoint). With `wait = true`, retries until `timeout_secs`.
+pub async fn run_attach(
+    config_path: &Path,
+    profile_name: &str,
+    profile: &ProfileConfig,
+    wait: bool,
+    timeout_secs: u64,
+) -> Result<()> {
+    if profile.mode != TunnelMode::Local {
+        bail!("'attach' aplica únicamente a perfiles en modo 'local' (-L)");
+    }
+    validate_profile_for_up(profile)?;
+
+    let effective = resolve_effective_profile(profile_name, profile).await?;
+    let (remote_host, remote_port) = parse_host_port(&effective.remote_bind)?;
+    let identity_path = effective.expanded_identity_file()?;
+    let known_hosts = effective.expanded_known_hosts()?;
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    loop {
+        let probe_res = match connect_russh_session(
+            &effective.ssh_host,
+            effective.ssh_port,
+            &effective.ssh_user,
+            identity_path.as_deref(),
+            &known_hosts,
+            false,
+            None,
+        )
+        .await
+        {
+            Ok((handle, _rx)) => open_direct_tcpip_channel(&handle, &remote_host, remote_port)
+                .await
+                .map(|_| ()),
+            Err(e) => Err(e),
+        };
+
+        match probe_res {
+            Ok(()) => {
+                println!(
+                    "Endpoint remoto listo en {}:{} a través de {}:{}; abriendo túnel local '{}'...",
+                    remote_host,
+                    remote_port,
+                    effective.ssh_host,
+                    effective.ssh_port,
+                    profile_name
+                );
+                return run_supervisor(config_path, profile_name, profile).await;
+            }
+            Err(err) => {
+                if !wait {
+                    bail!(
+                        "El endpoint remoto aún no está empujando el túnel en {}:{} ({}). Usa '--wait' para reintentar.",
+                        remote_host,
+                        remote_port,
+                        sanitize_text(&err.to_string())
+                    );
+                }
+                if Instant::now() >= deadline {
+                    bail!(
+                        "Timeout ({timeout_secs}s): el endpoint remoto no expuso {}:{} en {}:{}",
+                        remote_host,
+                        remote_port,
+                        effective.ssh_host,
+                        effective.ssh_port
+                    );
+                }
+                info!(
+                    profile = %profile_name,
+                    remote_bind = %effective.remote_bind,
+                    "Esperando a que el endpoint remoto empuje el túnel..."
+                );
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckStatus {
+    Pass,
+    Warn,
+    Fail,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorCheck {
+    pub name: String,
+    pub status: CheckStatus,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub profile: String,
+    pub ok: bool,
+    pub checks: Vec<DoctorCheck>,
+}
+
+/// Run preflight diagnostics (`doctor`) checking config, key/permissions, DNS, TCP ports,
+/// SSH banner, `known_hosts`, `health_url`, and cloud state without making mutating calls.
+pub async fn run_doctor(
+    config_path: &Path,
+    cfg: &Config,
+    profile_name: &str,
+) -> DoctorReport {
+    let mut checks = Vec::new();
+    let mut has_fail = false;
+
+    let Some(profile) = cfg.profiles.get(profile_name) else {
+        checks.push(DoctorCheck {
+            name: "config".to_string(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "Perfil '{profile_name}' no encontrado en {}",
+                config_path.display()
+            ),
+        });
+        return DoctorReport {
+            profile: profile_name.to_string(),
+            ok: false,
+            checks,
+        };
+    };
+
+    match profile.validate(profile_name) {
+        Ok(()) => checks.push(DoctorCheck {
+            name: "config".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!("Configuración válida en {}", config_path.display()),
+        }),
+        Err(e) => {
+            has_fail = true;
+            checks.push(DoctorCheck {
+                name: "config".to_string(),
+                status: CheckStatus::Fail,
+                detail: sanitize_text(&e.to_string()),
+            });
+        }
+    }
+
+    match profile.expanded_identity_file() {
+        Ok(Some(id_path)) => {
+            if id_path.exists() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = fs::metadata(&id_path)
+                        .map(|m| m.permissions().mode() & 0o777)
+                        .unwrap_or(0o600);
+                    if mode & 0o077 != 0 {
+                        checks.push(DoctorCheck {
+                            name: "identity_file".to_string(),
+                            status: CheckStatus::Warn,
+                            detail: format!(
+                                "{} existe pero tiene permisos {:03o} (recomendado 0600)",
+                                id_path.display(),
+                                mode
+                            ),
+                        });
+                    } else {
+                        checks.push(DoctorCheck {
+                            name: "identity_file".to_string(),
+                            status: CheckStatus::Pass,
+                            detail: format!("{} presente (permisos {:03o})", id_path.display(), mode),
+                        });
+                    }
+                }
+                #[cfg(not(unix))]
+                checks.push(DoctorCheck {
+                    name: "identity_file".to_string(),
+                    status: CheckStatus::Pass,
+                    detail: format!("{} presente", id_path.display()),
+                });
+            } else {
+                has_fail = true;
+                checks.push(DoctorCheck {
+                    name: "identity_file".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!("Llave privada no encontrada: {}", id_path.display()),
+                });
+            }
+        }
+        Ok(None) => {
+            let sock = std::env::var("SSH_AUTH_SOCK").ok();
+            let status = if sock.as_deref().is_some_and(|s| !s.is_empty()) || cfg!(windows) {
+                CheckStatus::Pass
+            } else {
+                CheckStatus::Warn
+            };
+            checks.push(DoctorCheck {
+                name: "identity_file".to_string(),
+                status,
+                detail: "identity_file omitido; autenticará mediante ssh-agent".to_string(),
+            });
+        }
+        Err(e) => {
+            has_fail = true;
+            checks.push(DoctorCheck {
+                name: "identity_file".to_string(),
+                status: CheckStatus::Fail,
+                detail: sanitize_text(&e.to_string()),
+            });
+        }
+    }
+
+    let cloud_state = CloudStateStore::default_store().load_state(profile_name);
+    let target_host = if profile.ssh_host.trim().eq_ignore_ascii_case("auto") {
+        cloud_state
+            .as_ref()
+            .map(|c| c.ip.clone())
+            .unwrap_or_default()
+    } else {
+        profile.ssh_host.clone()
+    };
+
+    if target_host.is_empty() {
+        checks.push(DoctorCheck {
+            name: "cloud_state".to_string(),
+            status: CheckStatus::Warn,
+            detail: "ssh_host = 'auto' sin instancia cloud activa registrada".to_string(),
+        });
+    } else {
+        if let Some(cs) = &cloud_state {
+            let now = Utc::now();
+            let cost = cs.estimated_cost_usd(now);
+            let status = if cs.is_cost_exceeded(now) || (!cs.is_persistent() && cs.is_ttl_expired(now))
+            {
+                CheckStatus::Warn
+            } else {
+                CheckStatus::Pass
+            };
+            checks.push(DoctorCheck {
+                name: "cloud_state".to_string(),
+                status,
+                detail: format!(
+                    "Instancia {} ({}) | costo ${:.4} USD | TTL: {}",
+                    cs.instance_id,
+                    cs.ip,
+                    cost,
+                    cs.format_ttl_remaining(now)
+                ),
+            });
+        }
+
+        let ports = profile.effective_tunnel_ports();
+        let primary_port = ports.first().copied().unwrap_or(profile.ssh_port);
+
+        match tokio::net::lookup_host((target_host.as_str(), primary_port))
+            .await
+            .map(|mut addrs| addrs.next().is_some())
+        {
+            Ok(true) => checks.push(DoctorCheck {
+                name: "dns".to_string(),
+                status: CheckStatus::Pass,
+                detail: format!("Host '{target_host}' resuelto correctamente"),
+            }),
+            Ok(false) | Err(_) => {
+                has_fail = true;
+                checks.push(DoctorCheck {
+                    name: "dns".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!("No se pudo resolver DNS para '{target_host}'"),
+                });
+            }
+        }
+
+        let (reachable_port, any_open) =
+            select_reachable_tunnel_port(&target_host, &ports, Duration::from_secs(3)).await;
+        if any_open {
+            checks.push(DoctorCheck {
+                name: "ssh_tcp".to_string(),
+                status: CheckStatus::Pass,
+                detail: format!("{target_host}:{reachable_port} accesible (de {:?})", ports),
+            });
+
+            match probe_ssh_banner(&target_host, reachable_port, Duration::from_secs(3)).await {
+                Ok(banner) => checks.push(DoctorCheck {
+                    name: "ssh_banner".to_string(),
+                    status: CheckStatus::Pass,
+                    detail: banner,
+                }),
+                Err(e) => {
+                    has_fail = true;
+                    checks.push(DoctorCheck {
+                        name: "ssh_banner".to_string(),
+                        status: CheckStatus::Fail,
+                        detail: sanitize_text(&e.to_string()),
+                    });
+                }
+            }
+
+            let kh_path = profile
+                .expanded_known_hosts()
+                .unwrap_or_else(|_| PathBuf::from("~/.ssh/known_hosts"));
+            match probe_host_key_status(&target_host, reachable_port, &kh_path, Duration::from_secs(5))
+                .await
+            {
+                HostKeyCheckStatus::Known => checks.push(DoctorCheck {
+                    name: "known_hosts".to_string(),
+                    status: CheckStatus::Pass,
+                    detail: format!("Host key coincide con {}", kh_path.display()),
+                }),
+                HostKeyCheckStatus::New => checks.push(DoctorCheck {
+                    name: "known_hosts".to_string(),
+                    status: CheckStatus::Warn,
+                    detail: format!(
+                        "Host nuevo; StrictHostKeyChecking=accept-new lo registrará en {}",
+                        kh_path.display()
+                    ),
+                }),
+                HostKeyCheckStatus::KeyChanged { line } => {
+                    has_fail = true;
+                    checks.push(DoctorCheck {
+                        name: "known_hosts".to_string(),
+                        status: CheckStatus::Fail,
+                        detail: format!(
+                            "ALERTA MITM: la llave del host cambió respecto a {} línea {line}",
+                            kh_path.display()
+                        ),
+                    });
+                }
+                HostKeyCheckStatus::Unreachable(msg) => {
+                    has_fail = true;
+                    checks.push(DoctorCheck {
+                        name: "known_hosts".to_string(),
+                        status: CheckStatus::Fail,
+                        detail: msg,
+                    });
+                }
+            }
+        } else {
+            has_fail = true;
+            checks.push(DoctorCheck {
+                name: "ssh_tcp".to_string(),
+                status: CheckStatus::Fail,
+                detail: format!("Ningún puerto en {:?} está abierto en {target_host}", ports),
+            });
+        }
+    }
+
+    let health_url = profile.effective_health_url();
+    let health = check_health(&health_url, Duration::from_secs(3)).await;
+    if health.reachable {
+        checks.push(DoctorCheck {
+            name: "health_url".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "{} -> HTTP {} ({} ms)",
+                health.url,
+                health.http_status.unwrap_or(0),
+                health.latency_ms
+            ),
+        });
+    } else {
+        checks.push(DoctorCheck {
+            name: "health_url".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "{} no responde aún (normal si el túnel no está levantado): {}",
+                health.url,
+                health.error.unwrap_or_else(|| "sin respuesta".to_string())
+            ),
+        });
+    }
+
+    DoctorReport {
+        profile: profile_name.to_string(),
+        ok: !has_fail,
+        checks,
     }
 }
 
@@ -825,6 +1262,7 @@ async fn terminate_child(child: &mut Child) {
 fn mark_stopped(store: &StateStore, state: &mut ProfileRuntimeState) {
     state.state = TunnelState::Stopped;
     state.tunnel_pid = None;
+    state.session_ended_at = Some(Utc::now());
     state.updated_at = Utc::now();
     let _ = store.save_state(state);
 }
@@ -867,22 +1305,28 @@ pub fn load_or_default_state(
         remote_bind: profile.remote_bind.clone(),
         ssh_host: profile.ssh_host.clone(),
         ssh_port: profile.ssh_port,
+        active_tunnel_port: None,
+        control_channel_connected: false,
+        remote_endpoint_name: profile.remote_agent.clone(),
         state: TunnelState::Stopped,
         supervisor_pid: None,
         tunnel_pid: None,
         started_at: None,
+        session_ended_at: None,
         updated_at: Utc::now(),
         restart_count: 0,
         consecutive_failures: 0,
         last_health: None,
+        latency_history: Vec::new(),
         recent_errors: Vec::new(),
     }
 }
 
-/// Validate SSH key existence before launching supervisor.
+/// Validate SSH key existence (when `identity_file` is explicitly configured) before launching supervisor.
 pub fn validate_profile_for_up(profile: &ProfileConfig) -> Result<()> {
-    let identity = profile.expanded_identity_file()?;
-    if !identity.exists() {
+    if let Some(identity) = profile.expanded_identity_file()?
+        && !identity.exists()
+    {
         bail!(
             "No existe la llave privada SSH configurada: {}",
             identity.display()
@@ -895,6 +1339,7 @@ pub fn validate_profile_for_up(profile: &ProfileConfig) -> Result<()> {
 mod tests {
     use super::*;
     use std::io::Write;
+    use tokio::net::TcpListener;
 
     #[test]
     fn backoff_follows_exact_sequence_and_resets() {
@@ -923,14 +1368,19 @@ mod tests {
             remote_bind: "127.0.0.1:9000".to_string(),
             ssh_host: "203.0.113.10".to_string(),
             ssh_port: 22,
+            active_tunnel_port: Some(8080),
+            control_channel_connected: true,
+            remote_endpoint_name: Some("endpoint-c".to_string()),
             state: TunnelState::Running,
             supervisor_pid: Some(std::process::id()),
             tunnel_pid: Some(12345),
             started_at: Some(Utc::now()),
+            session_ended_at: None,
             updated_at: Utc::now(),
             restart_count: 1,
             consecutive_failures: 0,
             last_health: None,
+            latency_history: vec![12, 15, 11],
             recent_errors: vec![],
         };
 
@@ -938,7 +1388,8 @@ mod tests {
         let loaded = store.load_state("lab-http").unwrap();
         assert_eq!(loaded.profile, "lab-http");
         assert_eq!(loaded.state, TunnelState::Running);
-        assert_eq!(loaded.tunnel_pid, Some(12345));
+        assert_eq!(loaded.active_tunnel_port, Some(8080));
+        assert_eq!(loaded.latency_history, vec![12, 15, 11]);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
@@ -952,14 +1403,19 @@ mod tests {
             remote_bind: "127.0.0.1:9000".to_string(),
             ssh_host: "203.0.113.10".to_string(),
             ssh_port: 22,
+            active_tunnel_port: None,
+            control_channel_connected: false,
+            remote_endpoint_name: None,
             state: TunnelState::Running,
             supervisor_pid: Some(u32::MAX - 1),
             tunnel_pid: Some(u32::MAX - 2),
             started_at: Some(Utc::now()),
+            session_ended_at: None,
             updated_at: Utc::now(),
             restart_count: 0,
             consecutive_failures: 0,
             last_health: None,
+            latency_history: vec![],
             recent_errors: vec![],
         };
         let eff = effective_state(state);
@@ -986,5 +1442,89 @@ mod tests {
         assert!(PathBuf::from(format!("{}.1", log_path.display())).exists());
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn doctor_detects_missing_identity_and_closed_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let mut cfg = Config {
+            cloud: None,
+            agent: None,
+            remote_endpoints: Default::default(),
+            profiles: Default::default(),
+        };
+        cfg.profiles.insert(
+            "broken".to_string(),
+            ProfileConfig {
+                mode: TunnelMode::Local,
+                ssh_host: "127.0.0.1".to_string(),
+                ssh_port: closed_port,
+                tunnel_port: None,
+                tunnel_ports: vec![],
+                ssh_user: "audit".to_string(),
+                identity_file: Some("/nonexistent/path/id_ed25519_does_not_exist".to_string()),
+                local_bind: "127.0.0.1:18080".to_string(),
+                remote_bind: "127.0.0.1:9000".to_string(),
+                health_url: None,
+                check_interval_secs: 20,
+                max_failures: 3,
+                backend: SshBackend::Russh,
+                known_hosts_file: None,
+                cloud_ttl_hours: 0,
+                auto_destroy_on_stop: false,
+                label_prefix: "tether".to_string(),
+                cloud_region: None,
+                cloud_plan: None,
+                cloud_os: None,
+                duckdns_domain: None,
+                remote_agent: None,
+                max_cost_usd: None,
+            },
+        );
+
+        let rep = run_doctor(Path::new("tether.toml"), &cfg, "broken").await;
+        assert!(!rep.ok);
+        assert!(rep
+            .checks
+            .iter()
+            .any(|c| c.name == "identity_file" && c.status == CheckStatus::Fail));
+        assert!(rep
+            .checks
+            .iter()
+            .any(|c| c.name == "ssh_tcp" && c.status == CheckStatus::Fail));
+    }
+
+    #[test]
+    fn known_hosts_check_detects_changed_host_key() {
+        let tmp = std::env::temp_dir().join(format!("tetherctl-kh-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let kh_path = tmp.join("known_hosts");
+
+        let seed1 = [1u8; 32];
+        let seed2 = [2u8; 32];
+        let k1 = russh::keys::PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&seed1));
+        let k2 = russh::keys::PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&seed2));
+
+        russh::keys::known_hosts::learn_known_hosts_path(
+            "203.0.113.10",
+            22,
+            k1.public_key(),
+            &kh_path,
+        )
+        .unwrap();
+
+        let res = russh::keys::known_hosts::check_known_hosts_path(
+            "203.0.113.10",
+            22,
+            k2.public_key(),
+            &kh_path,
+        );
+        assert!(matches!(res, Err(russh::keys::Error::KeyChanged { .. })));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

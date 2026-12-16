@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "tetherctl",
     version,
-    about = "Administrador multiplataforma de túneles SSH locales e inversos con TUI interactiva, ciclo de vida cloud y watchdog",
+    about = "Administrador multiplataforma de túneles SSH locales e inversos con TUI interactiva, control remoto de endpoints, ciclo de vida cloud y watchdog",
     propagate_version = true
 )]
 pub struct Cli {
@@ -44,6 +44,41 @@ pub enum Commands {
         /// Nombre del perfil en tether.toml
         #[arg(short, long, env = "TETHER_PROFILE")]
         profile: Option<String>,
+    },
+
+    /// Adjunta un perfil local (-L) verificando antes que el remoto esté empujando el túnel en el VPS
+    Attach {
+        /// Nombre del perfil en tether.toml
+        #[arg(short, long, env = "TETHER_PROFILE")]
+        profile: Option<String>,
+
+        /// Reintenta hasta que el endpoint remoto esté activo en <vps>:<remote_bind>
+        #[arg(long)]
+        wait: bool,
+
+        /// Timeout máximo de espera en segundos cuando se usa --wait
+        #[arg(long, default_value_t = 120)]
+        timeout: u64,
+    },
+
+    /// Ejecuta diagnóstico preflight (DNS, TCP, banner SSH, llave, known_hosts, health_url y cloud)
+    Doctor {
+        /// Nombre del perfil en tether.toml
+        #[arg(short, long, env = "TETHER_PROFILE")]
+        profile: Option<String>,
+
+        /// Imprime el resultado en JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Ejecuta el daemon de control JSON-RPC del endpoint y mantiene canal -R al VPS
+    Agent,
+
+    /// Controla un endpoint remoto a través del canal SSH del VPS
+    Remote {
+        #[command(subcommand)]
+        action: RemoteCommands,
     },
 
     /// Muestra el estado de los perfiles configurados (o tablero TUI con --tui)
@@ -93,11 +128,15 @@ pub enum Commands {
         /// Usa solo el último estado cacheado sin ejecutar un health check en vivo
         #[arg(long)]
         no_probe: bool,
+
+        /// Identificador de prueba opcional para la fila de registro_pruebas.md (ej. PRU-001)
+        #[arg(long)]
+        pru_id: Option<String>,
     },
 
-    /// Instala el túnel o el cloud watchdog como servicio persistente (systemd / Task Scheduler)
+    /// Instala el túnel, el cloud watchdog o el agente de control como servicio persistente
     InstallService {
-        /// Nombre del perfil en tether.toml
+        /// Nombre del perfil en tether.toml (no requerido con --agent)
         #[arg(short, long, env = "TETHER_PROFILE")]
         profile: Option<String>,
 
@@ -105,18 +144,22 @@ pub enum Commands {
         #[arg(long)]
         system: bool,
 
-        /// Instala el servicio de cloud watchdog (en lugar del servicio de túnel)
-        #[arg(long)]
+        /// Instala el servicio de cloud watchdog
+        #[arg(long, conflicts_with = "agent")]
         watchdog: bool,
+
+        /// Instala el servicio del agente de control (`tetherctl agent`)
+        #[arg(long, conflicts_with = "watchdog")]
+        agent: bool,
 
         /// Muestra la definición generada sin instalarla
         #[arg(long)]
         dry_run: bool,
     },
 
-    /// Detiene y elimina el servicio persistente del perfil
+    /// Detiene y elimina el servicio persistente del perfil (o del agente)
     UninstallService {
-        /// Nombre del perfil en tether.toml
+        /// Nombre del perfil en tether.toml (no requerido con --agent)
         #[arg(short, long, env = "TETHER_PROFILE")]
         profile: Option<String>,
 
@@ -125,8 +168,12 @@ pub enum Commands {
         system: bool,
 
         /// Desinstala el servicio de cloud watchdog
-        #[arg(long)]
+        #[arg(long, conflicts_with = "agent")]
         watchdog: bool,
+
+        /// Desinstala el servicio del agente de control (`tetherctl agent`)
+        #[arg(long, conflicts_with = "watchdog")]
+        agent: bool,
     },
 
     /// Gestión automática del ciclo de vida de instancias cloud (Vultr API v2)
@@ -146,6 +193,95 @@ pub enum Commands {
     Worker {
         #[arg(long)]
         profile: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RemoteCommands {
+    /// Lista endpoints remotos configurados en [remote_endpoints]
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Consulta el estado remoto de perfiles y agente
+    Status {
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        #[arg(short, long)]
+        profile: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inicia el túnel de un perfil en el endpoint remoto
+    Start {
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        #[arg(short, long)]
+        profile: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Detiene el túnel de un perfil en el endpoint remoto
+    Stop {
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        #[arg(short, long)]
+        profile: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ejecuta health check HTTP local en el endpoint remoto
+    Health {
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        #[arg(short, long)]
+        profile: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Obtiene las últimas N líneas sanitizadas del log remoto
+    Logs {
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        tail: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Solicita el reporte técnico remoto (Markdown + JSON)
+    Report {
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        #[arg(short, long)]
+        profile: Option<String>,
+        #[arg(long)]
+        pru_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Actualiza ssh_host (y opcionalmente ssh_port) en el tether.toml del endpoint remoto
+    SetHost {
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        #[arg(short, long)]
+        profile: Option<String>,
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Destruye la instancia cloud desde el endpoint remoto (requiere allow_remote_destroy = true)
+    DestroyCloud {
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        #[arg(short, long)]
+        profile: Option<String>,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -212,7 +348,21 @@ pub enum CloudCommands {
         json: bool,
     },
 
-    /// Vigila cada 5 minutos el TTL del perfil y destruye instancias efímeras expiradas
+    /// Destruye instancias huérfanas del proveedor que coincidan con el prefijo y no estén en estado local
+    Reap {
+        /// Prefijo de label a limpiar (ej. tether)
+        #[arg(long)]
+        prefix: Option<String>,
+
+        /// Ejecuta la destrucción sin confirmación interactiva (sin --yes muestra vista previa)
+        #[arg(long)]
+        yes: bool,
+
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Vigila cada 5 minutos el TTL y max_cost_usd del perfil destruyendo instancias expiradas
     Watchdog {
         #[arg(short, long, env = "TETHER_PROFILE")]
         profile: Option<String>,

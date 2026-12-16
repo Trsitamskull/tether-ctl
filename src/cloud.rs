@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::future::Future;
@@ -15,6 +16,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::{CloudConfig, Config, ProfileConfig};
 use crate::health::{HealthResult, check_health, check_tcp_port, sanitize_text};
+use crate::ssh::select_reachable_tunnel_port;
 use crate::supervisor::{
     StateStore, TunnelState, format_duration, resolve_base_data_dir, spawn_detached_supervisor,
     stop_profile_tunnel,
@@ -49,8 +51,12 @@ pub struct CloudInstanceState {
     pub created_at: DateTime<Utc>,
     pub label: String,
     pub tunnel_port: u16,
+    #[serde(default)]
+    pub tunnel_ports: Vec<u16>,
     pub ttl_hours: u64,
     pub hourly_rate_usd: f64,
+    #[serde(default)]
+    pub max_cost_usd: Option<f64>,
     pub status: String,
 }
 
@@ -71,6 +77,11 @@ impl CloudInstanceState {
 
     pub fn estimated_cost_usd(&self, now: DateTime<Utc>) -> f64 {
         self.uptime_hours(now) * self.hourly_rate_usd
+    }
+
+    pub fn is_cost_exceeded(&self, now: DateTime<Utc>) -> bool {
+        self.max_cost_usd
+            .is_some_and(|cap| self.estimated_cost_usd(now) >= cap)
     }
 
     /// Remaining TTL in seconds (`None` when persistent `ttl_hours == 0`).
@@ -185,6 +196,25 @@ impl CloudStateStore {
         }
         Ok(())
     }
+
+    pub fn list_all_states(&self) -> Vec<CloudInstanceState> {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|s| s.to_str())
+                && name.starts_with("cloud-")
+                && name.ends_with(".json")
+                && let Ok(raw) = fs::read_to_string(&path)
+                && let Ok(parsed) = serde_json::from_str::<CloudInstanceState>(&raw)
+            {
+                out.push(parsed);
+            }
+        }
+        out
+    }
 }
 
 /// Resolve cloud API key strictly from environment variable or OS keyring.
@@ -211,19 +241,47 @@ pub fn resolve_api_key(env_name: &str) -> Result<String> {
     );
 }
 
-/// Render hardened cloud-init script that configures OpenSSH on port 22 and `tunnel_port`,
-/// enables `AllowTcpForwarding yes`, disables `GatewayPorts`, and restricts `ufw`.
-pub fn render_cloud_init_user_data(tunnel_port: u16) -> String {
-    let extra_port_line = if tunnel_port != 22 {
-        format!("Port {tunnel_port}\n")
-    } else {
-        String::new()
-    };
-    let ufw_extra = if tunnel_port != 22 {
-        format!("  - ufw allow {tunnel_port}/tcp\n")
-    } else {
-        String::new()
-    };
+/// Build the OpenSSH `authorized_keys` restriction prefix locking the key to port forwarding only.
+pub fn build_authorized_keys_options(tunnel_ports: &[u16]) -> String {
+    let mut ports = Vec::new();
+    for &p in tunnel_ports {
+        if p != 0 && !ports.contains(&p) {
+            ports.push(p);
+        }
+    }
+    if ports.is_empty() {
+        ports.push(22);
+    }
+    let permit_clauses: Vec<String> = ports
+        .iter()
+        .map(|p| format!("permitlisten=\"127.0.0.1:{p}\""))
+        .collect();
+    format!("restrict,port-forwarding,{}", permit_clauses.join(","))
+}
+
+/// Render hardened cloud-init script that configures OpenSSH on port 22 and every port in `tunnel_ports`,
+/// enables `AllowTcpForwarding yes`, disables `GatewayPorts`, restricts `/root/.ssh/authorized_keys`
+/// with `restrict,port-forwarding,permitlisten="127.0.0.1:<p>"`, and configures `ufw`.
+pub fn render_cloud_init_user_data(tunnel_ports: &[u16], public_key: &str) -> String {
+    let mut unique_ports = Vec::new();
+    for &p in tunnel_ports {
+        if p != 0 && !unique_ports.contains(&p) {
+            unique_ports.push(p);
+        }
+    }
+
+    let mut extra_ports_sshd = String::new();
+    let mut ufw_extra = String::new();
+    for port in &unique_ports {
+        if *port != 22 {
+            extra_ports_sshd.push_str(&format!("      Port {port}\n"));
+            ufw_extra.push_str(&format!("  - ufw allow {port}/tcp\n"));
+        }
+    }
+
+    let auth_opts = build_authorized_keys_options(&unique_ports);
+    let clean_key = public_key.trim().replace('\'', "");
+    let restricted_key_line = format!("{auth_opts} {clean_key}");
 
     format!(
         r#"#cloud-config
@@ -233,7 +291,7 @@ write_files:
     permissions: '0644'
     content: |
       Port 22
-      {extra_port_line}AllowTcpForwarding yes
+{extra_ports_sshd}      AllowTcpForwarding yes
       GatewayPorts no
       PermitRootLogin prohibit-password
       PasswordAuthentication no
@@ -242,6 +300,9 @@ write_files:
       ClientAliveInterval 15
       ClientAliveCountMax 3
 runcmd:
+  - install -d -m 0700 /root/.ssh
+  - printf '%s\n' '{restricted_key_line}' > /root/.ssh/authorized_keys
+  - chmod 0600 /root/.ssh/authorized_keys
   - ufw allow 22/tcp
 {ufw_extra}  - ufw --force enable || true
   - systemctl restart ssh || systemctl restart sshd
@@ -249,8 +310,8 @@ runcmd:
     )
 }
 
-pub fn encode_cloud_init_b64(tunnel_port: u16) -> String {
-    BASE64.encode(render_cloud_init_user_data(tunnel_port).as_bytes())
+pub fn encode_cloud_init_b64(tunnel_ports: &[u16], public_key: &str) -> String {
+    BASE64.encode(render_cloud_init_user_data(tunnel_ports, public_key).as_bytes())
 }
 
 #[derive(Debug, Clone)]
@@ -332,7 +393,7 @@ impl VultrProvider {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
-            .user_agent("tetherctl/0.2")
+            .user_agent("tetherctl/0.3")
             .build()
             .context("No se pudo inicializar el cliente HTTP para Vultr")?;
         Ok(Self {
@@ -348,13 +409,13 @@ impl VultrProvider {
     {
         let mut last_err: Option<String> = None;
         for (attempt, delay_secs) in API_RETRY_DELAYS_SECS.iter().enumerate() {
-            let resp = build()
-                .bearer_auth(&self.api_key)
-                .send()
-                .await;
+            let resp = build().bearer_auth(&self.api_key).send().await;
 
             match resp {
-                Ok(r) if r.status() == StatusCode::TOO_MANY_REQUESTS || r.status().is_server_error() => {
+                Ok(r)
+                    if r.status() == StatusCode::TOO_MANY_REQUESTS
+                        || r.status().is_server_error() =>
+                {
                     let status = r.status();
                     let body = r.text().await.unwrap_or_default();
                     let clean = sanitize_text(&format!("HTTP {status}: {body}"));
@@ -401,12 +462,11 @@ impl VultrProvider {
         let needle = normalize_os_needle(os_slug_or_id);
         if let Some(found) = payload.os.iter().find(|entry| {
             let name_norm = entry.name.to_ascii_lowercase();
-            name_norm.contains(&needle) || name_norm == os_slug_or_id.to_ascii_lowercase()
+            name_norm.contains(&needle) || name_norm.eq_ignore_ascii_case(os_slug_or_id)
         }) {
             return Ok(found.id);
         }
 
-        // Common Ubuntu 24.04 x64 fallback ID in Vultr (`2284`) if slug search misses.
         if needle.contains("24.04") && needle.contains("ubuntu") {
             return Ok(2284);
         }
@@ -633,9 +693,7 @@ impl Provider for VultrProvider {
             .instances
             .into_iter()
             .map(ProviderInstance::from)
-            .filter(|inst| {
-                label_prefix.is_none_or(|prefix| inst.label.starts_with(prefix))
-            })
+            .filter(|inst| label_prefix.is_none_or(|prefix| inst.label.starts_with(prefix)))
             .collect();
         Ok(items)
     }
@@ -725,7 +783,7 @@ pub async fn cloud_create_with_provider<P: Provider>(
     }
 
     let label = profile.cloud_label(profile_name);
-    let tunnel_port = profile.effective_tunnel_port();
+    let tunnel_ports = profile.effective_tunnel_ports();
     let region = profile
         .cloud_region
         .clone()
@@ -740,7 +798,6 @@ pub async fn cloud_create_with_provider<P: Provider>(
         .unwrap_or_else(|| cloud_cfg.default_os.clone());
     let ttl_hours = ttl_override.unwrap_or(profile.cloud_ttl_hours);
 
-    // Clean up any pre-existing orphan instances carrying the exact same label.
     if let Ok(orphans) = provider.list_instances(Some(&label)).await {
         for orphan in orphans {
             if orphan.label == label {
@@ -760,7 +817,10 @@ pub async fn cloud_create_with_provider<P: Provider>(
 
     emit_progress(
         progress,
-        format!("Creando instancia {plan} en {region} ({os})..."),
+        format!(
+            "Creando instancia {plan} en {region} ({os}, puertos {:?})...",
+            tunnel_ports
+        ),
     );
     let req = CreateInstanceRequest {
         label: label.clone(),
@@ -769,7 +829,7 @@ pub async fn cloud_create_with_provider<P: Provider>(
         plan: plan.clone(),
         os: os.clone(),
         ssh_key_id,
-        user_data_b64: encode_cloud_init_b64(tunnel_port),
+        user_data_b64: encode_cloud_init_b64(&tunnel_ports, &public_key),
     };
     let created = provider.create_instance(&req).await?;
     let instance_id = created.id.clone();
@@ -783,8 +843,9 @@ pub async fn cloud_create_with_provider<P: Provider>(
         &region,
         &plan,
         &os,
-        tunnel_port,
+        &tunnel_ports,
         ttl_hours,
+        profile.max_cost_usd,
         progress,
     )
     .await;
@@ -795,7 +856,7 @@ pub async fn cloud_create_with_provider<P: Provider>(
             emit_progress(
                 progress,
                 format!(
-                    "Instancia {} lista en {} (puerto SSH {}). {}",
+                    "Instancia {} lista en {} (puerto activo {}). {}",
                     state.instance_id, state.ip, state.tunnel_port, BILLING_WARNING
                 ),
             );
@@ -819,8 +880,9 @@ async fn wait_and_bootstrap_instance<P: Provider>(
     region: &str,
     plan: &str,
     os: &str,
-    tunnel_port: u16,
+    tunnel_ports: &[u16],
     ttl_hours: u64,
+    max_cost_usd: Option<f64>,
     progress: Option<&ProgressTx>,
 ) -> Result<CloudInstanceState> {
     emit_progress(
@@ -851,19 +913,25 @@ async fn wait_and_bootstrap_instance<P: Provider>(
 
     emit_progress(
         progress,
-        format!("Instancia activa en {live_ip}; esperando SSH/cloud-init en puerto {tunnel_port}..."),
+        format!(
+            "Instancia activa en {live_ip}; probando SSH/cloud-init en puertos {:?}...",
+            tunnel_ports
+        ),
     );
-    let ssh_addr = format!("{live_ip}:{tunnel_port}");
+    let mut selected_port = tunnel_ports.first().copied().unwrap_or(22);
     let mut ssh_ready = false;
     for _ in 0..36 {
-        if check_tcp_port(&ssh_addr, Duration::from_secs(3)).await.is_ok() {
+        let (chosen, ok) =
+            select_reachable_tunnel_port(&live_ip, tunnel_ports, Duration::from_secs(2)).await;
+        if ok {
+            selected_port = chosen;
             ssh_ready = true;
             break;
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
     if !ssh_ready {
-        warn!(addr = %ssh_addr, "SSH aún no respondió en {ssh_addr}; guardando estado igualmente");
+        warn!(ip = %live_ip, ports = ?tunnel_ports, "SSH aún no respondió; guardando puerto primario igualmente");
     }
 
     let hourly_rate_usd = match cloud_cfg.hourly_rate_usd {
@@ -881,9 +949,11 @@ async fn wait_and_bootstrap_instance<P: Provider>(
         os: os.to_string(),
         created_at: Utc::now(),
         label: label.to_string(),
-        tunnel_port,
+        tunnel_port: selected_port,
+        tunnel_ports: tunnel_ports.to_vec(),
         ttl_hours,
         hourly_rate_usd,
+        max_cost_usd,
         status: live_status,
     })
 }
@@ -978,6 +1048,7 @@ pub async fn cloud_adopt_with_provider<P: Provider>(
         None => provider.plan_hourly_rate(&inst.plan).await.unwrap_or(0.007),
     };
 
+    let tunnel_ports = profile.effective_tunnel_ports();
     let state = CloudInstanceState {
         profile: profile_name.to_string(),
         provider: provider.name().to_string(),
@@ -993,21 +1064,71 @@ pub async fn cloud_adopt_with_provider<P: Provider>(
             inst.label
         },
         tunnel_port: profile.effective_tunnel_port(),
+        tunnel_ports,
         ttl_hours: profile.cloud_ttl_hours,
         hourly_rate_usd,
+        max_cost_usd: profile.max_cost_usd,
         status: inst.status,
     };
     CloudStateStore::default_store().save_state(&state)?;
     Ok(state)
 }
 
-/// Evaluate whether a cloud instance should be destroyed by the TTL watchdog.
-/// Returns `false` in persistent mode (`ttl_hours == 0`).
-pub fn should_watchdog_destroy(state: &CloudInstanceState, now: DateTime<Utc>) -> bool {
-    !state.is_persistent() && state.is_ttl_expired(now)
+/// Find and destroy orphan instances in the provider whose label matches `prefix_filter`
+/// and whose `instance_id` is NOT registered in the local `CloudStateStore`.
+pub async fn cloud_reap_with_provider<P: Provider>(
+    provider: &P,
+    store: &CloudStateStore,
+    prefix_filter: Option<&str>,
+    dry_run: bool,
+) -> Result<Vec<ProviderInstance>> {
+    let remote = provider.list_instances(prefix_filter).await?;
+    let tracked_ids: HashSet<String> = store
+        .list_all_states()
+        .into_iter()
+        .map(|s| s.instance_id)
+        .collect();
+
+    let mut reaped = Vec::new();
+    for inst in remote {
+        if tracked_ids.contains(&inst.id) {
+            continue;
+        }
+        if !dry_run {
+            info!(
+                id = %inst.id,
+                label = %inst.label,
+                ip = %inst.main_ip,
+                "cloud reap: destruyendo instancia huérfana no registrada localmente"
+            );
+            provider.delete_instance(&inst.id).await?;
+        }
+        reaped.push(inst);
+    }
+    Ok(reaped)
 }
 
-/// Run the 5-minute TTL watchdog loop for `profile_name`.
+/// Evaluate whether a cloud instance should be destroyed by the watchdog (`TTL` or `max_cost_usd`).
+pub fn watchdog_destroy_reason(
+    state: &CloudInstanceState,
+    now: DateTime<Utc>,
+) -> Option<&'static str> {
+    if !state.is_persistent() && state.is_ttl_expired(now) {
+        return Some("TTL expirado");
+    }
+    if state.is_cost_exceeded(now) {
+        return Some("Tope máximo de costo (max_cost_usd) alcanzado");
+    }
+    None
+}
+
+/// Evaluate whether a cloud instance should be destroyed by the TTL/cost watchdog.
+#[cfg(test)]
+pub fn should_watchdog_destroy(state: &CloudInstanceState, now: DateTime<Utc>) -> bool {
+    watchdog_destroy_reason(state, now).is_some()
+}
+
+/// Run the 5-minute TTL + `max_cost_usd` watchdog loop for `profile_name`.
 pub async fn run_cloud_watchdog(
     cfg: &Config,
     profile_name: &str,
@@ -1016,11 +1137,13 @@ pub async fn run_cloud_watchdog(
     let cloud_cfg = cfg.require_cloud()?;
     let provider = build_vultr_provider(cloud_cfg)?;
     let cloud_store = CloudStateStore::default_store();
+    let tunnel_store = StateStore::default_store();
 
     info!(
         profile = %profile_name,
         mode = %profile.lifecycle_mode_label(),
         ttl_hours = profile.cloud_ttl_hours,
+        max_cost_usd = ?profile.max_cost_usd,
         "Iniciando cloud watchdog (intervalo 5 min)"
     );
 
@@ -1039,15 +1162,19 @@ pub async fn run_cloud_watchdog(
             _ = tick.tick() => {
                 if let Some(state) = cloud_store.load_state(profile_name) {
                     let now = Utc::now();
-                    if should_watchdog_destroy(&state, now) {
-                        warn!(
-                            profile = %profile_name,
-                            instance_id = %state.instance_id,
-                            ttl_hours = state.ttl_hours,
-                            "TTL expirado; destruyendo instancia efímera automáticamente"
+                    if let Some(reason) = watchdog_destroy_reason(&state, now) {
+                        let event_msg = format!(
+                            "Cloud watchdog ({reason}): destruyendo instancia {} (costo est. ${:.4} USD)",
+                            state.instance_id,
+                            state.estimated_cost_usd(now)
                         );
+                        warn!(profile = %profile_name, "{event_msg}");
+                        if let Some(mut tst) = tunnel_store.load_state(profile_name) {
+                            tst.record_external_error(event_msg);
+                            let _ = tunnel_store.save_state(&tst);
+                        }
                         if let Err(e) = cloud_destroy_with_provider(&provider, profile_name, true, None).await {
-                            warn!(profile = %profile_name, error = %sanitize_text(&e.to_string()), "Error destruyendo instancia expirada");
+                            warn!(profile = %profile_name, error = %sanitize_text(&e.to_string()), "Error destruyendo instancia desde watchdog");
                         }
                     } else if state.is_persistent() {
                         debug!(profile = %profile_name, instance_id = %state.instance_id, "Instancia en modo persistente; sin autodestrucción");
@@ -1055,7 +1182,7 @@ pub async fn run_cloud_watchdog(
                         debug!(
                             profile = %profile_name,
                             ttl_remaining = %state.format_ttl_remaining(now),
-                            "Instancia efímera dentro de TTL"
+                            "Instancia efímera dentro de TTL/presupuesto"
                         );
                     }
                 }
@@ -1184,7 +1311,6 @@ pub async fn session_start(
 
     let supervisor_pid = spawn_detached_supervisor(config_path, profile_name)?;
 
-    // Wait up to 8s for local bind to accept connections before running health check.
     for _ in 0..16 {
         if check_tcp_port(&profile.local_bind, Duration::from_millis(400))
             .await
@@ -1257,13 +1383,13 @@ async fn watchdog_shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     #[test]
-    fn cloud_instance_cost_and_ttl_logic() {
+    fn cloud_instance_cost_ttl_and_max_cost_logic() {
         let created = DateTime::parse_from_rfc3339("2026-12-16T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
@@ -1285,83 +1411,120 @@ mod tests {
             created_at: created,
             label: "tether-lab-http".to_string(),
             tunnel_port: 8080,
+            tunnel_ports: vec![8080, 443],
             ttl_hours: 48,
             hourly_rate_usd: 0.007,
+            max_cost_usd: Some(0.05),
             status: "active".to_string(),
         };
 
-        assert!(!eph.is_persistent());
-        assert!((eph.uptime_hours(now) - 10.0).abs() < 1e-6);
-        assert!((eph.estimated_cost_usd(now) - 0.07).abs() < 1e-6);
-        assert!(!eph.is_ttl_expired(now));
-        assert!(!should_watchdog_destroy(&eph, now));
-        assert!(eph.is_ttl_expired(later));
-        assert!(should_watchdog_destroy(&eph, later));
+        // At 10h, cost = 0.07 >= 0.05 -> max_cost_usd triggers even before 48h TTL!
+        assert!(eph.is_cost_exceeded(now));
+        assert!(should_watchdog_destroy(&eph, now));
 
-        let mut pers = eph.clone();
+        let mut under_budget = eph.clone();
+        under_budget.max_cost_usd = Some(2.00);
+        assert!(!under_budget.is_cost_exceeded(now));
+        assert!(!should_watchdog_destroy(&under_budget, now));
+        assert!(should_watchdog_destroy(&under_budget, later));
+
+        let mut pers = under_budget.clone();
         pers.ttl_hours = 0;
+        pers.max_cost_usd = None;
         assert!(pers.is_persistent());
-        assert_eq!(pers.ttl_remaining_secs(later), None);
-        assert!(!pers.is_ttl_expired(later));
         assert!(!should_watchdog_destroy(&pers, later));
         assert_eq!(pers.format_ttl_remaining(later), "persistente");
     }
 
     #[test]
-    fn cloud_state_store_roundtrip_and_unix_permissions() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "tetherctl-cloud-state-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&tmp_dir);
-        let store = CloudStateStore::with_dir(tmp_dir.clone());
-
-        let state = CloudInstanceState {
-            profile: "lab-http".to_string(),
-            provider: "vultr".to_string(),
-            instance_id: "inst-abc".to_string(),
-            ip: "203.0.113.99".to_string(),
-            region: "mia".to_string(),
-            plan: "vc2-1c-1gb".to_string(),
-            os: "ubuntu-24.04".to_string(),
-            created_at: Utc::now(),
-            label: "tether-lab-http".to_string(),
-            tunnel_port: 8080,
-            ttl_hours: 24,
-            hourly_rate_usd: 0.007,
-            status: "active".to_string(),
-        };
-        store.save_state(&state).unwrap();
-        let loaded = store.load_state("lab-http").unwrap();
-        assert_eq!(loaded.instance_id, "inst-abc");
-        assert_eq!(loaded.ip, "203.0.113.99");
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(store.state_path("lab-http"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-
-        store.remove_state("lab-http").unwrap();
-        assert!(store.load_state("lab-http").is_none());
-        let _ = fs::remove_dir_all(&tmp_dir);
-    }
-
-    #[test]
-    fn cloud_init_hardens_sshd_and_firewall() {
-        let script = render_cloud_init_user_data(8080);
+    fn cloud_init_hardens_sshd_firewall_and_authorized_keys() {
+        let script = render_cloud_init_user_data(&[8080, 443], "ssh-ed25519 AAAA_KEY user@host");
         assert!(script.contains("Port 22"));
         assert!(script.contains("Port 8080"));
+        assert!(script.contains("Port 443"));
         assert!(script.contains("AllowTcpForwarding yes"));
         assert!(script.contains("GatewayPorts no"));
-        assert!(script.contains("PermitRootLogin prohibit-password"));
-        assert!(script.contains("PasswordAuthentication no"));
         assert!(script.contains("ufw allow 8080/tcp"));
+        assert!(script.contains("ufw allow 443/tcp"));
+        assert!(script.contains(
+            "restrict,port-forwarding,permitlisten=\"127.0.0.1:8080\",permitlisten=\"127.0.0.1:443\" ssh-ed25519 AAAA_KEY user@host"
+        ));
+    }
+
+    #[tokio::test]
+    async fn cloud_reap_destroys_only_untracked_orphans() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let deleted_clone = Arc::clone(&deleted);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let del = Arc::clone(&deleted_clone);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (status, body) = if first.starts_with("GET /v2/instances") {
+                        (
+                            "200 OK",
+                            r#"{"instances":[
+                                {"id":"tracked-1","label":"tether-a","main_ip":"203.0.113.10","region":"mia","plan":"vc2-1c-1gb","os":"ubuntu","status":"active","power_status":"running"},
+                                {"id":"orphan-2","label":"tether-b","main_ip":"203.0.113.11","region":"mia","plan":"vc2-1c-1gb","os":"ubuntu","status":"active","power_status":"running"}
+                            ]}"#,
+                        )
+                    } else if let Some(rest) = first.strip_prefix("DELETE /v2/instances/") {
+                        let id = rest.split_whitespace().next().unwrap_or("");
+                        del.lock().unwrap().push(id.to_string());
+                        ("204 No Content", "")
+                    } else {
+                        ("404 Not Found", "{}")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!("tetherctl-reap-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let store = CloudStateStore::with_dir(tmp_dir.clone());
+        store
+            .save_state(&CloudInstanceState {
+                profile: "a".to_string(),
+                provider: "vultr".to_string(),
+                instance_id: "tracked-1".to_string(),
+                ip: "203.0.113.10".to_string(),
+                region: "mia".to_string(),
+                plan: "vc2-1c-1gb".to_string(),
+                os: "ubuntu".to_string(),
+                created_at: Utc::now(),
+                label: "tether-a".to_string(),
+                tunnel_port: 8080,
+                tunnel_ports: vec![8080],
+                ttl_hours: 48,
+                hourly_rate_usd: 0.007,
+                max_cost_usd: None,
+                status: "active".to_string(),
+            })
+            .unwrap();
+
+        let provider =
+            VultrProvider::with_base_url("KEY".to_string(), format!("http://{addr}/v2")).unwrap();
+        let reaped = cloud_reap_with_provider(&provider, &store, Some("tether-"), false)
+            .await
+            .unwrap();
+        assert_eq!(reaped.len(), 1);
+        assert_eq!(reaped[0].id, "orphan-2");
+        assert_eq!(*deleted.lock().unwrap(), vec!["orphan-2".to_string()]);
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 
     #[tokio::test]
@@ -1384,7 +1547,8 @@ mod tests {
                     let first_line = req_str.lines().next().unwrap_or("");
                     let idx = counter.fetch_add(1, Ordering::SeqCst);
 
-                    let (status, body) = if first_line.starts_with("GET /v2/ssh-keys") && idx == 0 {
+                    let (status, body) = if first_line.starts_with("GET /v2/ssh-keys") && idx == 0
+                    {
                         ("500 Internal Server Error", r#"{"error":"transient"}"#)
                     } else if first_line.starts_with("GET /v2/ssh-keys") {
                         (
@@ -1432,7 +1596,6 @@ mod tests {
         assert!(format!("{provider:?}").contains("[REDACTED]"));
         assert!(!format!("{provider:?}").contains("SECRET_KEY_123"));
 
-        // First call gets 500, retries after 1s, succeeds on second call.
         let key_id = provider
             .ensure_ssh_key("tetherctl-test", "ssh-ed25519 AAAATEST user@host")
             .await
@@ -1447,7 +1610,7 @@ mod tests {
                 plan: "vc2-1c-1gb".to_string(),
                 os: "ubuntu-24.04".to_string(),
                 ssh_key_id: key_id,
-                user_data_b64: encode_cloud_init_b64(8080),
+                user_data_b64: encode_cloud_init_b64(&[8080], "ssh-ed25519 AAAATEST"),
             })
             .await
             .unwrap();

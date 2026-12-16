@@ -1,31 +1,26 @@
 # `tetherctl` (`tether-ctl`)
 
-> **Utilidad CLI/TUI multiplataforma en Rust para administrar túneles SSH locales (`-L`) e inversos (`-R`), con interfaz TUI interactiva a pantalla completa, ciclo de vida automático en Vultr API v2, watchdog anti-zombi y anti-TTL, verificación de salud HTTP sin exposición de secretos y reportes técnicos en Markdown y JSON.**
+> **Utilidad CLI/TUI multiplataforma en Rust (`v0.3.0`) para administrar túneles SSH locales (`-L`) e inversos (`-R`), con control remoto de endpoints a través del VPS, interfaz TUI interactiva a pantalla completa, ciclo de vida automático en Vultr API v2, watchdog anti-zombi/anti-TTL/anti-sobrecosto, diagnóstico `doctor`, `attach` y reportes técnicos auditables.**
 
 Diseñada para **diagnóstico de conectividad y auditoría de infraestructura autorizada** en **Linux x86_64** y **Windows x86_64** (consola nativa, PowerShell o Git Bash), compilada como **un único binario estático** sin Python, Node ni runtimes externos.
-
-Este documento está escrito como **manual integral autosuficiente**: cualquier operador humano, ingeniero colaborador o agente de IA puede entender su arquitectura interna, operarlo de extremo a extremo, auditar su modelo de seguridad y proponer mejoras arquitectónicas sin necesidad de leer el código fuente en Rust.
 
 ---
 
 ## Tabla de contenidos
 
 1. [Advertencia crítica de facturación cloud](#advertencia-crítica-de-facturación-cloud)
-2. [Resumen ejecutivo de capacidades](#resumen-ejecutivo-de-capacidades)
-3. [Arquitectura interna y flujos de ejecución](#arquitectura-interna-y-flujos-de-ejecución)
-4. [Instalación y compilación](#instalación-y-compilación)
-5. [Referencia completa de `tether.toml` y variables `TETHER_*`](#referencia-completa-de-tethertoml-y-variables-tether_)
-6. [Interfaz TUI interactiva (modo por defecto)](#interfaz-tui-interactiva-modo-por-defecto)
-7. [Ciclo de vida cloud automático (Vultr API v2) y `cloud-init`](#ciclo-de-vida-cloud-automático-vultr-api-v2-y-cloud-init)
-8. [Modos de vida: Efímero vs. Persistente](#modos-de-vida-efímero-vs-persistente)
-9. [Caso de uso: Túnel de larga duración por Ethernet (semanas o meses)](#caso-de-uso-túnel-de-larga-duración-por-ethernet-semanas-o-meses)
-10. [Referencia completa de comandos CLI](#referencia-completa-de-comandos-cli)
-11. [Contratos de archivos de estado, rotación de logs y esquemas JSON](#contratos-de-archivos-de-estado-rotación-de-logs-y-esquemas-json)
-12. [Guía de operación para Agentes de IA y pipelines CI/CD](#guía-de-operación-para-agentes-de-ia-y-pipelines-cicd)
-13. [Seguridad, sanitización e invariantes de diseño](#seguridad-sanitización-e-invariantes-de-diseño)
-14. [Puntos de extensión y hoja de ruta para propuestas de mejora](#puntos-de-extensión-y-hoja-de-ruta-para-propuestas-de-mejora)
-15. [Diagnóstico y resolución de problemas (Troubleshooting)](#diagnóstico-y-resolución-de-problemas-troubleshooting)
-16. [Estructura del repositorio y licencia](#estructura-del-repositorio-y-licencia)
+2. [Resumen de capacidades (`v0.3.0`)](#resumen-de-capacidades-v030)
+3. [Arquitectura interna y canal de control remoto](#arquitectura-interna-y-canal-de-control-remoto)
+4. [Control remoto de endpoints (`agent` + `remote`)](#control-remoto-de-endpoints-agent--remote)
+5. [Instalación y compilación](#instalación-y-compilación)
+6. [Referencia completa de `tether.toml` y variables `TETHER_*`](#referencia-completa-de-tethertoml-y-variables-tether_)
+7. [Interfaz TUI interactiva (modo por defecto)](#interfaz-tui-interactiva-modo-por-defecto)
+8. [Comandos `attach`, `doctor`, `cloud` y DuckDNS tras `recreate`](#comandos-attach-doctor-cloud-y-duckdns-tras-recreate)
+9. [Modos de vida y túneles de larga duración por Ethernet](#modos-de-vida-y-túneles-de-larga-duración-por-ethernet)
+10. [Contratos de estado, logs rotativos y esquemas JSON/Reporte](#contratos-de-estado-logs-rotativos-y-esquemas-jsonreporte)
+11. [Guía de operación para Agentes de IA y automatización](#guía-de-operación-para-agentes-de-ia-y-automatización)
+12. [Seguridad, invariantes y puntos de extensión](#seguridad-invariantes-y-puntos-de-extensión)
+13. [Estructura del repositorio y licencia](#estructura-del-repositorio-y-licencia)
 
 ---
 
@@ -33,629 +28,277 @@ Este documento está escrito como **manual integral autosuficiente**: cualquier 
 
 > **AVISO: apagar NO detiene el cobro; solo destruir detiene el cobro.**
 
-En Vultr y la mayoría de proveedores cloud, una instancia detenida (`power off` / `stopped`) mantiene reservados su dirección IPv4, CPU y almacenamiento NVMe, por lo que **sigue generando cargos por hora**. La única forma de detener el cobro es **destruir** la instancia mediante alguno de estos mecanismos:
-
-- CLI explícita: `tetherctl cloud destroy --profile <perfil> [--yes] [--force]`
-- Cierre de sesión con destrucción: `tetherctl session stop --profile <perfil> --destroy` (o configurando `auto_destroy_on_stop = true`)
-- TUI interactiva: tecla `d` sobre el perfil seleccionado (con modal de confirmación)
-- Automático por TTL: `tetherctl cloud watchdog --profile <perfil>` cuando `cloud_ttl_hours > 0`
+En Vultr y proveedores equivalentes, una instancia apagada continúa facturando por hora. La única forma de detener el cobro es destruir la instancia con:
+- `tetherctl cloud destroy --profile <p> [--yes] [--force]`
+- `tetherctl session stop --profile <p> --destroy`
+- `tetherctl cloud reap --prefix <prefijo> --yes` (limpia huérfanas no registradas en disco)
+- El **Botón de Pánico (`P`)** o tecla `d` en la TUI
+- O automáticamente con `tetherctl cloud watchdog --profile <p>` al vencer `cloud_ttl_hours` **o** alcanzar `max_cost_usd`.
 
 ---
 
-## Resumen ejecutivo de capacidades
+## Resumen de capacidades (`v0.3.0`)
 
-| Área | Implementación actual (`v0.2.0`) |
+| Área | Capacidad implementada |
 | --- | --- |
-| **Binario** | Único ejecutable estático en Rust (edición 2024, MSRV 1.89) para Linux y Windows |
-| **TUI por defecto** | Pantalla completa (`ratatui` + `crossterm` + `tui-popup` + `throbber-widgets-tui`), refresco cada `2s`, operaciones asíncronas sin bloquear UI |
-| **Motor SSH** | `russh` embebido por defecto (sin depender de `ssh.exe` ni Git Bash en Windows) + fallback opcional `openssh` |
-| **Seguridad SSH** | Solo forwarding `-L` / `-R` (`-N` sin shell ni exec), solo llave pública, `ServerAliveInterval=15`, `ServerAliveCountMax=3`, `TCPKeepAlive=yes`, `ExitOnForwardFailure=yes`, `StrictHostKeyChecking=accept-new` |
-| **Resiliencia** | Watchdog anti-zombi cada `20s` (3 fallos consecutivos -> mata hijo y relanza), backoff exponencial `3s -> 5s -> 10s -> 20s -> 30s`, detección de suspensión/reanudación del equipo |
-| **Ciclo de vida Cloud** | Trait `Provider` + `VultrProvider` (`reqwest` con `rustls`), `cloud-init` endurecido, reintentos con backoff, limpieza de huérfanos, adopción, DuckDNS opcional |
-| **Modos de vida** | **Efímero** (`cloud_ttl_hours > 0` o `auto_destroy_on_stop = true`) y **Persistente** (`cloud_ttl_hours = 0`) |
-| **Persistencia SO** | `systemd` (usuario `default.target` o sistema `multi-user.target`) en Linux y Windows Task Scheduler (`schtasks` / XML `BootTrigger` / `S4U` / `PT0S`) para túnel y `--watchdog` |
-| **Observabilidad** | Health check HTTP sin cuerpo ni secretos (`Server`, `X-Powered-By`, `Content-Type`), logs rotativos (5 MiB × 3), reportes Markdown + JSON |
+| **Control remoto de endpoints** | `tetherctl agent` (daemon JSON-RPC 2.0 + canal `-R` propio) y `tetherctl remote` (cliente `-L` desde Fedora/externo hacia endpoint C vía VPS) |
+| **TUI moderna por defecto** | `ratatui` + `crossterm` + `ratatui-textarea` + `tui-popup` + `throbber-widgets-tui`: panel **Endpoints**, **Sparkline** de latencia (60 checks), **barra Costo/TTL** (alerta 75%/90%), botón de pánico `P`, visor Markdown `R`, editor de perfiles `e` |
+| **Operación local/inversa** | `up`, `attach --wait` (verifica `<vps>:<remote_bind>` antes de enlazar), `doctor` (preflight completo) y fallback ordenado en `tunnel_ports` |
+| **Motor SSH (`russh`)** | Semántica estricta `-N` (sin shell/exec), llave privada o `ssh-agent` (`SSH_AUTH_SOCK` en Linux, Named Pipe/Pageant en Windows), keepalives `15s×3`, `ExitOnForwardFailure=yes`, `StrictHostKeyChecking=accept-new` |
+| **Endurecimiento Cloud (Vultr v2)** | `cloud-init` restringe `/root/.ssh/authorized_keys` con `restrict,port-forwarding,permitlisten="127.0.0.1:<p>"`, tope duro `max_cost_usd` y `cloud reap` para huérfanas |
+| **Reportes auditables** | `session_started_at`, `session_ended_at`, `reconnect_count`, `effective_uptime`, `tunnel_port_active`, `sanitized_payload_sha256` y fila lista para `registro_pruebas.md` (`--pru-id`) |
 
 ---
 
-## Arquitectura interna y flujos de ejecución
-
-### 1. Topología de procesos y flujo de datos
+## Arquitectura interna y canal de control remoto
 
 ```text
-+------------------------------------------------------------------------------+
-|                         tetherctl (binario único)                            |
-+----------------------+-------------------------------+-----------------------+
-| TUI (ratatui)        | CLI (clap derive)             | Cloud / Session       |
-| - Hilo principal UI  | - up / status / health        | - Provider (Vultr v2) |
-| - Canal mpsc eventos | - report / install-service    | - cloud-init base64   |
-| - Refresco cada 2s   | - cloud * / session *         | - Keyring / Env API   |
-+----------+-----------+---------------+---------------+-----------+-----------+
-           |                           |                           |
-           | lee estado + logs         | spawn / supervisa         | HTTPS (rustls)
-           v                           v                           v
-+----------------------+   +-----------------------+   +-----------------------+
-| Almacenamiento local |   | Supervisor (up)       |   | Proveedor Cloud       |
-| - state/<p>.json     |   | - Watchdog cada 20s   |   | (Vultr API v2)        |
-| - state/cloud-<p>.json   | - Backoff 3..30s      |   | - /v2/ssh-keys        |
-| - logs/tetherctl.log |   | - Salto de reloj      |   | - /v2/instances       |
-+----------------------+   +-----------+-----------+   | - /v2/os, /v2/plans   |
-                                       |               +-----------------------+
-                                       | proceso hijo aislado
-                                       v
-                           +-----------------------+
-                           | Worker SSH (-N)       |
-                           | _worker (russh) o ssh |
-                           | -L local / -R reverse |
-                           +-----------------------+
++---------------------------+          +----------------------------+          +---------------------------+
+| Equipo Externo (Fedora)   |          | VPS / Relay (Vultr)        |          | Endpoint Interno (C)      |
+|                           |          | 127.0.0.1:<control_port>   |          | Windows o Linux           |
+| tetherctl remote / TUI    |--SSH -L->|   (default 9010)           |<--SSH -R-| tetherctl agent           |
+|  - hello (token)          |          |                            |          |  - JSON-RPC 2.0 :9010     |
+|  - status/start/stop/     |          | 127.0.0.1:<remote_bind>    |          |  - Supervisa hijos datos  |
+|    health/logs/report/    |          |   (ej. 127.0.0.1:9000)     |          |  - state/agent.json       |
+|    set_host/destroy_cloud |--SSH -L->|                            |<--SSH -R-|  - state/<perfil>.json    |
++---------------------------+          +----------------------------+          +---------------------------+
 ```
 
-**Por qué el worker SSH corre en un proceso hijo (`_worker` o `ssh`):**
-- Si una conexión SSH entra en estado zombi o queda colgada a nivel de socket tras un cambio de interfaz de red o suspensión, el supervisor puede terminar el proceso hijo de forma determinante (`kill` + `wait`) y relanzarlo limpio sin perder su propio estado ni su reloj de backoff.
-- En Windows, el proceso hijo y el supervisor lanzado por `session start` o la TUI se crean con `CREATE_NO_WINDOW` (`0x08000000`) para evitar ventanas de consola emergentes y sobrevivir al cierre de Git Bash o de la terminal interactiva.
+1. **Canal de control independiente (`agent`):** `tetherctl agent` abre en el endpoint C un servidor JSON-RPC 2.0 delimitado por líneas en `127.0.0.1:9010` y mantiene su **propia** conexión SSH `-N` hacia el VPS con `-R 127.0.0.1:<control_port>:127.0.0.1:<listen_port>`, independiente de los túneles de datos, con su propio backoff `3..30s`.
+2. **Autenticación obligatoria:** toda conexión TCP entrante en `agent.listen` exige como primer mensaje `hello` con `protocol_version = "1.0"` y el token leído de `TETHER_AGENT_TOKEN` (o keyring del SO), comparado en tiempo constante. Sin token válido responde `-32001` y cierra la conexión.
+3. **Resiliencia de datos:** cada perfil supervisado corre en un proceso hijo (`_worker` o `ssh`) vigilado cada `20s` por el watchdog anti-zombi (`3` fallos -> mata y relanza) con detección de salto de reloj tras suspensión.
 
-### 2. Máquina de estados del supervisor y watchdog anti-zombi
+---
 
-```text
-  [stopped] --(up / session start)--> [reconnecting] --(spawn worker)--> [running]
-     ^                                     ^                                 |
-     |                                     |                                 |
-  (SIGTERM / Ctrl+C)              (sleep backoff:                 (1) hijo termina, o
-                                   3s,5s,10s,20s,30s)             (2) max_failures (3)
-                                           |                          seguidos en watchdog
-                                           +---(mata hijo)-------------------+
+## Control remoto de endpoints (`agent` + `remote`)
+
+### Paso 1: En el endpoint interno (Linux o Windows)
+
+Define el token compartido en entorno o keyring y arranca el agente (o instálalo como servicio):
+
+```bash
+export TETHER_AGENT_TOKEN="token-largo-aleatorio-de-laboratorio"
+
+# Ejecutar en primer plano o instalar como servicio persistente tras reinicios:
+tetherctl --config tether.toml agent
+sudo tetherctl --config /etc/tetherctl/tether.toml install-service --agent --system
 ```
 
-Detalles exactos de ejecución del supervisor:
-1. **Resolución de host dinámico:** si `ssh_host = "auto"`, antes de cada arranque lee `state/cloud-<perfil>.json` para obtener la IP activa y `tunnel_port`. Si la instancia se recreó con nueva IP, el siguiente ciclo la toma automáticamente.
-2. **Sonda inicial y periódica:** ejecuta una sonda a los `2s` de arrancar y luego cada `check_interval_secs` (`20s` por defecto):
-   - Prueba conexión TCP a `local_bind` (timeout `5s`; traduce `0.0.0.0` a `127.0.0.1` y `::` a `::1`).
-   - Si hay `health_url`, ejecuta un `GET` HTTP (timeout `5s`, sin seguir redirecciones). En modo `local`, un fallo de transporte HTTP también incrementa el contador de fallos (detecta túneles TCP abiertos cuyo extremo remoto murió).
-3. **Detección de suspensión del equipo:** en cada tick compara el reloj de pared (`SystemTime`) contra el intervalo esperado; si detecta un salto mayor a `check_interval_secs + 15s`, registra la reanudación tras suspensión y evalúa el túnel de inmediato.
-4. **Reset de backoff:** tras `60s` continuos sin fallos consecutivos (`consecutive_failures == 0`), el backoff regresa a `3s`.
-5. **Reconciliación de PID (`status` / TUI):** al leer `state/<perfil>.json`, si el `supervisor_pid` guardado ya no existe en el sistema (`/proc/<pid>/stat` distinto de `Z`/`X` en Linux; `OpenProcess` + `STILL_ACTIVE` en Windows), el estado efectivo se degrada automáticamente a `stopped`.
+En Windows (PowerShell como Administrador):
+```powershell
+$env:TETHER_AGENT_TOKEN = "token-largo-aleatorio-de-laboratorio"
+.\tetherctl.exe --config C:\tetherctl\tether.toml install-service --agent --system
+```
 
-### 3. Flujo de aprovisionamiento `cloud create` / `session start`
+### Paso 2: Desde el equipo externo (Fedora)
 
-```text
-  Leer ssh_key_path (~/.ssh/id_ed25519.pub)
-         |
-         v
-  Limpiar instancias huérfanas con la misma etiqueta (`label_prefix-perfil`)
-         |
-         v
-  ensure_ssh_key() --> GET /ssh-keys (reutiliza si existe) o POST /ssh-keys
-         |
-         v
-  POST /instances (region, plan, os_id, sshkey_id, user_data base64 cloud-init)
-         |
-         +--> [Si falla después de crear] --> DELETE /instances/{id} automático
-         |
-         v
-  Polling GET /instances/{id} cada 5s (hasta 60 intentos) -> status == "active" + IP != 0.0.0.0
-         |
-         v
-  Polling TCP a <IP>:<tunnel_port> cada 5s (hasta 36 intentos) -> SSH + cloud-init listos
-         |
-         v
-  Guardar state/cloud-<perfil>.json (atómico, permisos 0600 en Unix)
+Con `TETHER_AGENT_TOKEN` exportado en Fedora, opera el endpoint C sin tocarlo:
+
+```bash
+# Listar endpoints configurados
+tetherctl remote list
+
+# Ver estado remoto de agente y perfiles
+tetherctl remote status --endpoint endpoint-c --json
+
+# Iniciar / detener el túnel de datos remoto
+tetherctl remote start --endpoint endpoint-c --profile lab-http
+tetherctl remote stop --endpoint endpoint-c --profile lab-http
+
+# Health check local dentro del endpoint remoto y logs sanitizados
+tetherctl remote health --endpoint endpoint-c --profile lab-http
+tetherctl remote logs --endpoint endpoint-c --tail 50
+
+# Obtener reporte Markdown y JSON del endpoint remoto
+tetherctl remote report --endpoint endpoint-c --profile lab-http --pru-id PRU-012
+
+# Actualizar IP/host en el tether.toml del endpoint remoto (ej. tras cloud recreate)
+tetherctl remote set-host --endpoint endpoint-c --profile lab-http --host 203.0.113.55
+
+# Destrucción cloud remota (solo funciona si allow_remote_destroy = true en [agent])
+tetherctl remote destroy-cloud --endpoint endpoint-c --profile lab-http --yes
 ```
 
 ---
 
 ## Instalación y compilación
 
-### Requisitos para compilar desde fuente
-- Rust **1.89+** (`rustc --version`).
-- En Linux: compilador C estándar (`gcc`/`clang`) y `cmake` (requeridos por `aws-lc-sys` dentro de `russh`/`rustls`).
-- En Windows: toolchain `x86_64-pc-windows-msvc` (Visual Studio Build Tools).
-
 ```bash
 git clone https://github.com/Trsitamskull/tether-ctl.git
 cd tether-ctl
 
-# Compilación release local
 cargo build --release
 ./target/release/tetherctl --help
 ```
 
-### Compilación estática para distribución
-
+Binarios estáticos:
 ```bash
-# Linux x86_64 estático (musl) usando cargo-zigbuild
+# Linux musl
 cargo zigbuild --release --target x86_64-unknown-linux-musl
 
-# Windows x86_64 estático (CRT embebido, en PowerShell)
+# Windows MSVC con CRT estático
 $env:RUSTFLAGS = "-C target-feature=+crt-static"
 cargo build --release --target x86_64-pc-windows-msvc
 ```
-
-> El workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) automatiza pruebas en `ubuntu-latest` y `windows-latest`, compilación estática para ambas plataformas y publicación de artefactos `.tar.gz`, `.zip` y `SHA256SUMS.txt` al etiquetar `v*`.
 
 ---
 
 ## Referencia completa de `tether.toml` y variables `TETHER_*`
 
-Tanto `[cloud]` como `[profiles.*]` usan deserialización estricta (`deny_unknown_fields`): **cualquier campo desconocido (por ejemplo `password` o `api_key`) provoca un error inmediato de parseo**.
+Todas las secciones usan `#[serde(deny_unknown_fields)]`: nunca se aceptan contraseñas, tokens ni API keys en texto plano dentro de `tether.toml`.
 
-### Sección `[cloud]` (opcional si solo usas hosts estáticos)
+### Sección `[agent]`
 
-| Campo | Tipo | Default | Descripción |
-| --- | --- | --- | --- |
-| `provider` | `string` | `"vultr"` | Proveedor cloud (actualmente solo `"vultr"`) |
-| `api_key_env` | `string` | `"TETHER_VULTR_API_KEY"` | Nombre de la variable de entorno / entrada de keyring |
-| `default_region` | `string` | `"mia"` | Slug de región Vultr por defecto |
-| `default_plan` | `string` | `"vc2-1c-1gb"` | Plan Vultr por defecto |
-| `default_os` | `string` | `"ubuntu-24.04"` | Nombre o ID numérico del SO en `/v2/os` |
-| `ssh_key_path` | `string` | `"~/.ssh/id_ed25519.pub"` | Ruta a la clave pública SSH (`~` se expande en Linux y Windows) |
-| `hourly_rate_usd` | `float?` | `None` | Sobreescribe la tarifa/hora estimada (si se omite, consulta `/v2/plans` con fallback interno) |
-| `duckdns_token_env` | `string` | `"TETHER_DUCKDNS_TOKEN"` | Variable de entorno con el token para `cloud update-dns` |
+| Campo | Default | Descripción |
+| --- | --- | --- |
+| `listen` | `"127.0.0.1:9010"` | Dirección local donde escucha el servidor JSON-RPC 2.0 |
+| `control_port` | `9010` | Puerto en `127.0.0.1` del VPS expuesto mediante `-R` |
+| `token_env` | `"TETHER_AGENT_TOKEN"` | Variable de entorno / keyring con el secreto compartido |
+| `ssh_host` | `"auto"` | Host/IP del VPS (o `"auto"` usando estado cloud local) |
+| `ssh_port` | `22` | Puerto SSH del VPS para el canal de control |
+| `ssh_user` | `"root"` | Usuario SSH en el VPS |
+| `identity_file` | `None` | Llave privada SSH; si se omite usa `ssh-agent` |
+| `known_hosts_file` | `"~/.ssh/known_hosts"` | Ruta opcional a `known_hosts` |
+| `profiles` | `[]` | Lista de perfiles de datos supervisados por el agente |
+| `allow_remote_destroy` | `false` | Permite `destroy_cloud` por RPC (desactivado por seguridad) |
+| `name` | `"local-agent"` | Nombre lógico reportado en `agent.json` y `hello` |
 
-### Sección `[profiles.<nombre>]`
+### Sección `[remote_endpoints.<nombre>]`
 
-| Campo | Tipo | Requerido / Default | Validación / Significado |
-| --- | --- | --- | --- |
-| `mode` | `"local" \| "reverse"` | **Obligatorio** | `"local"` (`-L`) o `"reverse"` (`-R`) |
-| `ssh_host` | `string` | **Obligatorio** | IP, dominio o `"auto"` (resuelve IP viva de `cloud-<perfil>.json`) |
-| `ssh_port` | `u16` | `22` | Puerto SSH del servidor remoto (`>= 1`) |
-| `tunnel_port` | `u16?` | `None` | Puerto adicional que `cloud-init` abre en `sshd` y `ufw`; si `ssh_host = "auto"`, se usa para conectar |
-| `ssh_user` | `string` | **Obligatorio** | Usuario SSH (no vacío) |
-| `identity_file` | `string` | **Obligatorio** | Ruta a la llave privada SSH (soporta `~`; sin passphrase para operación desatendida) |
-| `local_bind` | `string` | **Obligatorio** | `host:puerto` o `[ipv6]:puerto` local |
-| `remote_bind` | `string` | **Obligatorio** | `host:puerto` o `[ipv6]:puerto` remoto |
-| `health_url` | `string?` | `None` | Debe iniciar con `http://` o `https://`; si se omite, se usa `http://<local_bind>/` |
-| `check_interval_secs` | `u64` | `20` | Segundos entre sondas del watchdog (`>= 1`) |
-| `max_failures` | `u32` | `3` | Fallos consecutivos antes de matar y relanzar el hijo SSH (`>= 1`) |
-| `backend` | `"russh" \| "openssh"` | `"russh"` | Motor SSH (`russh` embebido recomendado) |
-| `known_hosts_file` | `string?` | `"~/.ssh/known_hosts"` | Ruta al archivo `known_hosts` |
-| `cloud_ttl_hours` | `u64` | `0` | `> 0` = efímero (horas hasta autodestrucción); `0` = persistente |
-| `auto_destroy_on_stop` | `bool` | `false` | Si es `true`, `session stop` destruye la instancia automáticamente |
-| `label_prefix` | `string` | `"tether"` | Prefijo para etiqueta `<label_prefix>-<perfil>` en Vultr |
-| `cloud_region` | `string?` | `None` | Sobreescribe `[cloud].default_region` para este perfil |
-| `cloud_plan` | `string?` | `None` | Sobreescribe `[cloud].default_plan` para este perfil |
-| `cloud_os` | `string?` | `None` | Sobreescribe `[cloud].default_os` para este perfil |
-| `duckdns_domain` | `string?` | `None` | Subdominio o dominio completo DuckDNS para `cloud update-dns` |
+| Campo | Default | Descripción |
+| --- | --- | --- |
+| `ssh_host` | _(obligatorio)_ | IP/dominio del VPS puente (o `"auto"`) |
+| `ssh_port` | `22` | Puerto SSH del VPS |
+| `ssh_user` | `"root"` | Usuario SSH |
+| `identity_file` | `None` | Llave privada (o `ssh-agent` si se omite) |
+| `control_port` | `9010` | Puerto remoto donde el agente registró su `-R` |
+| `token_env` | `"TETHER_AGENT_TOKEN"` | Variable/keyring con el token del agente remoto |
+| `known_hosts_file` | `"~/.ssh/known_hosts"` | Archivo `known_hosts` |
+
+### Nuevos campos en `[profiles.<nombre>]` (v0.3.0)
+
+| Campo | Default | Descripción |
+| --- | --- | --- |
+| `identity_file` | `None` | Opcional: si se omite autentica vía `SSH_AUTH_SOCK` (Linux) o OpenSSH pipe/Pageant (Windows) |
+| `tunnel_ports` | `[]` | Lista ordenada de puertos SSH de respaldo (ej. `[8080, 443, 80, 8443, 2222]`); reemplaza a `tunnel_port` |
+| `remote_agent` | `None` | Nombre lógico de `[remote_endpoints.<nombre>]` asociado al perfil |
+| `max_cost_usd` | `None` | Tope duro de costo en USD; el watchdog detiene túneles y destruye la instancia al alcanzarlo |
 
 ### Variables de entorno
 
-| Variable | Función | Default |
+| Variable | Uso | Default |
 | --- | --- | --- |
 | `TETHER_CONFIG` | Ruta alternativa a `tether.toml` | `tether.toml` |
-| `TETHER_PROFILE` | Perfil por defecto cuando no se pasa `--profile` | _(ninguno)_ |
+| `TETHER_PROFILE` | Perfil por defecto si se omite `--profile` | _(ninguno)_ |
 | `TETHER_LOG` | Nivel de log (`error`, `warn`, `info`, `debug`, `trace`) | `info` |
-| `TETHER_VULTR_API_KEY` | API key de Vultr v2 (si falta, consulta el keyring del SO) | _(obligatoria para `cloud`)_ |
-| `TETHER_DUCKDNS_TOKEN` | Token de actualización DuckDNS | _(opcional)_ |
-| `TETHER_STATE_DIR` | Directorio alternativo para estado y logs (útil en tests o aislamiento) | Directorio de datos local del SO |
-
-#### Ejemplo completo (`tether.toml.example`)
-
-```toml
-[cloud]
-provider = "vultr"
-api_key_env = "TETHER_VULTR_API_KEY"
-default_region = "mia"
-default_plan = "vc2-1c-1gb"
-default_os = "ubuntu-24.04"
-ssh_key_path = "~/.ssh/id_ed25519.pub"
-
-[profiles.lab-http]
-mode = "local"
-ssh_host = "auto"
-ssh_port = 22
-tunnel_port = 8080
-ssh_user = "root"
-identity_file = "~/.ssh/id_ed25519"
-local_bind = "127.0.0.1:8080"
-remote_bind = "127.0.0.1:9000"
-health_url = "http://127.0.0.1:8080/login.php"
-check_interval_secs = 20
-max_failures = 3
-cloud_ttl_hours = 48
-auto_destroy_on_stop = false
-label_prefix = "tether"
-
-[profiles.lab-ethernet]
-mode = "reverse"
-ssh_host = "mi-equipo.duckdns.org"
-ssh_port = 8080
-tunnel_port = 8080
-ssh_user = "root"
-identity_file = "~/.ssh/id_ed25519"
-local_bind = "127.0.0.1:8080"
-remote_bind = "127.0.0.1:9000"
-health_url = "http://127.0.0.1:8080/login.php"
-check_interval_secs = 20
-max_failures = 3
-cloud_ttl_hours = 0
-auto_destroy_on_stop = false
-label_prefix = "tether"
-duckdns_domain = "mi-equipo"
-```
+| `TETHER_VULTR_API_KEY` | API key Vultr v2 (o keyring `"tetherctl"`) | _(obligatoria para `cloud`)_ |
+| `TETHER_AGENT_TOKEN` | Token compartido para `agent` y `remote` (o keyring `"tetherctl"`) | _(obligatorio para `agent`/`remote`)_ |
+| `TETHER_DUCKDNS_TOKEN` | Token para actualización DuckDNS (`cloud update-dns`) | _(opcional)_ |
+| `TETHER_STATE_DIR` | Directorio alternativo para estado y logs | Datos locales del SO |
 
 ---
 
 ## Interfaz TUI interactiva (modo por defecto)
 
-Ejecutar `tetherctl` sin subcomandos (o `tetherctl tui` / `tetherctl status --tui`) abre la TUI en pantalla completa (`alternate screen`), con un guard de limpieza (`Drop` + panic hook) que siempre restaura la terminal al salir. Para obtener salida plana sin TUI pasa `--no-tui`.
+Ejecutar `tetherctl` sin argumentos abre la TUI completa:
 
-```text
-+----------------------------------------------------------+-------------------------------+
-| tetherctl  Perfil: lab-http | UTC | Costo | TTL | OK 200 | (spinner) Creando instancia... |
-+--------------------+-------------------------------------+-------------------------------+
-| Perfiles           | Instancia Cloud                                                     |
-| > [RUN] lab-http   | ID, IP, región, plan, uptime, TTL restante, costo USD,              |
-|     (L/EFIM)       | aviso: "apagar NO detiene el cobro; solo destruir detiene el cobro" |
-|   [OFF] lab-eth    +---------------------------------------------------------------------+
-|     (R/PERS)       | Túneles SSH                                                         |
-|                    | PROFILE | MODE | LOCAL_BIND | REMOTE_BIND | PID | STATE | HEALTH |  |
-+--------------------+---------------------------------------------------------------------+
-| Logs [Nivel: TODOS] | Filtro texto: '...'                                                |
-| [16:40:12] INFO  Túnel iniciado y bajo supervisión...                                    |
-+------------------------------------------------------------------------------------------+
-| [Tab] Panel [j/k] Navegar [s] Start [x] Stop [c] Crear [d] Destruir [h] Health [?] Ayuda |
-+------------------------------------------------------------------------------------------+
-```
+- **Barra superior:** perfil activo, hora UTC, costo acumulado, TTL restante, badge de salud (`OK`/`WARN`/`ERR`), indicador de canal de control y spinner `throbber`.
+- **Panel izquierdo superior (`Perfiles`):** lista con estado (`[RUN]`/`[REC]`/`[OFF]`), dirección (`L`/`R`) y modo (`EFIM`/`PERS`).
+- **Panel izquierdo inferior (`Endpoints`):** muestra **Local** (`[CTRL-OK]` / `[CTRL-DOWN]` / `[LOCAL]`) y todos los endpoints remotos con estado, HTTP status, uptime y alerta roja **`[CAIDO]`** si el canal de control cayó.
+- **Panel derecho superior (`Instancia Cloud / Costo y TTL`):** metadata de instancia + barra `Gauge` de consumo TTL/presupuesto con alerta amarilla al **75%** y roja al **90%**.
+- **Panel derecho medio (`Túneles SSH` + `Latencia HTTP`):** tabla de túneles con columna `PORT` activo y **Sparkline** de las últimas 60 mediciones HTTP.
+- **Panel inferior (`Logs`):** stream rotativo en vivo con scroll, filtro por nivel (`l`) y búsqueda (`/`).
 
-### Atajos y modales
+### Atajos clave de la TUI
 
 | Tecla | Acción |
 | --- | --- |
-| `Tab` / `Shift+Tab` | Cambiar foco entre paneles (`Perfiles`, `Instancia Cloud`, `Túneles SSH`, `Logs`) |
-| `↑` / `↓` o `j` / `k` | Navegar la lista de perfiles o hacer scroll en el panel `Logs` |
-| `Enter` | Abrir modal de detalle del perfil seleccionado |
-| `s` | Iniciar el supervisor del túnel en segundo plano (`spawn_detached_supervisor`) |
-| `x` | Detener supervisor y proceso SSH del perfil seleccionado (`stop_profile_tunnel`) |
-| `c` | Abrir modal de confirmación para **crear** (o **recrear** si ya existe) instancia en Vultr |
-| `d` | Abrir modal de confirmación destructiva para detener túneles y **destruir** instancia cloud |
-| `h` | Ejecutar sonda HTTP local en segundo plano con spinner y actualizar estado |
-| `r` | Refrescar inmediatamente estado en disco y logs |
-| `l` | Rotar filtro de logs (`TODOS` -> `INFO` -> `WARN` -> `ERROR`) |
-| `Ctrl+l` | Limpiar la vista actual del stream de logs |
-| `/` | Activar barra de búsqueda incremental sobre los logs (`Enter`/`Esc` para fijar) |
-| `?` | Mostrar modal con la tabla completa de atajos |
-| `q` | Salir (si hay túneles activos, exige confirmación explícita en modal) |
-| `Ctrl+c` | Salida inmediata segura |
-
-> En modo TUI, el logger escribe **únicamente** en el archivo de logs rotativos para evitar que mensajes de `stderr` ensucien la pantalla alternativa.
+| `Tab` / `Shift+Tab` | Cambiar panel (`Perfiles`, `Endpoints`, `Cloud`, `Túneles`, `Logs`) |
+| `↑` / `↓` o `j` / `k` | Navegar perfiles/endpoints o hacer scroll en logs |
+| `s` / `x` / `h` | Start / Stop / Health sobre el endpoint seleccionado (**Local o Remoto**) |
+| `c` / `d` | Crear-Recrear / Destruir cloud (**doble confirmación** en endpoints remotos) |
+| `P` | **Botón de pánico**: detiene todos los túneles y destruye todas las instancias efímeras |
+| `R` | **Visor de reporte**: abre el Markdown actual con scroll y copia al portapapeles (`y`/`c`) |
+| `e` | **Editor de perfil** (`ratatui-textarea`): edita y valida campos guardando `tether.toml` |
+| `Enter` / `r` / `l` / `/` / `?` / `q` | Detalle / Refrescar / Nivel logs / Buscar / Ayuda / Salir (confirma si hay túneles activos) |
 
 ---
 
-## Ciclo de vida cloud automático (Vultr API v2) y `cloud-init`
+## Comandos `attach`, `doctor`, `cloud` y DuckDNS tras `recreate`
 
-### Configuración de la API key
-
-- **Linux / Git Bash:** `export TETHER_VULTR_API_KEY="tu_clave"`
-- **PowerShell:** `$env:TETHER_VULTR_API_KEY = "tu_clave"`
-- **Keyring del sistema:** si la variable de entorno no está definida, `tetherctl` consulta el almacén nativo del SO (`linux-keyutils` en Linux, Credential Manager en Windows) con servicio `"tetherctl"` y cuenta `<api_key_env>`.
-
-### Qué inyecta `cloud-init` exactamente al crear una instancia
-
-Al invocar `POST /v2/instances`, `tetherctl` codifica en Base64 un bloque `#cloud-config` que escribe `/etc/ssh/sshd_config.d/99-tetherctl.conf` con:
-
-```text
-Port 22
-Port <tunnel_port>              # solo si tunnel_port != 22
-AllowTcpForwarding yes
-GatewayPorts no
-PermitRootLogin prohibit-password
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-PubkeyAuthentication yes
-ClientAliveInterval 15
-ClientAliveCountMax 3
-```
-
-Además ejecuta `ufw allow 22/tcp`, `ufw allow <tunnel_port>/tcp` (si aplica), `ufw --force enable` y reinicia `ssh`/`sshd`.
-
-### Flujo completo: Crear -> Usar -> Monitorear -> Reportar -> Destruir
-
+### `attach` (para perfiles `-L` sobre un salto remoto)
+Antes de abrir el forward local `-L`, verifica mediante `direct-tcpip` que `<vps>:<remote_bind>` esté escuchando:
 ```bash
-# 1. Crear instancia + levantar túnel + comprobar salud HTTP en un paso
-tetherctl session start --profile lab-http
+# Falla inmediatamente con mensaje claro si el endpoint remoto aún no empuja el túnel:
+tetherctl attach --profile lab-http
 
-# 2. Consultar estado cloud (uptime, TTL restante, tarifa/hora y costo acumulado)
-tetherctl cloud status
-
-# 3. Ver estado de túneles
-tetherctl status --no-tui
-
-# 4. Generar reporte técnico auditado (Markdown + JSON)
-tetherctl report --profile lab-http --out report.md --json out.json
-
-# 5. Al terminar, detener túnel y destruir la instancia para detener el cobro
-tetherctl session stop --profile lab-http --destroy
+# Espera hasta 120s reintentando cada 3s hasta que el remoto esté activo:
+tetherctl attach --profile lab-http --wait --timeout 120
 ```
 
-### Operaciones avanzadas de recuperación
-
-- `tetherctl cloud recreate --profile <p> --yes`: destruye la instancia actual, crea una nueva, espera `active` + SSH y devuelve la nueva IP.
-- `tetherctl cloud list --profile <p>`: consulta directamente la API de Vultr filtrando por `label_prefix` (útil si se perdió el disco local).
-- `tetherctl cloud adopt --profile <p> --instance-id <uuid>`: reconstruye `state/cloud-<perfil>.json` (`0600`) a partir de una instancia existente.
-- `tetherctl cloud update-dns --profile <p>`: actualiza `https://www.duckdns.org/update` con la IP viva de la instancia usando `TETHER_DUCKDNS_TOKEN`.
-- **Tarifas de referencia (fallback cuando `/v2/plans` no responde o `hourly_rate_usd` no está definido):** `vc2-1c-0.5gb` = `$0.004/h`, `vc2-1c-1gb` = `$0.007/h`, `vc2-1c-2gb` = `$0.015/h`, `vc2-2c-4gb` = `$0.030/h`, `vc2-4c-8gb` = `$0.060/h`.
-
----
-
-## Modos de vida: Efímero vs. Persistente
-
-| Aspecto | Modo Efímero | Modo Persistente |
-| --- | --- | --- |
-| **Condición en `tether.toml`** | `cloud_ttl_hours > 0` o `auto_destroy_on_stop = true` | `cloud_ttl_hours = 0` y `auto_destroy_on_stop = false` |
-| **Comportamiento de `cloud watchdog`** | Cada `300s` (5 min) evalúa `created_at + ttl_hours`; al vencer, detiene túneles activos y destruye la instancia | Cada `300s` evalúa el estado y **nunca** destruye la instancia |
-| **Comportamiento de `session stop`** | Destruye la instancia si `auto_destroy_on_stop = true` o si se pasa `--destroy` | Solo detiene los procesos del túnel (salvo `--destroy` explícito) |
-| **Escenario recomendado** | Pruebas y auditorías acotadas (horas/días) | Enlaces permanentes de laboratorio durante semanas o meses |
-
----
-
-## Caso de uso: Túnel de larga duración por Ethernet (semanas o meses)
-
-Para mantener un equipo Linux interno conectado por Ethernet enlazado de forma continua con túnel inverso (`-R`):
-
-1. Configura `[profiles.lab-ethernet]` con `mode = "reverse"`, `cloud_ttl_hours = 0` y `auto_destroy_on_stop = false`.
-2. Instala el servicio `systemd` (de sistema para arrancar sin login, o de usuario con `linger`):
-
+### `doctor` (diagnóstico preflight)
+Verifica `tether.toml`, existencia/permisos de `identity_file` (o `ssh-agent`), DNS, puertos TCP en `tunnel_ports`, banner SSH, `known_hosts` (detecta cambios MITM `KeyChanged`), `health_url` y estado cloud (`TTL`/`max_cost_usd`):
 ```bash
-# Instalación a nivel de sistema (recomendada para equipo Ethernet sin sesión gráfica)
-sudo ./tetherctl --config /etc/tetherctl/tether.toml install-service --profile lab-ethernet --system
-
-# O instalación por usuario con persistencia sin sesión activa:
-./tetherctl --config ~/.config/tetherctl/tether.toml install-service --profile lab-ethernet
-loginctl enable-linger "$USER"
+tetherctl doctor --profile lab-http
+tetherctl doctor --profile lab-http --json
 ```
 
-La unidad `systemd` generada garantiza:
-- `After=network-online.target` y `Wants=network-online.target`
-- `Restart=always` y `RestartSec=5`
-- `WantedBy=multi-user.target` (con `--system`) o `WantedBy=default.target` (usuario)
-
-**Qué ocurre ante incidentes reales:**
-- **Corte o reconexión del cable Ethernet:** el watchdog de `20s` o el keepalive SSH (`15s × 3`) detecta la ruptura, termina el worker y reintenta indefinidamente (`3s -> 5s -> 10s -> 20s -> 30s`) hasta recuperar el enlace.
-- **Suspensión y despertar del equipo:** el detector de salto de reloj dispara verificación inmediata y reabre el túnel.
-- **Cierre de terminal o reinicio del sistema:** el demonio corre bajo `systemd` (o Scheduled Task en Windows con `<BootTrigger>`, `S4U` y `<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>`) independiente de cualquier shell o sesión Git Bash.
-- **Discos a salvo tras meses:** los logs rotan automáticamente al alcanzar `5 MiB` manteniendo como máximo 3 archivos rotados.
-
-### Instalación de servicios en Windows
-
-```powershell
-# Ejecutar como Administrador para que arranque al inicio sin sesión interactiva:
-.\tetherctl.exe --config C:\tetherctl\tether.toml install-service --profile lab-ethernet --system
-
-# Opcional: instalar también el watchdog TTL como tarea programada independiente:
-.\tetherctl.exe --config C:\tetherctl\tether.toml install-service --profile lab-http --watchdog --system
-
-# Inspeccionar el XML generado sin modificar el sistema:
-.\tetherctl.exe --config C:\tetherctl\tether.toml install-service --profile lab-ethernet --system --dry-run
-```
+### Endurecimiento cloud, `tunnel_ports`, `max_cost_usd`, `cloud reap` y DuckDNS
+- **Restricción en `/root/.ssh/authorized_keys`:** `cloud create` genera `cloud-init` abriendo todos los puertos de `tunnel_ports` en `sshd` y `ufw`, y antepone a la clave pública:
+  `restrict,port-forwarding,permitlisten="127.0.0.1:<p>"` (repitiendo `permitlisten` por cada puerto configurado).
+- **Fallback de puertos (`tunnel_ports`):** al conectar o crear, se prueban en orden y se guarda el primero alcanzable en `active_tunnel_port`.
+- **Tope duro de costo (`max_cost_usd`):** si el costo estimado alcanza `max_cost_usd`, `cloud watchdog` detiene los túneles, destruye la instancia y registra el evento en `state/<perfil>.json` para auditoría.
+- **Limpieza de huérfanas (`cloud reap`):**
+  ```bash
+  # Vista previa de instancias en Vultr con prefijo 'tether' sin estado local
+  tetherctl cloud reap --prefix tether
+  # Destruir únicamente esas huérfanas (sin tocar instancias activas registradas)
+  tetherctl cloud reap --prefix tether --yes
+  ```
+- **DuckDNS tras `cloud recreate`:** cuando recreas la instancia del VPS y cambia su IP pública, actualiza DuckDNS y el endpoint remoto sin perder persistencia:
+  ```bash
+  tetherctl cloud recreate --profile lab-ethernet --yes
+  tetherctl cloud update-dns --profile lab-ethernet
+  ```
+  Los endpoints configurados con `ssh_host = "mi-equipo.duckdns.org"` reconectarán automáticamente contra la nueva IP al resolverse el DNS; también puedes forzar un host puntual con `tetherctl remote set-host`.
 
 ---
 
-## Referencia completa de comandos CLI
+## Modos de vida y túneles de larga duración por Ethernet
 
-### Opciones globales
-- `--config <RUTA>` (`TETHER_CONFIG`, default `tether.toml`)
-- `--log <NIVEL>` (`TETHER_LOG`, default `info`: `error|warn|info|debug|trace`)
-- `--no-tui`: cuando se ejecuta `tetherctl` sin subcomando, muestra la tabla de estado en lugar de abrir la TUI.
-
-### Subcomandos
-
-| Comando | Opciones principales | Descripción |
-| --- | --- | --- |
-| `tetherctl` / `tetherctl tui` | `-p/--profile`, `--refresh-secs <2>` | Abre la interfaz TUI interactiva a pantalla completa |
-| `tetherctl up` | `-p/--profile` | Ejecuta el supervisor de túnel en primer plano |
-| `tetherctl status` | `--tui`, `--json`, `-p/--profile`, `--refresh-secs` | Muestra las 9 columnas (`PROFILE`, `MODE`, `LOCAL_BIND`, `REMOTE_BIND`, `PID`, `UPTIME`, `STATE`, `LAST_HEALTH`, `HTTP_STATUS`) |
-| `tetherctl health` | `-p/--profile`, `--json` | Realiza un `GET` HTTP local y reporta latencia, código y cabeceras no sensibles |
-| `tetherctl report` | `-p/--profile`, `--out <md>`, `--json <file>`, `--no-probe` | Emite reporte técnico en Markdown y/o JSON (imprime Markdown en stdout si no se pasan rutas) |
-| `tetherctl install-service` | `-p/--profile`, `--system`, `--watchdog`, `--dry-run` | Instala unidad `systemd` (Linux) o Scheduled Task (Windows) |
-| `tetherctl uninstall-service` | `-p/--profile`, `--system`, `--watchdog` | Detiene y elimina el servicio o tarea programada |
-| `tetherctl cloud create` | `-p/--profile`, `--ttl <horas>` | Crea instancia Vultr, inyecta `cloud-init`, espera SSH y guarda estado |
-| `tetherctl cloud destroy` | `-p/--profile`, `--yes`, `--force` | Destruye instancia en Vultr y elimina estado local (`--force` detiene túneles activos) |
-| `tetherctl cloud recreate` | `-p/--profile`, `--yes` | Destruye y vuelve a crear la instancia devolviendo la nueva IP |
-| `tetherctl cloud status` | `-p/--profile`, `--json` | Lista instancias locales con uptime, costo estimado y TTL restante |
-| `tetherctl cloud adopt` | `-p/--profile`, `--instance-id <id>` | Importa una instancia existente al estado local |
-| `tetherctl cloud list` | `-p/--profile`, `--json` | Consulta la API de Vultr filtrando por `label_prefix` |
-| `tetherctl cloud watchdog` | `-p/--profile` | Bucle cada 5 min que destruye instancias efímeras expiradas |
-| `tetherctl cloud update-dns` | `-p/--profile` | Actualiza el dominio DuckDNS del perfil con la IP cloud activa |
-| `tetherctl session start` | `-p/--profile`, `--fresh`, `--ttl <h>`, `--json` | Crea/verifica instancia + inicia supervisor + espera bind + ejecuta health |
-| `tetherctl session stop` | `-p/--profile`, `--destroy` | Detiene túnel y destruye instancia si `--destroy` o `auto_destroy_on_stop = true` |
+- **Efímero (`cloud_ttl_hours > 0` o `auto_destroy_on_stop = true`):** `cloud watchdog` destruye al superar TTL o `max_cost_usd`.
+- **Persistente (`cloud_ttl_hours = 0`):** sin autodestrucción por TTL; pensado para equipos Linux conectados por Ethernet semanas o meses usando:
+  ```bash
+  sudo tetherctl --config /etc/tetherctl/tether.toml install-service --profile lab-ethernet --system
+  sudo tetherctl --config /etc/tetherctl/tether.toml install-service --agent --system
+  ```
+  Ambas unidades `systemd` incluyen `After=network-online.target`, `Wants=network-online.target`, `Restart=always`, `RestartSec=5` y logs rotativos (`5 MiB × 3`).
 
 ---
 
-## Contratos de archivos de estado, rotación de logs y esquemas JSON
+## Contratos de estado, logs rotativos y esquemas JSON/Reporte
 
-### Directorios por sistema operativo
-Si `TETHER_STATE_DIR` está definida, se usa como raíz directa para los archivos JSON de estado (`<TETHER_STATE_DIR>/<perfil>.json` y `<TETHER_STATE_DIR>/cloud-<perfil>.json`) y `<TETHER_STATE_DIR>/logs/tetherctl.log`.
-En caso contrario:
-- **Linux:** `~/.local/share/tetherctl/state/` y `~/.local/share/tetherctl/logs/tetherctl.log`
-- **Windows:** `%LOCALAPPDATA%\tetherctl\state\` y `%LOCALAPPDATA%\tetherctl\logs\tetherctl.log`
-
-### Rotación de logs
-- Archivo activo: `logs/tetherctl.log`
-- Umbral por archivo: **5 MiB** (`5 * 1024 * 1024` bytes)
-- Retención: hasta **3 rotaciones** (`tetherctl.log.1`, `tetherctl.log.2`, `tetherctl.log.3`)
-
-### Esquema `state/<perfil>.json` (`ProfileRuntimeState`, igual en `status --json`)
-
-```json
-{
-  "profile": "lab-http",
-  "mode": "local",
-  "local_bind": "127.0.0.1:8080",
-  "remote_bind": "127.0.0.1:9000",
-  "ssh_host": "203.0.113.88",
-  "ssh_port": 8080,
-  "state": "running",
-  "supervisor_pid": 14210,
-  "tunnel_pid": 14211,
-  "started_at": "2026-12-16T18:00:00Z",
-  "updated_at": "2026-12-16T18:05:00Z",
-  "restart_count": 0,
-  "consecutive_failures": 0,
-  "last_health": {
-    "checked_at": "2026-12-16T18:05:00Z",
-    "url": "http://127.0.0.1:8080/login.php",
-    "reachable": true,
-    "http_status": 200,
-    "status_text": "OK",
-    "latency_ms": 12,
-    "headers": {
-      "Content-Type": "text/html",
-      "Server": "nginx/1.24.0"
-    },
-    "error": null
-  },
-  "recent_errors": []
-}
-```
-
-### Esquema `state/cloud-<perfil>.json` (`CloudInstanceState`, permisos `0600` en Unix)
-
-```json
-{
-  "profile": "lab-http",
-  "provider": "vultr",
-  "instance_id": "inst-smoke-001",
-  "ip": "203.0.113.88",
-  "region": "mia",
-  "plan": "vc2-1c-1gb",
-  "os": "ubuntu-24.04",
-  "created_at": "2026-12-16T18:00:00Z",
-  "label": "tether-lab-http",
-  "tunnel_port": 8080,
-  "ttl_hours": 48,
-  "hourly_rate_usd": 0.007,
-  "status": "active"
-}
-```
-
-### Esquema `report --json` (`TunnelReport`)
-
-```json
-{
-  "timestamp": "2026-12-16T21:26:24Z",
-  "profile": "lab-http",
-  "mode": "local",
-  "lifecycle_mode": "efímero",
-  "local_bind": "127.0.0.1:8080",
-  "remote_bind": "127.0.0.1:9000",
-  "ssh_host": "203.0.113.88",
-  "ssh_port": 8080,
-  "state": "running",
-  "pid": 14211,
-  "uptime_secs": 300,
-  "uptime": "5m 0s",
-  "restart_count": 0,
-  "cloud": {
-    "provider": "vultr",
-    "instance_id": "inst-smoke-001",
-    "ip": "203.0.113.88",
-    "region": "mia",
-    "plan": "vc2-1c-1gb",
-    "os": "ubuntu-24.04",
-    "label": "tether-lab-http",
-    "status": "active",
-    "created_at": "2026-12-16T18:00:00Z",
-    "uptime_hours": 3.5,
-    "hourly_rate_usd": 0.007,
-    "estimated_cost_usd": 0.0245,
-    "ttl_hours": 48,
-    "ttl_remaining": "1d 20h 30m 0s",
-    "billing_notice": "AVISO: apagar NO detiene el cobro; solo destruir detiene el cobro."
-  },
-  "last_health": {
-    "checked_at": "2026-12-16T21:26:24Z",
-    "url": "http://127.0.0.1:8080/login.php",
-    "reachable": true,
-    "http_status": 200,
-    "status_text": "OK",
-    "latency_ms": 14,
-    "headers": {
-      "Content-Type": "text/html",
-      "Server": "nginx/1.24.0"
-    },
-    "error": null
-  },
-  "recent_errors": []
-}
-```
+- **`state/agent.json` (`0600`):** `{ name, listen, control_port, ssh_host, connected, pid, last_error, updated_at }`.
+- **`state/<perfil>.json` (`0600`):** añade `active_tunnel_port`, `control_channel_connected`, `remote_endpoint_name`, `latency_history` (últimos 60 checks) y `session_ended_at`.
+- **`tetherctl report --profile <p> --pru-id PRU-001 --out report.md --json out.json`:** incluye `session_started_at`, `session_ended_at`, `reconnect_count`, `effective_uptime`, `tunnel_port_active`, `sanitized_payload_sha256` (SHA-256 hex sobre payload sanitizado + cabeceras permitidas + estado) y `registro_pruebas_row` (fila Markdown lista para pegar en `registro_pruebas.md`).
 
 ---
 
-## Guía de operación para Agentes de IA y pipelines CI/CD
+## Guía de operación para Agentes de IA y automatización
 
-### Reglas obligatorias para agentes automatizados
-
-1. **Nunca lances `tetherctl` sin subcomando en entornos no TTY:** abrirá la TUI y bloqueará el proceso. Usa siempre un subcomando explícito o `--no-tui`.
-2. **Usa salidas JSON estructuradas:** `--json` está disponible en `status`, `health`, `cloud status`, `cloud list`, `session start` y `report --json <archivo>`.
-3. **Evita bloqueos por prompts de confirmación:** usa `--yes` en `cloud destroy` y `cloud recreate`, y añade `--force` en `cloud destroy` si el perfil tiene un túnel activo.
-4. **Valida servicios antes de instalar:** ejecuta `install-service ... --dry-run` primero para inspeccionar el unit file o XML exacto.
-5. **No filtres credenciales al contexto ni a reportes:** usa `TETHER_VULTR_API_KEY` y `TETHER_DUCKDNS_TOKEN` por entorno; nunca las imprimas ni las escribas en `tether.toml`.
-6. **Higiene de costos al finalizar tareas:** antes de terminar un flujo temporal, comprueba `tetherctl cloud status --json` y destruye cualquier instancia efímera creada con `tetherctl cloud destroy --profile <p> --yes --force`.
-
-### Contrato de códigos de salida
-
-| Código | Significado |
-| --- | --- |
-| `0` | Operación completada con éxito (en `health`, endpoint HTTP alcanzable) |
-| `1` | Error de configuración, credenciales faltantes, error de red/API o cancelación |
-| `2` | `health` ejecutado correctamente, pero el destino local no respondió (error de conexión/timeout) |
+1. **Nunca ejecutes `tetherctl` sin subcomando en entornos no interactivos:** usa subcomandos o `--no-tui`.
+2. **Usa `--json`** en `status`, `health`, `doctor`, `cloud status|list|reap`, `session start` y `remote *`.
+3. **Usa `--yes` (y `--force`)** en `cloud destroy`, `cloud recreate`, `cloud reap` y `remote destroy-cloud`.
+4. **Inspecciona servicios con `--dry-run`** antes de instalar unidades `systemd` o tareas de Windows.
+5. **Códigos de salida:** `0` éxito; `1` error de config/red/API/doctor `FAIL`; `2` `health` ejecutado con destino no alcanzable.
+6. **Limpieza final obligatoria:** verifica `tetherctl cloud status --json` y `tetherctl cloud reap --prefix tether` para no dejar instancias cobrando.
 
 ---
 
-## Seguridad, sanitización e invariantes de diseño
+## Seguridad, invariantes y puntos de extensión
 
-Cualquier colaborador o agente que proponga cambios debe preservar **todas** estas invariantes:
-
-1. **Sin contraseñas ni secretos en configuración:** `Config`, `CloudConfig` y `ProfileConfig` mantienen `#[serde(deny_unknown_fields)]`. La autenticación SSH es exclusivamente por llave pública (`identity_file`).
-2. **Semántica estricta `-N` en SSH:** tanto `russh` como el fallback `openssh` solo realizan port forwarding (`direct-tcpip` y `tcpip_forward`); nunca abren canales de sesión, PTY, shell ni ejecución de comandos remotos.
-3. **Validación de llaves de host (`accept-new`):** rechaza conexiones si una llave ya registrada en `known_hosts` cambia (`KeyChanged`), protegiendo contra MITM sin romper el primer arranque automatizado.
-4. **Sanitización previa a cualquier persistencia o salida:** `sanitize_text` y `sanitize_url` redactan `Authorization`, `Bearer`, `Cookie`, `Set-Cookie`, pares `password=`, `passwd=`, `token=`, `secret=`, `api_key=`, `tether_vultr_api_key=`, `tether_duckdns_token=`, userinfo en URL (`user:pass@`), query strings y bloques `PRIVATE KEY`.
-5. **Health check ciego al cuerpo:** `check_health` desactiva redirecciones (`Policy::none()`), descarta el objeto de respuesta sin leer el body y filtra las cabeceras con una lista blanca estricta (`Server`, `X-Powered-By`, `Content-Type`).
-6. **Permisos mínimos:** archivos de estado en Unix se crean de forma atómica (`.tmp` + `rename`) con modo `0600` (y directorio `0700`).
-
----
-
-## Puntos de extensión y hoja de ruta para propuestas de mejora
-
-Si deseas proponer mejoras o abrir un PR sin inspeccionar primero todo el código, estas son las interfaces limpias y los módulos donde viven:
-
-### 1. Cómo añadir un nuevo proveedor cloud (Hetzner, DigitalOcean, AWS Lightsail, Linode)
-El módulo `src/cloud.rs` desacopla la orquestación de la nube mediante el trait `Provider`:
-- `fn name(&self) -> &str`
-- `fn ensure_ssh_key(&self, name: &str, public_key: &str) -> impl Future<Output = Result<String>> + Send`
-- `fn create_instance(&self, req: &CreateInstanceRequest) -> impl Future<Output = Result<ProviderInstance>> + Send`
-- `fn get_instance(&self, id: &str) -> impl Future<Output = Result<Option<ProviderInstance>>> + Send`
-- `fn list_instances(&self, label_prefix: Option<&str>) -> impl Future<Output = Result<Vec<ProviderInstance>>> + Send`
-- `fn delete_instance(&self, id: &str) -> impl Future<Output = Result<()>> + Send`
-- `fn plan_hourly_rate(&self, plan: &str) -> impl Future<Output = Result<f64>> + Send`
-
-Implementando este trait para un nuevo `struct HetznerProvider` y enrutando `[cloud].provider` en `Config::validate()` + una factoría común, todas las funciones (`cloud create/destroy/recreate/adopt/list/watchdog`, `session start/stop` y la TUI) funcionarán sin reescribir lógica de ciclo de vida.
-
-### 2. Mejoras recomendadas (Hoja de ruta abierta a contribuciones)
-
-| Mejora propuesta | Módulo principal | Impacto / Valor |
-| --- | --- | --- |
-| **Soporte de `ssh-agent` y llaves con passphrase** | `src/ssh.rs` | Actualmente `russh::keys::load_secret_key(..., None)` requiere llaves sin passphrase para modo desatendido; conectar `AgentClient` ampliaría compatibilidad corporativa |
-| **Sonda end-to-end en túneles inversos (`-R`)** | `src/supervisor.rs` | Hoy el watchdog verifica el puerto local; en modo `-R` sería útil validar además tráfico de vuelta o salud del servicio remoto |
-| **Multi-proveedor cloud (`hetzner`, `digitalocean`)** | `src/cloud.rs`, `src/config.rs` | Reducir dependencia de un único proveedor usando el trait `Provider` existente |
-| **Proveedores DNS adicionales (Cloudflare, Route53)** | `src/cloud.rs`, `src/config.rs` | Generalizar `cloud update-dns` más allá de DuckDNS mediante un trait `DnsProvider` |
-| **Servicio nativo Windows SCM (`windows-service`)** | `src/service.rs` | Complementar Scheduled Tasks (`schtasks`) con un Windows Service nativo cuando se requiera gestión desde `services.msc` |
-| **Soporte `launchd` en macOS** | `src/service.rs` | Añadir generación de `.plist` en `~/Library/LaunchAgents` para desarrolladores macOS |
-| **Exportador de métricas (`/metrics` Prometheus)** | `src/supervisor.rs`, `src/cli.rs` | Exponer uptime, reinicios, latencia HTTP y costo estimado para tableros Grafana |
-| **Edición interactiva de perfiles desde la TUI** | `src/tui.rs` | Añadir formularios modales (`tui-textarea`) para crear/editar perfiles sin abrir editor externo |
-
----
-
-## Diagnóstico y resolución de problemas (Troubleshooting)
-
-| Síntoma | Causa probable | Solución recomendada |
-| --- | --- | --- |
-| `Error: No se encontró la API key en 'TETHER_VULTR_API_KEY'` | Variable no exportada o ausente en el keyring del SO | Exporta `TETHER_VULTR_API_KEY` en tu shell o guárdala en el keyring bajo servicio `tetherctl` |
-| `El perfil 'X' usa ssh_host = "auto" pero no hay instancia cloud activa` | Se ejecutó `up` antes de crear la instancia | Ejecuta `tetherctl session start --profile X` o primero `tetherctl cloud create --profile X` |
-| `La llave del servidor SSH no coincide con known_hosts` | La IP fue reutilizada por una instancia nueva o cambió la host key | Si recreaste la instancia manualmente, limpia la entrada vieja en `~/.ssh/known_hosts` (`ssh-keygen -R <ip>`) |
-| `No se pudo cargar la llave privada SSH` | La llave tiene passphrase o la ruta en `identity_file` no existe | Verifica la ruta en `tether.toml` y usa una llave Ed25519 dedicada de laboratorio sin passphrase (o `backend = "openssh"` con agente) |
-| En Linux, el servicio de usuario `systemd` se detiene al cerrar sesión | Falta habilitar *linger* para el usuario | Ejecuta `loginctl enable-linger "$USER"` o instala con `--system` usando `sudo` |
-| En Windows, `install-service --system` falla por acceso denegado | `LogonType=S4U` / `BootTrigger` requiere consola elevada | Abre PowerShell o terminal como **Administrador** y vuelve a ejecutar el comando |
-| `status` muestra `stopped` tras caída | El proceso supervisor murió externamente | Comportamiento esperado por reconciliación de PID; revisa `logs/tetherctl.log` y relanza con `up` o `session start` |
+- **Invariantes preservadas:** SSH estrictamente `-N` (sin shell ni exec remoto); sin contraseñas ni tokens en `tether.toml`; `authorized_keys` cloud bloqueado con `restrict,port-forwarding,permitlisten=...`; sanitización integral de logs/errores/URLs; health check sin lectura de cuerpo y con lista blanca `Server`, `X-Powered-By`, `Content-Type`; estado JSON atómico con permisos `0600` en Unix; rotación de logs `5 MiB × 3`.
+- **Extensibilidad:** implementa el trait `Provider` en `src/cloud.rs` para nuevos proveedores cloud, o añade métodos al despachador JSON-RPC en `src/agent.rs` manteniendo el handshake obligatorio `hello` + verificación de token en tiempo constante (`src/rpc.rs`).
 
 ---
 
@@ -664,21 +307,24 @@ Implementando este trait para un nuevo `struct HetznerProvider` y enrutando `[cl
 ```text
 tether-ctl/
 ├── .github/workflows/release.yml   # CI (Ubuntu/Windows) y publicación de releases estáticos
-├── tether.toml.example             # Plantilla completa ([cloud], efímero, persistente y estático)
-├── LICENSE                         # Licencia MIT
-├── Cargo.toml                      # Manifiesto del crate binario tetherctl (edición 2024)
-├── README.md                       # Este manual
+├── tether.toml.example             # Plantilla v0.3.0 ([cloud], [agent], [remote_endpoints], [profiles])
+├── LICENSE                         # MIT
+├── Cargo.toml                      # Crate binario tetherctl v0.3.0 (edición 2024)
+├── README.md                       # Manual técnico completo
 └── src/
-    ├── main.rs                     # Entrypoint, logger rotativo, despacho de comandos y salida
-    ├── cli.rs                      # Definición CLI (clap derive) y variables TETHER_*
-    ├── config.rs                   # Parseo estricto TOML y validación de perfiles/[cloud]
-    ├── cloud.rs                    # Trait Provider, VultrProvider, cloud-init, watchdog TTL, session, DuckDNS
-    ├── ssh.rs                      # Motor SSH russh (-N, keepalives, accept-new, -L/-R) y args OpenSSH
-    ├── supervisor.rs               # Supervisor, backoff 3..30s, watchdog 20s, rotación de logs, PID/estado
+    ├── main.rs                     # Entrypoint, logger rotativo y despacho CLI
+    ├── cli.rs                      # CLI clap: TUI, agent, remote, attach, doctor, cloud, session, service
+    ├── config.rs                   # Validación estricta TOML y persistencia atómica Config::save
+    ├── rpc.rs                      # Protocolo JSON-RPC 2.0 por líneas, framing y auth por token
+    ├── agent.rs                    # Daemon tetherctl agent, canal de control -R y state/agent.json
+    ├── remote.rs                   # Cliente tetherctl remote vía SSH -L y JSON-RPC
+    ├── cloud.rs                    # Provider/VultrProvider, cloud-init restringido, max_cost_usd, reap, DuckDNS
+    ├── ssh.rs                      # russh (-N), ssh-agent, fallback de puertos, banner y probe known_hosts
+    ├── supervisor.rs               # Watchdog anti-zombi, backoff 3..30s, attach, doctor y logs rotativos
     ├── health.rs                   # Sonda HTTP/TCP y sanitización de cabeceras, URLs y errores
-    ├── report.rs                   # Generador de reportes técnicos Markdown y JSON sin secretos
-    ├── service.rs                  # Generador/instalador systemd (Linux) y Task Scheduler XML (Windows)
-    └── tui.rs                      # Interfaz TUI completa (ratatui + tui-popup + throbber)
+    ├── report.rs                   # Reportes Markdown/JSON con SHA-256 y fila registro_pruebas.md
+    ├── service.rs                  # Unidades systemd y Task Scheduler XML (túnel, watchdog y agent)
+    └── tui.rs                      # TUI completa: Endpoints, Sparkline, Cost/TTL Gauge, Pánico, Visor y Editor
 ```
 
 Distribuido bajo licencia **[MIT](LICENSE)**.

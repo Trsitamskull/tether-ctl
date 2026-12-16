@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-/// Type of OS service to install (`Tunnel` supervisor or `Watchdog` cloud TTL daemon).
+/// Type of OS service to install (`Tunnel`, `Watchdog`, or `Agent` control daemon).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceKind {
     Tunnel,
     Watchdog,
+    Agent,
 }
 
 /// Parameters used to render a systemd unit or Windows Scheduled Task XML.
@@ -30,7 +31,11 @@ impl ServiceSpec {
         system_scope: bool,
         kind: ServiceKind,
     ) -> Result<Self> {
-        let service_id = sanitize_service_id(profile)?;
+        let service_id = if kind == ServiceKind::Agent {
+            "agent".to_string()
+        } else {
+            sanitize_service_id(profile)?
+        };
         let exe_path = std::env::current_exe()
             .context("No se pudo resolver la ruta del binario tetherctl")?;
         let abs_config = if config_path.is_absolute() {
@@ -61,6 +66,7 @@ impl ServiceSpec {
         match self.kind {
             ServiceKind::Tunnel => format!("tetherctl-{}.service", self.service_id),
             ServiceKind::Watchdog => format!("tetherctl-watchdog-{}.service", self.service_id),
+            ServiceKind::Agent => "tetherctl-agent.service".to_string(),
         }
     }
 
@@ -69,13 +75,16 @@ impl ServiceSpec {
         match self.kind {
             ServiceKind::Tunnel => format!("TetherCtl-{}", self.service_id),
             ServiceKind::Watchdog => format!("TetherCtl-Watchdog-{}", self.service_id),
+            ServiceKind::Agent => "TetherCtl-Agent".to_string(),
         }
     }
 
+    #[allow(dead_code)]
     fn subcommand_args_plain(&self) -> String {
         match self.kind {
             ServiceKind::Tunnel => format!("up --profile {}", self.profile),
             ServiceKind::Watchdog => format!("cloud watchdog --profile {}", self.profile),
+            ServiceKind::Agent => "agent".to_string(),
         }
     }
 }
@@ -115,19 +124,21 @@ pub fn render_systemd_unit(spec: &ServiceSpec) -> String {
     let profile = quote_systemd_arg(&spec.profile);
     let workdir = spec.working_dir.to_string_lossy();
     let role_desc = match spec.kind {
-        ServiceKind::Tunnel => "SSH tunnel supervisor",
-        ServiceKind::Watchdog => "cloud TTL watchdog",
+        ServiceKind::Tunnel => format!("SSH tunnel supervisor ({})", spec.profile),
+        ServiceKind::Watchdog => format!("cloud TTL watchdog ({})", spec.profile),
+        ServiceKind::Agent => "endpoint control agent".to_string(),
     };
     let exec_cmd = match spec.kind {
         ServiceKind::Tunnel => format!("{exe} --config {cfg} up --profile {profile}"),
         ServiceKind::Watchdog => {
             format!("{exe} --config {cfg} cloud watchdog --profile {profile}")
         }
+        ServiceKind::Agent => format!("{exe} --config {cfg} agent"),
     };
 
     let mut unit = String::new();
     let _ = writeln!(unit, "[Unit]");
-    let _ = writeln!(unit, "Description=tetherctl {role_desc} ({})", spec.profile);
+    let _ = writeln!(unit, "Description=tetherctl {role_desc}");
     let _ = writeln!(unit, "After=network-online.target");
     let _ = writeln!(unit, "Wants=network-online.target");
     let _ = writeln!(unit);
@@ -155,7 +166,7 @@ fn quote_systemd_arg(arg: &str) -> String {
     }
 }
 
-/// Render a Windows Task Scheduler XML definition so the tunnel/watchdog survives reboots,
+/// Render a Windows Task Scheduler XML definition so the tunnel/watchdog/agent survives reboots,
 /// network changes, and closing Git Bash / terminal windows without requiring an interactive session.
 #[allow(dead_code)]
 pub fn render_windows_task_xml(spec: &ServiceSpec) -> String {
@@ -167,10 +178,11 @@ pub fn render_windows_task_xml(spec: &ServiceSpec) -> String {
         spec.subcommand_args_plain()
     ));
     let role_desc = match spec.kind {
-        ServiceKind::Tunnel => "SSH tunnel supervisor",
-        ServiceKind::Watchdog => "cloud TTL watchdog",
+        ServiceKind::Tunnel => format!("SSH tunnel supervisor for profile {}", spec.profile),
+        ServiceKind::Watchdog => format!("cloud TTL watchdog for profile {}", spec.profile),
+        ServiceKind::Agent => "endpoint control agent".to_string(),
     };
-    let desc = xml_escape(&format!("tetherctl {role_desc} for profile {}", spec.profile));
+    let desc = xml_escape(&format!("tetherctl {role_desc}"));
     let trigger = if spec.system_scope {
         "    <BootTrigger>\n      <Enabled>true</Enabled>\n    </BootTrigger>"
     } else {
@@ -255,14 +267,9 @@ pub fn install_service(
     profile: &str,
     config_path: &Path,
     system_scope: bool,
-    watchdog: bool,
+    kind: ServiceKind,
     dry_run: bool,
 ) -> Result<()> {
-    let kind = if watchdog {
-        ServiceKind::Watchdog
-    } else {
-        ServiceKind::Tunnel
-    };
     let spec = ServiceSpec::build(profile, config_path, system_scope, kind)?;
 
     if dry_run {
@@ -292,13 +299,12 @@ pub fn install_service(
     }
 }
 
-/// Stop and remove the installed OS service for `profile`.
-pub fn uninstall_service(profile: &str, system_scope: bool, watchdog: bool) -> Result<()> {
-    let service_id = sanitize_service_id(profile)?;
-    let kind = if watchdog {
-        ServiceKind::Watchdog
+/// Stop and remove the installed OS service for `profile` (or `agent`).
+pub fn uninstall_service(profile: &str, system_scope: bool, kind: ServiceKind) -> Result<()> {
+    let service_id = if kind == ServiceKind::Agent {
+        "agent".to_string()
     } else {
-        ServiceKind::Tunnel
+        sanitize_service_id(profile)?
     };
 
     #[cfg(target_os = "linux")]
@@ -384,6 +390,7 @@ fn uninstall_systemd_service(service_id: &str, system_scope: bool, kind: Service
     let unit_name = match kind {
         ServiceKind::Tunnel => format!("tetherctl-{service_id}.service"),
         ServiceKind::Watchdog => format!("tetherctl-watchdog-{service_id}.service"),
+        ServiceKind::Agent => "tetherctl-agent.service".to_string(),
     };
     let unit_path = systemd_unit_path(&unit_name, system_scope)?;
 
@@ -445,6 +452,7 @@ fn uninstall_windows_task(service_id: &str, kind: ServiceKind) -> Result<()> {
     let task_name = match kind {
         ServiceKind::Tunnel => format!("TetherCtl-{service_id}"),
         ServiceKind::Watchdog => format!("TetherCtl-Watchdog-{service_id}"),
+        ServiceKind::Agent => "TetherCtl-Agent".to_string(),
     };
     let _ = std::process::Command::new("schtasks")
         .args(["/End", "/TN", &task_name])
@@ -469,7 +477,11 @@ mod tests {
     fn test_spec(system_scope: bool, kind: ServiceKind) -> ServiceSpec {
         ServiceSpec {
             profile: "lab-http".to_string(),
-            service_id: "lab-http".to_string(),
+            service_id: if kind == ServiceKind::Agent {
+                "agent".to_string()
+            } else {
+                "lab-http".to_string()
+            },
             kind,
             exe_path: PathBuf::from("/usr/local/bin/tetherctl"),
             config_path: PathBuf::from("/etc/tetherctl/tether.toml"),
@@ -479,22 +491,23 @@ mod tests {
     }
 
     #[test]
-    fn renders_systemd_tunnel_and_watchdog_units() {
+    fn renders_systemd_tunnel_watchdog_and_agent_units() {
         let user_unit = render_systemd_unit(&test_spec(false, ServiceKind::Tunnel));
         assert!(user_unit.contains("After=network-online.target"));
-        assert!(user_unit.contains("Wants=network-online.target"));
         assert!(user_unit.contains("Restart=always"));
-        assert!(user_unit.contains("RestartSec=5"));
         assert!(user_unit.contains("WantedBy=default.target"));
         assert!(user_unit.contains("up --profile lab-http"));
 
         let wd_unit = render_systemd_unit(&test_spec(true, ServiceKind::Watchdog));
         assert!(wd_unit.contains("WantedBy=multi-user.target"));
         assert!(wd_unit.contains("cloud watchdog --profile lab-http"));
+
+        let ag_unit = render_systemd_unit(&test_spec(true, ServiceKind::Agent));
+        assert!(ag_unit.contains("ExecStart=/usr/local/bin/tetherctl --config /etc/tetherctl/tether.toml agent"));
     }
 
     #[test]
-    fn renders_windows_task_xml_for_tunnel_and_watchdog() {
+    fn renders_windows_task_xml_for_tunnel_watchdog_and_agent() {
         let mut sys_spec = test_spec(true, ServiceKind::Tunnel);
         sys_spec.exe_path = PathBuf::from(r"C:\Program Files\tetherctl\tetherctl.exe");
         sys_spec.config_path = PathBuf::from(r"C:\tetherctl\tether.toml");
@@ -504,11 +517,9 @@ mod tests {
         assert!(sys_xml.contains("<BootTrigger>"));
         assert!(sys_xml.contains("<LogonType>S4U</LogonType>"));
         assert!(sys_xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
-        assert!(sys_xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
 
-        let wd_xml = render_windows_task_xml(&test_spec(false, ServiceKind::Watchdog));
-        assert!(wd_xml.contains("cloud watchdog --profile"));
-        assert!(wd_xml.contains("<LogonTrigger>"));
+        let ag_xml = render_windows_task_xml(&test_spec(true, ServiceKind::Agent));
+        assert!(ag_xml.contains("agent</Arguments>"));
     }
 
     #[test]

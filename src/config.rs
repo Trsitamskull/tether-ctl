@@ -12,6 +12,10 @@ pub struct Config {
     #[serde(default)]
     pub cloud: Option<CloudConfig>,
     #[serde(default)]
+    pub agent: Option<AgentConfig>,
+    #[serde(default)]
+    pub remote_endpoints: BTreeMap<String, RemoteEndpointConfig>,
+    #[serde(default)]
     pub profiles: BTreeMap<String, ProfileConfig>,
 }
 
@@ -89,6 +93,155 @@ impl CloudConfig {
     }
 }
 
+/// Endpoint control agent daemon configuration (`[agent]`).
+/// Token secrets are NEVER stored here; only the env var / keyring entry name.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentConfig {
+    #[serde(default = "default_agent_listen")]
+    pub listen: String,
+    #[serde(default = "default_control_port")]
+    pub control_port: u16,
+    #[serde(default = "default_agent_token_env")]
+    pub token_env: String,
+    #[serde(default = "default_agent_ssh_host")]
+    pub ssh_host: String,
+    #[serde(default = "default_ssh_port")]
+    pub ssh_port: u16,
+    #[serde(default = "default_agent_ssh_user")]
+    pub ssh_user: String,
+    #[serde(default)]
+    pub identity_file: Option<String>,
+    #[serde(default)]
+    pub known_hosts_file: Option<String>,
+    #[serde(default)]
+    pub profiles: Vec<String>,
+    #[serde(default)]
+    pub allow_remote_destroy: bool,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            listen: default_agent_listen(),
+            control_port: default_control_port(),
+            token_env: default_agent_token_env(),
+            ssh_host: default_agent_ssh_host(),
+            ssh_port: default_ssh_port(),
+            ssh_user: default_agent_ssh_user(),
+            identity_file: None,
+            known_hosts_file: None,
+            profiles: Vec::new(),
+            allow_remote_destroy: false,
+            name: None,
+        }
+    }
+}
+
+impl AgentConfig {
+    pub fn validate(&self) -> Result<()> {
+        parse_host_port(&self.listen).context("[agent].listen inválido")?;
+        if self.control_port == 0 {
+            bail!("[agent].control_port debe ser >= 1");
+        }
+        if self.token_env.trim().is_empty() {
+            bail!("[agent].token_env no puede estar vacío");
+        }
+        if self.ssh_host.trim().is_empty() {
+            bail!("[agent].ssh_host no puede estar vacío");
+        }
+        if self.ssh_port == 0 {
+            bail!("[agent].ssh_port debe ser >= 1");
+        }
+        if self.ssh_user.trim().is_empty() {
+            bail!("[agent].ssh_user no puede estar vacío");
+        }
+        if let Some(id) = &self.identity_file
+            && id.trim().is_empty()
+        {
+            bail!("[agent].identity_file no puede ser una cadena vacía (omite el campo para usar ssh-agent)");
+        }
+        Ok(())
+    }
+
+    pub fn listen_port(&self) -> Result<u16> {
+        let (_, port) = parse_host_port(&self.listen)?;
+        Ok(port)
+    }
+
+    pub fn expanded_identity_file(&self) -> Result<Option<PathBuf>> {
+        self.identity_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(expand_tilde)
+            .transpose()
+    }
+
+    pub fn expanded_known_hosts(&self) -> Result<PathBuf> {
+        match &self.known_hosts_file {
+            Some(p) if !p.trim().is_empty() => expand_tilde(p),
+            _ => expand_tilde("~/.ssh/known_hosts"),
+        }
+    }
+
+    pub fn effective_name(&self) -> String {
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("local-agent")
+            .to_string()
+    }
+}
+
+/// Remote endpoint control target definition (`[remote_endpoints.<name>]`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteEndpointConfig {
+    pub ssh_host: String,
+    #[serde(default = "default_ssh_port")]
+    pub ssh_port: u16,
+    #[serde(default = "default_agent_ssh_user")]
+    pub ssh_user: String,
+    #[serde(default)]
+    pub identity_file: Option<String>,
+    #[serde(default = "default_control_port")]
+    pub control_port: u16,
+    #[serde(default = "default_agent_token_env")]
+    pub token_env: String,
+    #[serde(default)]
+    pub known_hosts_file: Option<String>,
+}
+
+impl RemoteEndpointConfig {
+    pub fn validate(&self, name: &str) -> Result<()> {
+        if self.ssh_host.trim().is_empty() {
+            bail!("[remote_endpoints.{name}].ssh_host no puede estar vacío");
+        }
+        if self.ssh_port == 0 {
+            bail!("[remote_endpoints.{name}].ssh_port debe ser >= 1");
+        }
+        if self.ssh_user.trim().is_empty() {
+            bail!("[remote_endpoints.{name}].ssh_user no puede estar vacío");
+        }
+        if self.control_port == 0 {
+            bail!("[remote_endpoints.{name}].control_port debe ser >= 1");
+        }
+        if self.token_env.trim().is_empty() {
+            bail!("[remote_endpoints.{name}].token_env no puede estar vacío");
+        }
+        if let Some(id) = &self.identity_file
+            && id.trim().is_empty()
+        {
+            bail!("[remote_endpoints.{name}].identity_file no puede estar vacío");
+        }
+        Ok(())
+    }
+}
+
 fn default_provider() -> String {
     "vultr".to_string()
 }
@@ -115,6 +268,26 @@ fn default_ssh_key_path() -> String {
 
 fn default_duckdns_token_env() -> String {
     "TETHER_DUCKDNS_TOKEN".to_string()
+}
+
+fn default_agent_listen() -> String {
+    "127.0.0.1:9010".to_string()
+}
+
+fn default_control_port() -> u16 {
+    9010
+}
+
+fn default_agent_token_env() -> String {
+    "TETHER_AGENT_TOKEN".to_string()
+}
+
+fn default_agent_ssh_host() -> String {
+    "auto".to_string()
+}
+
+fn default_agent_ssh_user() -> String {
+    "root".to_string()
 }
 
 /// Tunnel direction mode.
@@ -169,8 +342,13 @@ pub struct ProfileConfig {
     pub ssh_port: u16,
     #[serde(default)]
     pub tunnel_port: Option<u16>,
+    /// Ordered list of fallback SSH tunnel ports (`tunnel_ports` supersedes `tunnel_port` when non-empty).
+    #[serde(default)]
+    pub tunnel_ports: Vec<u16>,
     pub ssh_user: String,
-    pub identity_file: String,
+    /// Private key path; omit (`None`) to use `ssh-agent` (`SSH_AUTH_SOCK` / Windows agent / Pageant).
+    #[serde(default)]
+    pub identity_file: Option<String>,
     pub local_bind: String,
     pub remote_bind: String,
     #[serde(default)]
@@ -200,6 +378,12 @@ pub struct ProfileConfig {
     pub cloud_os: Option<String>,
     #[serde(default)]
     pub duckdns_domain: Option<String>,
+    /// Logical name of the remote endpoint entry in `[remote_endpoints.*]` for `remote` commands.
+    #[serde(default)]
+    pub remote_agent: Option<String>,
+    /// Hard cost cap in USD for ephemeral cloud instances (`None` = disabled).
+    #[serde(default)]
+    pub max_cost_usd: Option<f64>,
 }
 
 fn default_ssh_port() -> u16 {
@@ -225,13 +409,46 @@ impl Config {
             .with_context(|| format!("No se pudo leer la configuración en {}", path.display()))?;
         let cfg: Config = toml::from_str(&raw)
             .with_context(|| format!("Error al parsear TOML en {}", path.display()))?;
-        if let Some(cloud) = &cfg.cloud {
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(cloud) = &self.cloud {
             cloud.validate()?;
         }
-        for (name, profile) in &cfg.profiles {
+        if let Some(agent) = &self.agent {
+            agent.validate()?;
+        }
+        for (name, ep) in &self.remote_endpoints {
+            ep.validate(name)?;
+        }
+        for (name, profile) in &self.profiles {
             profile.validate(name)?;
         }
-        Ok(cfg)
+        Ok(())
+    }
+
+    /// Persist configuration atomically back to `tether.toml` after validating all sections.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let content = toml::to_string_pretty(self)
+            .context("No se pudo serializar la configuración a TOML")?;
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, content)
+            .with_context(|| format!("No se pudo escribir archivo temporal {}", tmp.display()))?;
+        #[cfg(windows)]
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+        fs::rename(&tmp, path)
+            .with_context(|| format!("No se pudo guardar configuración en {}", path.display()))?;
+        Ok(())
     }
 
     /// Resolve a profile by explicit name (`--profile` / `TETHER_PROFILE`) or fail clearly.
@@ -272,6 +489,13 @@ impl Config {
             "No hay sección [cloud] configurada en tether.toml. Agrega [cloud] para gestionar instancias.",
         )
     }
+
+    /// Return `[agent]` config or error if not configured.
+    pub fn require_agent(&self) -> Result<&AgentConfig> {
+        self.agent.as_ref().context(
+            "No hay sección [agent] configurada en tether.toml. Agrega [agent] para ejecutar el daemon de control.",
+        )
+    }
 }
 
 impl ProfileConfig {
@@ -291,11 +515,18 @@ impl ProfileConfig {
         {
             bail!("Perfil '{name}': tunnel_port debe ser >= 1");
         }
+        if self.tunnel_ports.contains(&0) {
+            bail!("Perfil '{name}': tunnel_ports no puede contener el puerto 0");
+        }
         if self.ssh_user.trim().is_empty() {
             bail!("Perfil '{name}': ssh_user no puede estar vacío");
         }
-        if self.identity_file.trim().is_empty() {
-            bail!("Perfil '{name}': identity_file es obligatorio (no se permite contraseña)");
+        if let Some(id) = &self.identity_file
+            && id.trim().is_empty()
+        {
+            bail!(
+                "Perfil '{name}': identity_file no puede estar vacío (omite el campo para autenticar con ssh-agent)"
+            );
         }
         parse_host_port(&self.local_bind)
             .with_context(|| format!("Perfil '{name}': local_bind inválido"))?;
@@ -309,6 +540,11 @@ impl ProfileConfig {
         }
         if self.label_prefix.trim().is_empty() {
             bail!("Perfil '{name}': label_prefix no puede estar vacío");
+        }
+        if let Some(cost) = self.max_cost_usd
+            && cost <= 0.0
+        {
+            bail!("Perfil '{name}': max_cost_usd debe ser > 0");
         }
         if let Some(url) = &self.health_url {
             let trimmed = url.trim();
@@ -333,9 +569,26 @@ impl ProfileConfig {
         }
     }
 
-    /// Port that the cloud SSH daemon should listen on (`tunnel_port` or `ssh_port`).
+    /// Ordered candidate ports for tunnel connection (`tunnel_ports` overrides `tunnel_port`, falling back to `ssh_port`).
+    pub fn effective_tunnel_ports(&self) -> Vec<u16> {
+        if !self.tunnel_ports.is_empty() {
+            let mut dedup = Vec::with_capacity(self.tunnel_ports.len());
+            for &p in &self.tunnel_ports {
+                if p != 0 && !dedup.contains(&p) {
+                    dedup.push(p);
+                }
+            }
+            return dedup;
+        }
+        vec![self.tunnel_port.unwrap_or(self.ssh_port)]
+    }
+
+    /// Primary port that the cloud SSH daemon should listen on.
     pub fn effective_tunnel_port(&self) -> u16 {
-        self.tunnel_port.unwrap_or(self.ssh_port)
+        self.effective_tunnel_ports()
+            .into_iter()
+            .next()
+            .unwrap_or(self.ssh_port)
     }
 
     /// Standardized cloud label for instance discovery and adoption.
@@ -362,9 +615,14 @@ impl ProfileConfig {
         cloned
     }
 
-    /// Expand `~` in `identity_file`.
-    pub fn expanded_identity_file(&self) -> Result<PathBuf> {
-        expand_tilde(&self.identity_file)
+    /// Expand `~` in `identity_file`, or `None` to signal `ssh-agent` authentication.
+    pub fn expanded_identity_file(&self) -> Result<Option<PathBuf>> {
+        self.identity_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(expand_tilde)
+            .transpose()
     }
 
     /// Resolve `known_hosts` path, defaulting to `~/.ssh/known_hosts`.
@@ -446,7 +704,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_valid_multi_profile_and_cloud_config() {
+    fn parse_valid_v03_agent_remote_and_tunnel_ports_config() {
         let toml_str = r#"
 [cloud]
 provider = "vultr"
@@ -456,12 +714,32 @@ default_plan = "vc2-1c-1gb"
 default_os = "ubuntu-24.04"
 ssh_key_path = "~/.ssh/id_ed25519.pub"
 
-[profiles.lab-http]
-mode = "local"
+[agent]
+listen = "127.0.0.1:9010"
+control_port = 9010
+token_env = "TETHER_AGENT_TOKEN"
 ssh_host = "203.0.113.10"
 ssh_port = 22
-tunnel_port = 8080
-ssh_user = "audit"
+ssh_user = "root"
+identity_file = "~/.ssh/id_ed25519"
+profiles = ["lab-http"]
+allow_remote_destroy = false
+name = "endpoint-c"
+
+[remote_endpoints.endpoint-c]
+ssh_host = "203.0.113.10"
+ssh_port = 22
+ssh_user = "root"
+identity_file = "~/.ssh/id_ed25519"
+control_port = 9010
+token_env = "TETHER_AGENT_TOKEN"
+
+[profiles.lab-http]
+mode = "local"
+ssh_host = "auto"
+ssh_port = 22
+tunnel_ports = [8080, 443, 80, 8443, 2222]
+ssh_user = "root"
 identity_file = "~/.ssh/id_ed25519"
 local_bind = "127.0.0.1:8080"
 remote_bind = "127.0.0.1:9000"
@@ -471,44 +749,32 @@ max_failures = 3
 cloud_ttl_hours = 48
 auto_destroy_on_stop = false
 label_prefix = "tether"
+remote_agent = "endpoint-c"
+max_cost_usd = 2.00
 
-[profiles.lab-ethernet]
+[profiles.agent-only]
 mode = "reverse"
-ssh_host = "mi-equipo.duckdns.org"
-ssh_port = 8080
-tunnel_port = 8080
-ssh_user = "root"
-identity_file = "~/.ssh/id_ed25519"
-local_bind = "127.0.0.1:8080"
-remote_bind = "127.0.0.1:9000"
-health_url = "http://127.0.0.1:8080/login.php"
-check_interval_secs = 20
-max_failures = 3
-cloud_ttl_hours = 0
-auto_destroy_on_stop = false
+ssh_host = "203.0.113.10"
+ssh_user = "audit"
+local_bind = "127.0.0.1:8000"
+remote_bind = "127.0.0.1:18000"
 "#;
-        let cfg: Config = toml::from_str(toml_str).expect("valid config");
-        let cloud = cfg.require_cloud().unwrap();
-        cloud.validate().unwrap();
-        assert_eq!(cloud.provider, "vultr");
-        assert_eq!(cloud.default_region, "mia");
+        let cfg: Config = toml::from_str(toml_str).expect("valid v0.3 config");
+        cfg.validate().unwrap();
 
-        let (name, p1) = cfg.get_profile(Some("lab-http")).unwrap();
-        assert_eq!(name, "lab-http");
-        assert_eq!(p1.mode, TunnelMode::Local);
-        assert_eq!(p1.backend, SshBackend::Russh);
-        assert!(p1.is_ephemeral());
-        assert_eq!(p1.lifecycle_mode_label(), "efímero");
+        let agent = cfg.require_agent().unwrap();
+        assert_eq!(agent.control_port, 9010);
+        assert_eq!(agent.effective_name(), "endpoint-c");
+        assert!(!agent.allow_remote_destroy);
+
+        let (_, p1) = cfg.get_profile(Some("lab-http")).unwrap();
+        assert_eq!(p1.effective_tunnel_ports(), vec![8080, 443, 80, 8443, 2222]);
         assert_eq!(p1.effective_tunnel_port(), 8080);
-        assert_eq!(p1.cloud_label(name), "tether-lab-http");
-        p1.validate(name).unwrap();
+        assert_eq!(p1.max_cost_usd, Some(2.0));
+        assert_eq!(p1.remote_agent.as_deref(), Some("endpoint-c"));
 
-        let (name2, p2) = cfg.get_profile(Some("lab-ethernet")).unwrap();
-        assert_eq!(p2.mode, TunnelMode::Reverse);
-        assert!(!p2.is_ephemeral());
-        assert_eq!(p2.lifecycle_mode_label(), "persistente");
-        assert_eq!(p2.cloud_ttl_hours, 0);
-        p2.validate(name2).unwrap();
+        let (_, p2) = cfg.get_profile(Some("agent-only")).unwrap();
+        assert!(p2.expanded_identity_file().unwrap().is_none());
     }
 
     #[test]

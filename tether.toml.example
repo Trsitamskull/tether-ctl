@@ -1,6 +1,6 @@
-# Configuración de ejemplo para tetherctl (tether.toml)
+# Configuración de ejemplo para tetherctl v0.3.0 (tether.toml)
 # Todas las rutas con ~ se expanden al directorio HOME en Linux y Windows.
-# NUNCA guardes contraseñas ni API keys aquí. Usa TETHER_VULTR_API_KEY o el keyring del SO.
+# NUNCA guardes contraseñas, tokens ni API keys aquí. Usa variables TETHER_* o el keyring del SO.
 
 [cloud]
 provider = "vultr"
@@ -9,15 +9,36 @@ default_region = "mia"
 default_plan = "vc2-1c-1gb"
 default_os = "ubuntu-24.04"
 ssh_key_path = "~/.ssh/id_ed25519.pub"
-# hourly_rate_usd = 0.007        # Opcional: sobreescribe la tarifa/hora estimada
+# hourly_rate_usd = 0.007
 
-# Perfil efímero: TTL de 48 horas; el watchdog destruye la instancia automáticamente al vencer.
-# ssh_host = "auto" toma automáticamente la IP de la instancia creada por Vultr.
+# Agente de control local (corre en el endpoint interno y abre canal -R hacia el VPS)
+[agent]
+listen = "127.0.0.1:9010"
+control_port = 9010
+token_env = "TETHER_AGENT_TOKEN"
+ssh_host = "auto"                # o hostname/IP del VPS (ej. mi-equipo.duckdns.org)
+ssh_port = 22
+ssh_user = "root"
+identity_file = "~/.ssh/id_ed25519"
+profiles = ["lab-http", "lab-ethernet"]
+allow_remote_destroy = false
+name = "endpoint-c"
+
+# Endpoints remotos accesibles desde Fedora/externo vía `tetherctl remote` o TUI
+[remote_endpoints.endpoint-c]
+ssh_host = "203.0.113.10"
+ssh_port = 22
+ssh_user = "root"
+identity_file = "~/.ssh/id_ed25519"
+control_port = 9010
+token_env = "TETHER_AGENT_TOKEN"
+
+# Perfil efímero con fallback de puertos, tope duro de costo y control remoto
 [profiles.lab-http]
 mode = "local"
 ssh_host = "auto"
 ssh_port = 22
-tunnel_port = 8080
+tunnel_ports = [8080, 443, 80, 8443, 2222]
 ssh_user = "root"
 identity_file = "~/.ssh/id_ed25519"
 local_bind = "127.0.0.1:8080"
@@ -26,16 +47,17 @@ health_url = "http://127.0.0.1:8080/login.php"
 check_interval_secs = 20
 max_failures = 3
 cloud_ttl_hours = 48
+max_cost_usd = 2.00
 auto_destroy_on_stop = false
 label_prefix = "tether"
+remote_agent = "endpoint-c"
 
 # Perfil persistente de larga duración (semanas o meses por Ethernet):
-# cloud_ttl_hours = 0 desactiva la autodestrucción; solo se destruye con `cloud destroy`.
 [profiles.lab-ethernet]
 mode = "reverse"
 ssh_host = "mi-equipo.duckdns.org"
 ssh_port = 8080
-tunnel_port = 8080
+tunnel_ports = [8080, 443]
 ssh_user = "root"
 identity_file = "~/.ssh/id_ed25519"
 local_bind = "127.0.0.1:8080"
@@ -47,6 +69,7 @@ cloud_ttl_hours = 0
 auto_destroy_on_stop = false
 label_prefix = "tether"
 duckdns_domain = "mi-equipo"
+remote_agent = "endpoint-c"
 
 # Perfil directo sin aprovisionamiento cloud (host estático RFC 5737)
 [profiles.lab-reverse]

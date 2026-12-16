@@ -1,10 +1,10 @@
 [package]
 name = "tetherctl"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
-description = "Cross-platform SSH local and reverse tunnel manager (CLI/TUI) with Vultr cloud lifecycle, anti-zombie watchdog, and sanitized reporting"
+description = "Cross-platform SSH local and reverse tunnel manager (CLI/TUI) with remote endpoint control, Vultr cloud lifecycle, anti-zombie watchdog, and sanitized reporting"
 repository = "https://github.com/Trsitamskull/tether-ctl"
 readme = "README.md"
 keywords = ["ssh", "tunnel", "cli", "tui", "vultr"]
@@ -22,12 +22,15 @@ clap = { version = "4.6", features = ["derive", "env"] }
 comfy-table = "8"
 crossterm = "0.29"
 dirs = "7"
+hex = "0.4"
 keyring = { version = "3.6", default-features = false, features = ["linux-native", "windows-native"] }
 ratatui = { version = "0.30", features = ["crossterm_0_29"] }
+ratatui-textarea = "0.9"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "query"] }
 russh = "0.66"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 socket2 = "0.5"
 thiserror = "2"
 throbber-widgets-tui = "0.11"

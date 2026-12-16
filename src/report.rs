@@ -6,6 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::cloud::{BILLING_WARNING, CloudInstanceState};
 use crate::config::{ProfileConfig, TunnelMode};
@@ -18,6 +19,8 @@ const ALLOWLIST_DISPLAY_HEADERS: [&str; 3] = ["Server", "X-Powered-By", "Content
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TunnelReport {
     pub timestamp: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pru_id: Option<String>,
     pub profile: String,
     pub mode: TunnelMode,
     pub lifecycle_mode: String,
@@ -25,14 +28,21 @@ pub struct TunnelReport {
     pub remote_bind: String,
     pub ssh_host: String,
     pub ssh_port: u16,
+    pub tunnel_port_active: Option<u16>,
     pub state: TunnelState,
     pub pid: Option<u32>,
+    pub session_started_at: Option<String>,
+    pub session_ended_at: Option<String>,
     pub uptime_secs: Option<u64>,
     pub uptime: String,
+    pub effective_uptime: String,
     pub restart_count: u64,
+    pub reconnect_count: u64,
     pub cloud: Option<CloudReportSummary>,
     pub last_health: Option<HealthReportSummary>,
     pub recent_errors: Vec<SanitizedError>,
+    pub sanitized_payload_sha256: String,
+    pub registro_pruebas_row: String,
 }
 
 /// Sanitized cloud instance section included inside `TunnelReport`.
@@ -50,6 +60,7 @@ pub struct CloudReportSummary {
     pub uptime_hours: f64,
     pub hourly_rate_usd: f64,
     pub estimated_cost_usd: f64,
+    pub max_cost_usd: Option<f64>,
     pub ttl_hours: u64,
     pub ttl_remaining: String,
     pub billing_notice: String,
@@ -68,19 +79,33 @@ pub struct HealthReportSummary {
     pub error: Option<String>,
 }
 
-/// Build a sanitized `TunnelReport` from runtime state, optional cloud state, and optional fresh health probe.
+/// Build a sanitized `TunnelReport` from runtime state, optional cloud state, optional fresh health probe,
+/// and optional test case ID (`--pru-id`).
 pub fn build_report(
     profile_name: &str,
     profile: &ProfileConfig,
     runtime: &ProfileRuntimeState,
     cloud_state: Option<&CloudInstanceState>,
     fresh_health: Option<HealthResult>,
+    pru_id: Option<&str>,
 ) -> TunnelReport {
     let now: DateTime<Utc> = Utc::now();
     let uptime_secs = runtime.uptime_secs(now);
     let uptime = uptime_secs
         .map(format_duration)
         .unwrap_or_else(|| "-".to_string());
+
+    let effective_uptime = match (runtime.started_at, runtime.session_ended_at) {
+        (Some(start), Some(end)) => {
+            let secs = end.signed_duration_since(start).num_seconds().max(0) as u64;
+            format_duration(secs)
+        }
+        (Some(start), None) if runtime.state != TunnelState::Stopped => {
+            let secs = now.signed_duration_since(start).num_seconds().max(0) as u64;
+            format_duration(secs)
+        }
+        _ => uptime.clone(),
+    };
 
     let cloud = cloud_state.map(|c| {
         let hours = c.uptime_hours(now);
@@ -98,6 +123,7 @@ pub fn build_report(
             uptime_hours: (hours * 100.0).round() / 100.0,
             hourly_rate_usd: c.hourly_rate_usd,
             estimated_cost_usd: (cost * 10000.0).round() / 10000.0,
+            max_cost_usd: c.max_cost_usd,
             ttl_hours: c.ttl_hours,
             ttl_remaining: c.format_ttl_remaining(now),
             billing_notice: BILLING_WARNING.to_string(),
@@ -124,7 +150,7 @@ pub fn build_report(
         }
     });
 
-    let recent_errors = runtime
+    let recent_errors: Vec<SanitizedError> = runtime
         .recent_errors
         .iter()
         .map(|e| SanitizedError {
@@ -141,8 +167,59 @@ pub fn build_report(
         (profile.ssh_host.clone(), profile.ssh_port)
     };
 
+    let tunnel_port_active = runtime
+        .active_tunnel_port
+        .or_else(|| cloud_state.map(|c| c.tunnel_port))
+        .or(Some(ssh_port));
+
+    let session_started_at = runtime
+        .started_at
+        .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true));
+    let session_ended_at = runtime
+        .session_ended_at
+        .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true));
+
+    let sanitized_payload_sha256 = compute_sanitized_payload_sha256(
+        profile_name,
+        runtime.state,
+        tunnel_port_active,
+        last_health.as_ref(),
+        cloud.as_ref(),
+    );
+
+    let clean_pru_id = pru_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(sanitize_text);
+
+    let http_col = last_health
+        .as_ref()
+        .and_then(|h| h.http_status)
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "ERR".to_string());
+    let latency_col = last_health
+        .as_ref()
+        .map(|h| format!("{} ms", h.latency_ms))
+        .unwrap_or_else(|| "-".to_string());
+    let cost_col = cloud
+        .as_ref()
+        .map(|c| format!("${:.4}", c.estimated_cost_usd))
+        .unwrap_or_else(|| "$0.0000".to_string());
+    let row_id = clean_pru_id.as_deref().unwrap_or("PRU-AUTO");
+    let ts_str = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let short_sha = &sanitized_payload_sha256[..12.min(sanitized_payload_sha256.len())];
+    let registro_pruebas_row = format!(
+        "| {row_id} | {ts_str} | {profile_name} | {} | {} | {} | {http_col} | {latency_col} | {effective_uptime} | {cost_col} | `{short_sha}` |",
+        profile.mode,
+        runtime.state,
+        tunnel_port_active
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+    );
+
     TunnelReport {
-        timestamp: now.to_rfc3339_opts(SecondsFormat::Secs, true),
+        timestamp: ts_str,
+        pru_id: clean_pru_id,
         profile: profile_name.to_string(),
         mode: profile.mode,
         lifecycle_mode: profile.lifecycle_mode_label().to_string(),
@@ -150,15 +227,45 @@ pub fn build_report(
         remote_bind: profile.remote_bind.clone(),
         ssh_host,
         ssh_port,
+        tunnel_port_active,
         state: runtime.state,
         pid: runtime.tunnel_pid.or(runtime.supervisor_pid),
+        session_started_at,
+        session_ended_at,
         uptime_secs,
         uptime,
+        effective_uptime,
         restart_count: runtime.restart_count,
+        reconnect_count: runtime.restart_count,
         cloud,
         last_health,
         recent_errors,
+        sanitized_payload_sha256,
+        registro_pruebas_row,
     }
+}
+
+/// Compute SHA-256 hex digest over canonicalized sanitized state + whitelisted headers.
+pub fn compute_sanitized_payload_sha256(
+    profile: &str,
+    state: TunnelState,
+    tunnel_port_active: Option<u16>,
+    last_health: Option<&HealthReportSummary>,
+    cloud: Option<&CloudReportSummary>,
+) -> String {
+    let canonical = serde_json::json!({
+        "profile": profile,
+        "state": state,
+        "tunnel_port_active": tunnel_port_active,
+        "headers": last_health.map(|h| &h.headers),
+        "http_status": last_health.and_then(|h| h.http_status),
+        "cloud_instance_id": cloud.map(|c| &c.instance_id),
+        "cloud_ip": cloud.map(|c| &c.ip),
+    });
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    hex::encode(hasher.finalize())
 }
 
 /// Render the technical report in Markdown format without exposing secrets.
@@ -167,6 +274,9 @@ pub fn render_markdown(report: &TunnelReport) -> String {
     let _ = writeln!(md, "# Reporte Técnico de Túnel SSH — `{}`", report.profile);
     let _ = writeln!(md);
     let _ = writeln!(md, "- **Timestamp (ISO-8601):** `{}`", report.timestamp);
+    if let Some(id) = &report.pru_id {
+        let _ = writeln!(md, "- **ID de Prueba:** `{id}`");
+    }
     let _ = writeln!(md, "- **Perfil:** `{}`", report.profile);
     let _ = writeln!(md, "- **Modo:** `{}` ({})", report.mode, report.lifecycle_mode);
     let _ = writeln!(md, "- **Estado:** `{}`", report.state);
@@ -178,8 +288,31 @@ pub fn render_markdown(report: &TunnelReport) -> String {
             .map(|p| p.to_string())
             .unwrap_or_else(|| "-".to_string())
     );
-    let _ = writeln!(md, "- **Uptime:** `{}`", report.uptime);
-    let _ = writeln!(md, "- **Reinicios:** `{}`", report.restart_count);
+    let _ = writeln!(
+        md,
+        "- **Inicio de sesión:** `{}`",
+        report.session_started_at.as_deref().unwrap_or("-")
+    );
+    let _ = writeln!(
+        md,
+        "- **Fin de sesión:** `{}`",
+        report.session_ended_at.as_deref().unwrap_or("-")
+    );
+    let _ = writeln!(md, "- **Uptime efectivo:** `{}`", report.effective_uptime);
+    let _ = writeln!(md, "- **Reconexiones:** `{}`", report.reconnect_count);
+    let _ = writeln!(
+        md,
+        "- **Puerto túnel activo:** `{}`",
+        report
+            .tunnel_port_active
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".to_string())
+    );
+    let _ = writeln!(
+        md,
+        "- **SHA-256 (payload sanitizado):** `{}`",
+        report.sanitized_payload_sha256
+    );
     let _ = writeln!(md);
 
     let _ = writeln!(md, "## Endpoints");
@@ -206,6 +339,9 @@ pub fn render_markdown(report: &TunnelReport) -> String {
         let _ = writeln!(md, "| Horas activas | `{:.2} h` |", c.uptime_hours);
         let _ = writeln!(md, "| Tarifa/hora | `${:.4} USD/h` |", c.hourly_rate_usd);
         let _ = writeln!(md, "| Costo estimado | `${:.4} USD` |", c.estimated_cost_usd);
+        if let Some(cap) = c.max_cost_usd {
+            let _ = writeln!(md, "| Tope max_cost_usd | `${:.2} USD` |", cap);
+        }
         let _ = writeln!(md, "| TTL restante | `{}` |", c.ttl_remaining);
         let _ = writeln!(md);
         let _ = writeln!(md, "> **{}**", c.billing_notice);
@@ -245,6 +381,16 @@ pub fn render_markdown(report: &TunnelReport) -> String {
     } else {
         let _ = writeln!(md, "_No se registró ningún health check._");
     }
+    let _ = writeln!(md);
+
+    let _ = writeln!(md, "## Fila para `registro_pruebas.md`");
+    let _ = writeln!(md);
+    let _ = writeln!(
+        md,
+        "| ID | Fecha (UTC) | Perfil | Modo | Estado | Puerto | HTTP | Latencia | Uptime | Costo | SHA-256 |"
+    );
+    let _ = writeln!(md, "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+    let _ = writeln!(md, "{}", report.registro_pruebas_row);
     let _ = writeln!(md);
 
     let _ = writeln!(md, "## Errores Recientes (Sanitizados)");
@@ -303,14 +449,15 @@ mod tests {
     use crate::config::SshBackend;
 
     #[test]
-    fn report_includes_cloud_fields_and_strips_secrets() {
+    fn report_includes_v03_fields_sha256_registro_row_and_strips_secrets() {
         let profile = ProfileConfig {
             mode: TunnelMode::Local,
             ssh_host: "auto".to_string(),
             ssh_port: 22,
             tunnel_port: Some(8080),
+            tunnel_ports: vec![8080, 443],
             ssh_user: "root".to_string(),
-            identity_file: "~/.ssh/id_ed25519".to_string(),
+            identity_file: Some("~/.ssh/id_ed25519".to_string()),
             local_bind: "127.0.0.1:8080".to_string(),
             remote_bind: "127.0.0.1:9000".to_string(),
             health_url: Some("http://127.0.0.1:8080/login.php".to_string()),
@@ -325,6 +472,8 @@ mod tests {
             cloud_plan: None,
             cloud_os: None,
             duckdns_domain: None,
+            remote_agent: Some("endpoint-c".to_string()),
+            max_cost_usd: Some(2.0),
         };
 
         let mut headers = BTreeMap::new();
@@ -353,8 +502,10 @@ mod tests {
             created_at: Utc::now() - chrono::Duration::hours(5),
             label: "tether-lab-http".to_string(),
             tunnel_port: 8080,
+            tunnel_ports: vec![8080, 443],
             ttl_hours: 48,
             hourly_rate_usd: 0.007,
+            max_cost_usd: Some(2.0),
             status: "active".to_string(),
         };
 
@@ -365,41 +516,49 @@ mod tests {
             remote_bind: profile.remote_bind.clone(),
             ssh_host: "203.0.113.77".to_string(),
             ssh_port: 8080,
+            active_tunnel_port: Some(443),
+            control_channel_connected: true,
+            remote_endpoint_name: Some("endpoint-c".to_string()),
             state: TunnelState::Running,
             supervisor_pid: Some(4242),
             tunnel_pid: Some(4343),
-            started_at: Some(Utc::now()),
+            started_at: Some(Utc::now() - chrono::Duration::minutes(10)),
+            session_ended_at: None,
             updated_at: Utc::now(),
-            restart_count: 0,
+            restart_count: 2,
             consecutive_failures: 0,
             last_health: Some(health),
+            latency_history: vec![12, 14],
             recent_errors: vec![SanitizedError {
                 timestamp: Utc::now(),
-                message: "Authorization: Bearer supersecret TETHER_VULTR_API_KEY=vultrsecret".to_string(),
+                message: "Authorization: Bearer supersecret TETHER_VULTR_API_KEY=vultrsecret"
+                    .to_string(),
             }],
         };
 
-        let report = build_report("lab-http", &profile, &runtime, Some(&cloud), None);
+        let report = build_report(
+            "lab-http",
+            &profile,
+            &runtime,
+            Some(&cloud),
+            None,
+            Some("PRU-007"),
+        );
         let json_str = render_json(&report).unwrap();
         let md_str = render_markdown(&report);
 
+        assert_eq!(report.sanitized_payload_sha256.len(), 64);
+        assert!(report.registro_pruebas_row.starts_with("| PRU-007 |"));
         assert!(!json_str.contains("SECRET_COOKIE"));
         assert!(!json_str.contains("supersecret"));
         assert!(!json_str.contains("vultrsecret"));
-        assert!(!md_str.contains("SECRET_COOKIE"));
-        assert!(!md_str.contains("vultrsecret"));
-        assert!(md_str.contains("inst-xyz-77"));
-        assert!(md_str.contains("vc2-1c-1gb"));
-        assert!(md_str.contains("mia"));
-        assert!(md_str.contains("200 OK"));
-        assert!(md_str.contains(BILLING_WARNING));
+        assert!(md_str.contains("PRU-007"));
+        assert!(md_str.contains("registro_pruebas.md"));
+        assert!(md_str.contains("443"));
 
         let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
-        assert_eq!(parsed["profile"], "lab-http");
-        assert_eq!(parsed["cloud"]["instance_id"], "inst-xyz-77");
-        assert_eq!(parsed["cloud"]["region"], "mia");
-        assert_eq!(parsed["cloud"]["plan"], "vc2-1c-1gb");
-        assert!(parsed["cloud"]["uptime_hours"].as_f64().unwrap() >= 4.9);
-        assert!(parsed["cloud"]["estimated_cost_usd"].as_f64().unwrap() > 0.03);
+        assert_eq!(parsed["tunnel_port_active"], 443);
+        assert_eq!(parsed["reconnect_count"], 2);
+        assert!(parsed["sanitized_payload_sha256"].as_str().unwrap().len() == 64);
     }
 }

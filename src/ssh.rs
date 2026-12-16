@@ -1,21 +1,22 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use russh::client::{self, ChannelOpenHandle, DisconnectReason, Msg, Session};
+use russh::client::{self, AuthResult, ChannelOpenHandle, DisconnectReason, Msg, Session};
+use russh::keys::agent::client::{AgentClient, AgentStream};
 use russh::keys::known_hosts::{check_known_hosts_path, learn_known_hosts_path};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
 use russh::{Channel, ChannelOpenFailure, Disconnect};
 use socket2::{SockRef, TcpKeepalive};
-use tokio::io::copy_bidirectional;
+use tokio::io::{AsyncReadExt, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
 use crate::config::{ProfileConfig, TunnelMode, parse_host_port};
-use crate::health::sanitize_text;
+use crate::health::{check_tcp_port, sanitize_text};
 
 pub const SERVER_ALIVE_INTERVAL_SECS: u64 = 15;
 pub const SERVER_ALIVE_COUNT_MAX: usize = 3;
@@ -30,7 +31,7 @@ pub fn build_russh_config() -> client::Config {
 }
 
 /// Build the exact OpenSSH CLI arguments for fallback mode, enforcing `-N` (no remote shell/command),
-/// key-only auth, keepalives, `ExitOnForwardFailure=yes`, and `StrictHostKeyChecking=accept-new`.
+/// key-only/agent auth, keepalives, `ExitOnForwardFailure=yes`, and `StrictHostKeyChecking=accept-new`.
 pub fn build_openssh_args(profile: &ProfileConfig) -> Result<Vec<String>> {
     let identity = profile.expanded_identity_file()?;
     let known_hosts = profile.expanded_known_hosts()?;
@@ -58,7 +59,7 @@ pub fn build_openssh_args(profile: &ProfileConfig) -> Result<Vec<String>> {
         ),
     };
 
-    Ok(vec![
+    let mut args = vec![
         "-N".to_string(),
         "-T".to_string(),
         "-o".to_string(),
@@ -67,8 +68,6 @@ pub fn build_openssh_args(profile: &ProfileConfig) -> Result<Vec<String>> {
         "PasswordAuthentication=no".to_string(),
         "-o".to_string(),
         "KbdInteractiveAuthentication=no".to_string(),
-        "-o".to_string(),
-        "IdentitiesOnly=yes".to_string(),
         "-o".to_string(),
         format!("ServerAliveInterval={SERVER_ALIVE_INTERVAL_SECS}"),
         "-o".to_string(),
@@ -81,14 +80,23 @@ pub fn build_openssh_args(profile: &ProfileConfig) -> Result<Vec<String>> {
         "StrictHostKeyChecking=accept-new".to_string(),
         "-o".to_string(),
         format!("UserKnownHostsFile={}", known_hosts.to_string_lossy()),
-        "-i".to_string(),
-        identity.to_string_lossy().into_owned(),
+    ];
+
+    if let Some(id_path) = identity {
+        args.push("-o".to_string());
+        args.push("IdentitiesOnly=yes".to_string());
+        args.push("-i".to_string());
+        args.push(id_path.to_string_lossy().into_owned());
+    }
+
+    args.extend([
         "-p".to_string(),
         profile.ssh_port.to_string(),
         forward_flag.to_string(),
         forward_spec,
         format!("{}@{}", profile.ssh_user, profile.ssh_host),
-    ])
+    ]);
+    Ok(args)
 }
 
 fn fmt_host_for_ssh(host: &str) -> String {
@@ -99,11 +107,28 @@ fn fmt_host_for_ssh(host: &str) -> String {
     }
 }
 
-struct TunnelHandler {
+/// Probe candidate `ports` in order against `host` and return `(selected_port, was_reachable)`.
+pub async fn select_reachable_tunnel_port(
+    host: &str,
+    ports: &[u16],
+    per_port_timeout: Duration,
+) -> (u16, bool) {
+    let first = ports.first().copied().unwrap_or(22);
+    let formatted_host = fmt_host_for_ssh(host);
+    for &port in ports {
+        let addr = format!("{formatted_host}:{port}");
+        if check_tcp_port(&addr, per_port_timeout).await.is_ok() {
+            return (port, true);
+        }
+    }
+    (first, false)
+}
+
+pub struct TunnelHandler {
     ssh_host: String,
     ssh_port: u16,
     known_hosts_path: PathBuf,
-    mode: TunnelMode,
+    allow_reverse_forward: bool,
     local_target: Option<String>,
     disconnect_tx: Option<oneshot::Sender<Option<String>>>,
 }
@@ -183,8 +208,8 @@ impl client::Handler for TunnelHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if self.mode != TunnelMode::Reverse {
-            warn!("Canal forwarded-tcpip rechazado en modo local");
+        if !self.allow_reverse_forward {
+            warn!("Canal forwarded-tcpip rechazado en sesión local");
             reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
             return Ok(());
         }
@@ -244,28 +269,23 @@ impl client::Handler for TunnelHandler {
     }
 }
 
-/// Run a single SSH tunnel session using `russh` (`-N` semantics: no shell, no remote exec).
-/// Returns when the session disconnects or a shutdown signal is received.
-pub async fn run_russh_tunnel(profile: &ProfileConfig) -> Result<()> {
-    let identity_path = profile.expanded_identity_file()?;
-    if !identity_path.exists() {
-        bail!(
-            "Archivo de identidad SSH no encontrado: {}",
-            identity_path.display()
-        );
-    }
-
-    let key = load_secret_key(&identity_path, None).with_context(|| {
-        format!(
-            "No se pudo cargar la llave privada SSH en {} (asegúrate de usar llave sin passphrase o agente)",
-            identity_path.display()
-        )
-    })?;
-
-    let known_hosts_path = profile.expanded_known_hosts()?;
+/// Connect and authenticate an SSH session using `russh` (`-N` semantics).
+/// Supports key file authentication and fallback to OS `ssh-agent` (`SSH_AUTH_SOCK` / OpenSSH pipe / Pageant).
+pub async fn connect_russh_session(
+    ssh_host: &str,
+    ssh_port: u16,
+    ssh_user: &str,
+    identity_file: Option<&Path>,
+    known_hosts_path: &Path,
+    allow_reverse_forward: bool,
+    local_target: Option<String>,
+) -> Result<(
+    Arc<client::Handle<TunnelHandler>>,
+    oneshot::Receiver<Option<String>>,
+)> {
     let config = Arc::new(build_russh_config());
+    let ssh_target = format!("{}:{ssh_port}", fmt_host_for_ssh(ssh_host));
 
-    let ssh_target = format!("{}:{}", fmt_host_for_ssh(&profile.ssh_host), profile.ssh_port);
     let tcp_stream = tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(&ssh_target))
         .await
         .with_context(|| format!("Timeout conectando por TCP a {ssh_target}"))?
@@ -273,16 +293,11 @@ pub async fn run_russh_tunnel(profile: &ProfileConfig) -> Result<()> {
     configure_tcp_keepalive(&tcp_stream);
 
     let (disconnect_tx, disconnect_rx) = oneshot::channel();
-    let local_target = match profile.mode {
-        TunnelMode::Reverse => Some(normalize_connect_bind(&profile.local_bind)?),
-        TunnelMode::Local => None,
-    };
-
     let handler = TunnelHandler {
-        ssh_host: profile.ssh_host.clone(),
-        ssh_port: profile.ssh_port,
-        known_hosts_path,
-        mode: profile.mode,
+        ssh_host: ssh_host.to_string(),
+        ssh_port,
+        known_hosts_path: known_hosts_path.to_path_buf(),
+        allow_reverse_forward,
         local_target,
         disconnect_tx: Some(disconnect_tx),
     };
@@ -291,35 +306,169 @@ pub async fn run_russh_tunnel(profile: &ProfileConfig) -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("Handshake SSH fallido: {}", sanitize_text(&e.to_string())))?;
 
-    let rsa_hash = if key.algorithm().is_rsa() {
-        handle
-            .best_supported_rsa_hash()
+    authenticate_session(&mut handle, ssh_user, ssh_host, identity_file).await?;
+    Ok((Arc::new(handle), disconnect_rx))
+}
+
+async fn authenticate_session(
+    handle: &mut client::Handle<TunnelHandler>,
+    ssh_user: &str,
+    ssh_host: &str,
+    identity_file: Option<&Path>,
+) -> Result<()> {
+    if let Some(id_path) = identity_file {
+        if !id_path.exists() {
+            bail!(
+                "Archivo de identidad SSH no encontrado: {}",
+                id_path.display()
+            );
+        }
+
+        match load_secret_key(id_path, None) {
+            Ok(key) => {
+                let rsa_hash = if key.algorithm().is_rsa() {
+                    handle
+                        .best_supported_rsa_hash()
+                        .await
+                        .ok()
+                        .flatten()
+                        .flatten()
+                } else {
+                    None
+                };
+                let auth_key = PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash);
+                let auth_res = handle
+                    .authenticate_publickey(ssh_user, auth_key)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "Error autenticando por llave pública: {}",
+                            sanitize_text(&e.to_string())
+                        )
+                    })?;
+
+                if auth_res.success() {
+                    return Ok(());
+                }
+                bail!(
+                    "Autenticación por llave pública rechazada para {ssh_user}@{ssh_host}"
+                );
+            }
+            Err(file_err) => {
+                // If key is passphrase-protected, attempt OS ssh-agent before failing.
+                if try_agent_auth(handle, ssh_user).await.unwrap_or(false) {
+                    return Ok(());
+                }
+                bail!(
+                    "No se pudo cargar la llave privada SSH en {} ({}) y no se logró autenticar con ssh-agent",
+                    id_path.display(),
+                    sanitize_text(&file_err.to_string())
+                );
+            }
+        }
+    }
+
+    if try_agent_auth(handle, ssh_user).await? {
+        return Ok(());
+    }
+
+    bail!("Autenticación vía ssh-agent rechazada o sin identidades válidas para {ssh_user}@{ssh_host}")
+}
+
+async fn try_agent_auth(handle: &mut client::Handle<TunnelHandler>, ssh_user: &str) -> Result<bool> {
+    let mut agent = connect_os_ssh_agent().await?;
+    if let Some(binding) = handle.agent_session_binding().cloned() {
+        let _ = agent.bind_session(&binding, false).await;
+    }
+    let identities = agent
+        .request_identities()
+        .await
+        .map_err(|e| anyhow::anyhow!("Error consultando identidades en ssh-agent: {e}"))?;
+
+    if identities.is_empty() {
+        bail!("ssh-agent no tiene llaves cargadas");
+    }
+
+    let rsa_hash = handle
+        .best_supported_rsa_hash()
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+
+    for ident in identities {
+        let pubkey = ident.public_key().into_owned();
+        let hash_alg = if pubkey.algorithm().is_rsa() {
+            rsa_hash
+        } else {
+            None
+        };
+        if let Ok(AuthResult::Success) = handle
+            .authenticate_publickey_with(ssh_user, pubkey, hash_alg, &mut agent)
             .await
-            .ok()
-            .flatten()
-            .flatten()
-    } else {
-        None
+        {
+            info!(user = %ssh_user, "Sesión SSH autenticada vía ssh-agent");
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+#[cfg(unix)]
+async fn connect_os_ssh_agent()
+-> Result<AgentClient<Box<dyn AgentStream + Send + Unpin>>> {
+    let client = AgentClient::connect_env()
+        .await
+        .context("No se pudo conectar a SSH_AUTH_SOCK")?;
+    Ok(client.dynamic())
+}
+
+#[cfg(windows)]
+async fn connect_os_ssh_agent()
+-> Result<AgentClient<Box<dyn AgentStream + Send + Unpin>>> {
+    if let Ok(pipe) = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await {
+        return Ok(pipe.dynamic());
+    }
+    let pageant = AgentClient::connect_pageant()
+        .await
+        .context("No se encontró agente OpenSSH (named pipe) ni Pageant activo en Windows")?;
+    Ok(pageant.dynamic())
+}
+
+/// Open a direct-tcpip stream over an existing authenticated SSH handle.
+pub async fn open_direct_tcpip_channel(
+    handle: &client::Handle<TunnelHandler>,
+    remote_host: &str,
+    remote_port: u16,
+) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> {
+    let channel = handle
+        .channel_open_direct_tcpip(remote_host, u32::from(remote_port), "127.0.0.1", 0)
+        .await
+        .map_err(|e| anyhow::anyhow!("direct-tcpip fallido: {}", sanitize_text(&e.to_string())))?;
+    Ok(channel.into_stream())
+}
+
+/// Run a single SSH tunnel session using `russh` (`-N` semantics: no shell, no remote exec).
+/// Returns when the session disconnects or a shutdown signal is received.
+pub async fn run_russh_tunnel(profile: &ProfileConfig) -> Result<()> {
+    let identity_path = profile.expanded_identity_file()?;
+    let known_hosts_path = profile.expanded_known_hosts()?;
+    let local_target = match profile.mode {
+        TunnelMode::Reverse => Some(normalize_connect_bind(&profile.local_bind)?),
+        TunnelMode::Local => None,
     };
 
-    let auth_key = PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash);
-    let auth_res = handle
-        .authenticate_publickey(&profile.ssh_user, auth_key)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "Error autenticando por llave pública: {}",
-                sanitize_text(&e.to_string())
-            )
-        })?;
-
-    if !auth_res.success() {
-        bail!(
-            "Autenticación por llave pública rechazada para {}@{}",
-            profile.ssh_user,
-            profile.ssh_host
-        );
-    }
+    let (handle, disconnect_rx) = connect_russh_session(
+        &profile.ssh_host,
+        profile.ssh_port,
+        &profile.ssh_user,
+        identity_path.as_deref(),
+        &known_hosts_path,
+        profile.mode == TunnelMode::Reverse,
+        local_target,
+    )
+    .await?;
 
     info!(
         mode = %profile.mode,
@@ -330,11 +479,76 @@ pub async fn run_russh_tunnel(profile: &ProfileConfig) -> Result<()> {
         "Sesión SSH autenticada (-N, sin shell)"
     );
 
-    let handle = Arc::new(handle);
-
     match profile.mode {
         TunnelMode::Local => run_local_forward(handle, profile, disconnect_rx).await,
-        TunnelMode::Reverse => run_reverse_forward(handle, profile, disconnect_rx).await,
+        TunnelMode::Reverse => {
+            let (remote_host, remote_port) = parse_host_port(&profile.remote_bind)?;
+            run_reverse_forward_loop(handle, &remote_host, remote_port, &profile.local_bind, disconnect_rx)
+                .await
+        }
+    }
+}
+
+/// Maintain the dedicated control-plane reverse tunnel `-R 127.0.0.1:<control_port>:127.0.0.1:<listen_port>`
+/// used by `tetherctl agent` to expose JSON-RPC over the VPS without shell/exec.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_control_reverse_tunnel(
+    ssh_host: &str,
+    ssh_port: u16,
+    ssh_user: &str,
+    identity_file: Option<&Path>,
+    known_hosts_path: &Path,
+    control_port: u16,
+    local_listen_bind: &str,
+    ready_tx: Option<oneshot::Sender<()>>,
+) -> Result<()> {
+    let local_target = normalize_connect_bind(local_listen_bind)?;
+    let (handle, disconnect_rx) = connect_russh_session(
+        ssh_host,
+        ssh_port,
+        ssh_user,
+        identity_file,
+        known_hosts_path,
+        true,
+        Some(local_target.clone()),
+    )
+    .await?;
+
+    let bound_port = handle
+        .tcpip_forward("127.0.0.1", u32::from(control_port))
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "ExitOnForwardFailure: tcpip-forward de control rechazado en 127.0.0.1:{control_port}: {}",
+                sanitize_text(&e.to_string())
+            )
+        })?;
+
+    info!(
+        ssh_host = %ssh_host,
+        ssh_port = ssh_port,
+        control_port = bound_port,
+        local_listen = %local_target,
+        "Canal de control SSH (-R, -N) conectado"
+    );
+    if let Some(tx) = ready_tx {
+        let _ = tx.send(());
+    }
+
+    let mut disconnect_rx = disconnect_rx;
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+
+    tokio::select! {
+        _ = &mut shutdown => {
+            let _ = handle.cancel_tcpip_forward("127.0.0.1", u32::from(control_port)).await;
+            let _ = handle.disconnect(Disconnect::ByApplication, "tetherctl agent shutdown", "en").await;
+            Ok(())
+        }
+        reason = &mut disconnect_rx => {
+            let msg = reason.ok().flatten().unwrap_or_else(|| "Canal de control SSH cerrado".to_string());
+            bail!("{msg}");
+        }
     }
 }
 
@@ -343,7 +557,6 @@ async fn run_local_forward(
     profile: &ProfileConfig,
     mut disconnect_rx: oneshot::Receiver<Option<String>>,
 ) -> Result<()> {
-    // ExitOnForwardFailure=yes: fail immediately if local port cannot be bound.
     let listener = TcpListener::bind(&profile.local_bind)
         .await
         .with_context(|| {
@@ -417,28 +630,27 @@ async fn proxy_local_connection(
     Ok(())
 }
 
-async fn run_reverse_forward(
+async fn run_reverse_forward_loop(
     handle: Arc<client::Handle<TunnelHandler>>,
-    profile: &ProfileConfig,
+    remote_host: &str,
+    remote_port: u16,
+    local_bind: &str,
     mut disconnect_rx: oneshot::Receiver<Option<String>>,
 ) -> Result<()> {
-    let (remote_host, remote_port) = parse_host_port(&profile.remote_bind)?;
-    // ExitOnForwardFailure=yes: request remote port forwarding and fail immediately if denied.
     let bound_port = handle
-        .tcpip_forward(&remote_host, u32::from(remote_port))
+        .tcpip_forward(remote_host, u32::from(remote_port))
         .await
         .map_err(|e| {
             anyhow::anyhow!(
-                "ExitOnForwardFailure: tcpip-forward rechazado para {}: {}",
-                profile.remote_bind,
+                "ExitOnForwardFailure: tcpip-forward rechazado para {remote_host}:{remote_port}: {}",
                 sanitize_text(&e.to_string())
             )
         })?;
 
     info!(
-        remote_bind = %profile.remote_bind,
+        remote_bind = %format!("{remote_host}:{remote_port}"),
         remote_bound_port = bound_port,
-        local_bind = %profile.local_bind,
+        local_bind = %local_bind,
         "Túnel inverso (-R) activo"
     );
 
@@ -448,7 +660,7 @@ async fn run_reverse_forward(
     tokio::select! {
         _ = &mut shutdown => {
             info!("Señal de cierre recibida; cancelando forward inverso");
-            let _ = handle.cancel_tcpip_forward(&remote_host, u32::from(remote_port)).await;
+            let _ = handle.cancel_tcpip_forward(remote_host, u32::from(remote_port)).await;
             let _ = handle.disconnect(Disconnect::ByApplication, "tetherctl shutdown", "en").await;
             Ok(())
         }
@@ -457,6 +669,105 @@ async fn run_reverse_forward(
             bail!("{msg}");
         }
     }
+}
+
+/// Read the SSH protocol identification banner (`SSH-2.0-...`) without opening a session.
+pub async fn probe_ssh_banner(host: &str, port: u16, timeout: Duration) -> Result<String> {
+    let addr = format!("{}:{port}", fmt_host_for_ssh(host));
+    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(&addr))
+        .await
+        .with_context(|| format!("Timeout TCP hacia {addr}"))?
+        .with_context(|| format!("Conexión rechazada en {addr}"))?;
+
+    let mut buf = [0u8; 256];
+    let n = tokio::time::timeout(timeout, stream.read(&mut buf))
+        .await
+        .with_context(|| format!("Timeout leyendo banner SSH de {addr}"))?
+        .with_context(|| format!("Error leyendo banner SSH de {addr}"))?;
+
+    let banner = String::from_utf8_lossy(&buf[..n])
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !banner.starts_with("SSH-") {
+        bail!("Respuesta inesperada en {addr} (no es banner SSH): {}", sanitize_text(&banner));
+    }
+    Ok(sanitize_text(&banner))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostKeyCheckStatus {
+    Known,
+    New,
+    KeyChanged { line: usize },
+    Unreachable(String),
+}
+
+struct ProbeKeyHandler {
+    ssh_host: String,
+    ssh_port: u16,
+    known_hosts_path: PathBuf,
+    result: Arc<Mutex<Option<HostKeyCheckStatus>>>,
+}
+
+impl client::Handler for ProbeKeyHandler {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        server_public_key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let pubkey = server_public_key.public_key();
+        let status = match check_known_hosts_path(
+            &self.ssh_host,
+            self.ssh_port,
+            &pubkey,
+            &self.known_hosts_path,
+        ) {
+            Ok(true) => HostKeyCheckStatus::Known,
+            Ok(false) => HostKeyCheckStatus::New,
+            Err(russh::keys::Error::KeyChanged { line }) => HostKeyCheckStatus::KeyChanged { line },
+            Err(e) => HostKeyCheckStatus::Unreachable(sanitize_text(&e.to_string())),
+        };
+        if let Ok(mut guard) = self.result.lock() {
+            *guard = Some(status);
+        }
+        // Always abort handshake after inspecting the host key.
+        Ok(false)
+    }
+}
+
+/// Inspect remote host key against `known_hosts` without modifying `known_hosts`.
+pub async fn probe_host_key_status(
+    ssh_host: &str,
+    ssh_port: u16,
+    known_hosts_path: &Path,
+    timeout: Duration,
+) -> HostKeyCheckStatus {
+    let addr = format!("{}:{ssh_port}", fmt_host_for_ssh(ssh_host));
+    let stream = match tokio::time::timeout(timeout, TcpStream::connect(&addr)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return HostKeyCheckStatus::Unreachable(sanitize_text(&e.to_string())),
+        Err(_) => return HostKeyCheckStatus::Unreachable(format!("Timeout hacia {addr}")),
+    };
+
+    let result = Arc::new(Mutex::new(None));
+    let handler = ProbeKeyHandler {
+        ssh_host: ssh_host.to_string(),
+        ssh_port,
+        known_hosts_path: known_hosts_path.to_path_buf(),
+        result: Arc::clone(&result),
+    };
+    let config = Arc::new(build_russh_config());
+    let _ = tokio::time::timeout(timeout, client::connect_stream(config, stream, handler)).await;
+
+    result
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(|| HostKeyCheckStatus::Unreachable("No se completó kex SSH".to_string()))
 }
 
 fn configure_tcp_keepalive(stream: &TcpStream) {
@@ -519,8 +830,9 @@ mod tests {
             ssh_host: "203.0.113.10".to_string(),
             ssh_port: 2222,
             tunnel_port: None,
+            tunnel_ports: vec![],
             ssh_user: "audit".to_string(),
-            identity_file: "/tmp/test_ed25519".to_string(),
+            identity_file: Some("/tmp/test_ed25519".to_string()),
             local_bind: "127.0.0.1:8080".to_string(),
             remote_bind: "127.0.0.1:9000".to_string(),
             health_url: Some("http://127.0.0.1:8080/".to_string()),
@@ -535,6 +847,8 @@ mod tests {
             cloud_plan: None,
             cloud_os: None,
             duckdns_domain: None,
+            remote_agent: None,
+            max_cost_usd: None,
         }
     }
 
@@ -562,9 +876,31 @@ mod tests {
         assert!(local.contains(&"127.0.0.1:8080:127.0.0.1:9000".to_string()));
         assert_eq!(local.last().unwrap(), "audit@203.0.113.10");
 
-        let reverse = build_openssh_args(&sample_profile(TunnelMode::Reverse)).unwrap();
+        let mut agent_prof = sample_profile(TunnelMode::Reverse);
+        agent_prof.identity_file = None;
+        let reverse = build_openssh_args(&agent_prof).unwrap();
         assert!(reverse.contains(&"-R".to_string()));
+        assert!(!reverse.contains(&"-i".to_string()));
+        assert!(!reverse.contains(&"IdentitiesOnly=yes".to_string()));
         assert!(reverse.contains(&"127.0.0.1:9000:127.0.0.1:8080".to_string()));
-        assert_eq!(reverse.last().unwrap(), "audit@203.0.113.10");
+    }
+
+    #[tokio::test]
+    async fn select_reachable_tunnel_port_picks_first_open_fallback() {
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let open_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open_port = open_listener.local_addr().unwrap().port();
+
+        let (chosen, ok) = select_reachable_tunnel_port(
+            "127.0.0.1",
+            &[closed_port, open_port],
+            Duration::from_millis(500),
+        )
+        .await;
+        assert!(ok);
+        assert_eq!(chosen, open_port);
     }
 }

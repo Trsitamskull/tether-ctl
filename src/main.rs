@@ -1,8 +1,11 @@
+mod agent;
 mod cli;
 mod cloud;
 mod config;
 mod health;
+mod remote;
 mod report;
+mod rpc;
 mod service;
 mod ssh;
 mod supervisor;
@@ -19,19 +22,23 @@ use comfy_table::{Cell, ContentArrangement, Table, presets::UTF8_FULL_CONDENSED}
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::writer::MakeWriterExt;
 
-use crate::cli::{Cli, CloudCommands, Commands, SessionCommands};
+use crate::agent::run_agent;
+use crate::cli::{Cli, CloudCommands, Commands, RemoteCommands, SessionCommands};
 use crate::cloud::{
     BILLING_WARNING, CloudStateStore, Provider, build_vultr_provider, cloud_adopt_with_provider,
-    cloud_create_with_provider, cloud_destroy_with_provider, cloud_recreate_with_provider,
-    cloud_update_dns, run_cloud_watchdog, session_start, session_stop,
+    cloud_create_with_provider, cloud_destroy_with_provider, cloud_reap_with_provider,
+    cloud_recreate_with_provider, cloud_update_dns, run_cloud_watchdog, session_start,
+    session_stop,
 };
 use crate::config::{Config, SshBackend};
 use crate::health::check_health;
+use crate::remote::{call_remote_rpc, list_configured_endpoints, resolve_remote_target};
 use crate::report::{build_report, render_markdown, write_reports};
-use crate::service::{install_service, uninstall_service};
+use crate::service::{ServiceKind, install_service, uninstall_service};
 use crate::supervisor::{
-    RotatingLogWriter, StateStore, TunnelState, format_duration, load_or_default_state,
-    resolve_effective_profile, run_supervisor, validate_profile_for_up,
+    CheckStatus, RotatingLogWriter, StateStore, TunnelState, format_duration,
+    load_or_default_state, resolve_effective_profile, run_attach, run_doctor, run_supervisor,
+    validate_profile_for_up,
 };
 
 #[tokio::main]
@@ -56,8 +63,6 @@ fn init_logging(level: &str, tui_mode: bool) {
     let rotating = RotatingLogWriter::open_default();
 
     if tui_mode {
-        // In TUI mode, write logs strictly to the rotating log file so the alternate
-        // screen is never corrupted by stderr output.
         let _ = tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(rotating)
@@ -119,6 +124,53 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
 
+        Commands::Attach {
+            profile,
+            wait,
+            timeout,
+        } => {
+            let cfg = Config::load(&cli.config)?;
+            let (name, prof) = cfg.get_profile(profile.as_deref())?;
+            run_attach(&cli.config, name, prof, wait, timeout).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Doctor { profile, json } => {
+            let cfg = Config::load(&cli.config)?;
+            let (name, _) = cfg.get_profile(profile.as_deref())?;
+            let rep = run_doctor(&cli.config, &cfg, name).await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!("Diagnóstico preflight para '{}':", rep.profile);
+                for chk in &rep.checks {
+                    let tag = match chk.status {
+                        CheckStatus::Pass => "PASS",
+                        CheckStatus::Warn => "WARN",
+                        CheckStatus::Fail => "FAIL",
+                    };
+                    println!("  [{tag}] {:14} {}", chk.name, chk.detail);
+                }
+                println!(
+                    "Resultado general: {}",
+                    if rep.ok { "OK" } else { "CON ERRORES" }
+                );
+            }
+            if rep.ok {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::FAILURE)
+            }
+        }
+
+        Commands::Agent => {
+            let cfg = Config::load(&cli.config)?;
+            run_agent(&cli.config, cfg).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Remote { action } => handle_remote_command(&cli.config, action).await,
+
         Commands::Status {
             tui: use_tui,
             json,
@@ -163,6 +215,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             out,
             json,
             no_probe,
+            pru_id,
         } => {
             let cfg = Config::load(&cli.config)?;
             let (name, prof) = cfg.get_profile(profile.as_deref())?;
@@ -177,7 +230,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 Some(check_health(&prof.effective_health_url(), Duration::from_secs(10)).await)
             };
 
-            let report = build_report(name, prof, &runtime, cloud_state.as_ref(), fresh_health);
+            let report = build_report(
+                name,
+                prof,
+                &runtime,
+                cloud_state.as_ref(),
+                fresh_health,
+                pru_id.as_deref(),
+            );
             if out.is_none() && json.is_none() {
                 println!("{}", render_markdown(&report));
             } else {
@@ -196,11 +256,21 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             profile,
             system,
             watchdog,
+            agent,
             dry_run,
         } => {
             let cfg = Config::load(&cli.config)?;
-            let (name, _) = cfg.get_profile(profile.as_deref())?;
-            install_service(name, &cli.config, system, watchdog, dry_run)?;
+            let (kind, name) = if agent {
+                cfg.require_agent()?;
+                (ServiceKind::Agent, "agent")
+            } else if watchdog {
+                let (n, _) = cfg.get_profile(profile.as_deref())?;
+                (ServiceKind::Watchdog, n)
+            } else {
+                let (n, _) = cfg.get_profile(profile.as_deref())?;
+                (ServiceKind::Tunnel, n)
+            };
+            install_service(name, &cli.config, system, kind, dry_run)?;
             Ok(ExitCode::SUCCESS)
         }
 
@@ -208,10 +278,19 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             profile,
             system,
             watchdog,
+            agent,
         } => {
             let cfg = Config::load(&cli.config)?;
-            let (name, _) = cfg.get_profile(profile.as_deref())?;
-            uninstall_service(name, system, watchdog)?;
+            let (kind, name) = if agent {
+                (ServiceKind::Agent, "agent")
+            } else if watchdog {
+                let (n, _) = cfg.get_profile(profile.as_deref())?;
+                (ServiceKind::Watchdog, n)
+            } else {
+                let (n, _) = cfg.get_profile(profile.as_deref())?;
+                (ServiceKind::Tunnel, n)
+            };
+            uninstall_service(name, system, kind)?;
             Ok(ExitCode::SUCCESS)
         }
 
@@ -222,7 +301,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Worker { profile } => {
             let cfg = Config::load(&cli.config)?;
             let (name, prof) = cfg.get_profile(Some(&profile))?;
-            let resolved = resolve_effective_profile(name, prof)?;
+            let resolved = resolve_effective_profile(name, prof).await?;
             match resolved.backend {
                 SshBackend::Russh => ssh::run_russh_tunnel(&resolved).await?,
                 SshBackend::Openssh => {
@@ -234,17 +313,201 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     }
 }
 
-async fn handle_cloud_command(_config_path: &std::path::Path, action: CloudCommands) -> Result<ExitCode> {
+async fn handle_remote_command(
+    config_path: &std::path::Path,
+    action: RemoteCommands,
+) -> Result<ExitCode> {
+    let cfg = Config::load(config_path)?;
+    match action {
+        RemoteCommands::List { json } => {
+            let endpoints = list_configured_endpoints(&cfg);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&endpoints)?);
+            } else if endpoints.is_empty() {
+                println!("No hay endpoints configurados en [remote_endpoints].");
+            } else {
+                let mut table = Table::new();
+                table.load_style(UTF8_FULL_CONDENSED);
+                table.set_header(["ENDPOINT", "SSH_HOST", "SSH_PORT", "CONTROL_PORT", "TOKEN_ENV"]);
+                for ep in endpoints {
+                    table.add_row([
+                        Cell::new(ep.name),
+                        Cell::new(ep.ssh_host),
+                        Cell::new(ep.ssh_port.to_string()),
+                        Cell::new(ep.control_port.to_string()),
+                        Cell::new(ep.token_env),
+                    ]);
+                }
+                println!("{table}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        RemoteCommands::Status {
+            endpoint,
+            profile,
+            json,
+        } => {
+            let target = resolve_remote_target(&cfg, endpoint.as_deref(), profile.as_deref())?;
+            let res = call_remote_rpc(
+                &target,
+                "status",
+                serde_json::json!({"profile": profile}),
+            )
+            .await?;
+            print_remote_value(&res, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        RemoteCommands::Start {
+            endpoint,
+            profile,
+            json,
+        } => {
+            let target = resolve_remote_target(&cfg, endpoint.as_deref(), profile.as_deref())?;
+            let res = call_remote_rpc(
+                &target,
+                "start",
+                serde_json::json!({"profile": profile}),
+            )
+            .await?;
+            print_remote_value(&res, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        RemoteCommands::Stop {
+            endpoint,
+            profile,
+            json,
+        } => {
+            let target = resolve_remote_target(&cfg, endpoint.as_deref(), profile.as_deref())?;
+            let res = call_remote_rpc(
+                &target,
+                "stop",
+                serde_json::json!({"profile": profile}),
+            )
+            .await?;
+            print_remote_value(&res, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        RemoteCommands::Health {
+            endpoint,
+            profile,
+            json,
+        } => {
+            let target = resolve_remote_target(&cfg, endpoint.as_deref(), profile.as_deref())?;
+            let res = call_remote_rpc(
+                &target,
+                "health",
+                serde_json::json!({"profile": profile}),
+            )
+            .await?;
+            print_remote_value(&res, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        RemoteCommands::Logs {
+            endpoint,
+            tail,
+            json,
+        } => {
+            let target = resolve_remote_target(&cfg, endpoint.as_deref(), None)?;
+            let res = call_remote_rpc(&target, "logs", serde_json::json!({"tail": tail})).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else if let Some(lines) = res.get("lines").and_then(serde_json::Value::as_array) {
+                for l in lines {
+                    if let Some(txt) = l.as_str() {
+                        println!("{txt}");
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        RemoteCommands::Report {
+            endpoint,
+            profile,
+            pru_id,
+            json,
+        } => {
+            let target = resolve_remote_target(&cfg, endpoint.as_deref(), profile.as_deref())?;
+            let res = call_remote_rpc(
+                &target,
+                "report",
+                serde_json::json!({"profile": profile, "pru_id": pru_id}),
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else if let Some(md) = res.get("markdown").and_then(serde_json::Value::as_str) {
+                println!("{md}");
+            } else {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        RemoteCommands::SetHost {
+            endpoint,
+            profile,
+            host,
+            port,
+            json,
+        } => {
+            let target = resolve_remote_target(&cfg, endpoint.as_deref(), profile.as_deref())?;
+            let res = call_remote_rpc(
+                &target,
+                "set_host",
+                serde_json::json!({"profile": profile, "host": host, "port": port}),
+            )
+            .await?;
+            print_remote_value(&res, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        RemoteCommands::DestroyCloud {
+            endpoint,
+            profile,
+            yes,
+            json,
+        } => {
+            if !yes {
+                confirm_interactive(
+                    "¿Confirmas solicitar al endpoint remoto que DESTRUYA su instancia cloud?",
+                )?;
+            }
+            let target = resolve_remote_target(&cfg, endpoint.as_deref(), profile.as_deref())?;
+            let res = call_remote_rpc(
+                &target,
+                "destroy_cloud",
+                serde_json::json!({"profile": profile}),
+            )
+            .await?;
+            print_remote_value(&res, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn print_remote_value(val: &serde_json::Value, _json: bool) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(val)?);
+    Ok(())
+}
+
+async fn handle_cloud_command(
+    config_path: &std::path::Path,
+    action: CloudCommands,
+) -> Result<ExitCode> {
     match action {
         CloudCommands::Create { profile, ttl } => {
-            let cfg = Config::load(_config_path)?;
+            let cfg = Config::load(config_path)?;
             let cloud_cfg = cfg.require_cloud()?;
             let (name, prof) = cfg.get_profile(profile.as_deref())?;
             let provider = build_vultr_provider(cloud_cfg)?;
             let state =
                 cloud_create_with_provider(&provider, cloud_cfg, name, prof, ttl, None).await?;
             println!("Instancia creada: {} ({})", state.instance_id, state.ip);
-            println!("Región: {} | Plan: {} | Modo: {}", state.region, state.plan, prof.lifecycle_mode_label());
+            println!(
+                "Región: {} | Plan: {} | Puerto activo: {} | Modo: {}",
+                state.region,
+                state.plan,
+                state.tunnel_port,
+                prof.lifecycle_mode_label()
+            );
             println!("{BILLING_WARNING}");
             Ok(ExitCode::SUCCESS)
         }
@@ -254,7 +517,7 @@ async fn handle_cloud_command(_config_path: &std::path::Path, action: CloudComma
             yes,
             force,
         } => {
-            let cfg = Config::load(_config_path)?;
+            let cfg = Config::load(config_path)?;
             let cloud_cfg = cfg.require_cloud()?;
             let (name, _) = cfg.get_profile(profile.as_deref())?;
             if !yes {
@@ -269,7 +532,7 @@ async fn handle_cloud_command(_config_path: &std::path::Path, action: CloudComma
         }
 
         CloudCommands::Recreate { profile, yes } => {
-            let cfg = Config::load(_config_path)?;
+            let cfg = Config::load(config_path)?;
             let cloud_cfg = cfg.require_cloud()?;
             let (name, prof) = cfg.get_profile(profile.as_deref())?;
             if !yes {
@@ -286,7 +549,7 @@ async fn handle_cloud_command(_config_path: &std::path::Path, action: CloudComma
         }
 
         CloudCommands::Status { profile, json } => {
-            let cfg = Config::load(_config_path)?;
+            let cfg = Config::load(config_path)?;
             if let Some(ref p) = profile {
                 let _ = cfg.get_profile(Some(p))?;
             }
@@ -298,7 +561,7 @@ async fn handle_cloud_command(_config_path: &std::path::Path, action: CloudComma
             profile,
             instance_id,
         } => {
-            let cfg = Config::load(_config_path)?;
+            let cfg = Config::load(config_path)?;
             let cloud_cfg = cfg.require_cloud()?;
             let (name, prof) = cfg.get_profile(profile.as_deref())?;
             let provider = build_vultr_provider(cloud_cfg)?;
@@ -312,7 +575,7 @@ async fn handle_cloud_command(_config_path: &std::path::Path, action: CloudComma
         }
 
         CloudCommands::List { profile, json } => {
-            let cfg = Config::load(_config_path)?;
+            let cfg = Config::load(config_path)?;
             let cloud_cfg = cfg.require_cloud()?;
             let prefix = if let Some(p) = profile.as_deref() {
                 let (_, prof) = cfg.get_profile(Some(p))?;
@@ -346,15 +609,46 @@ async fn handle_cloud_command(_config_path: &std::path::Path, action: CloudComma
             Ok(ExitCode::SUCCESS)
         }
 
+        CloudCommands::Reap { prefix, yes, json } => {
+            let cfg = Config::load(config_path)?;
+            let cloud_cfg = cfg.require_cloud()?;
+            let provider = build_vultr_provider(cloud_cfg)?;
+            let store = CloudStateStore::default_store();
+            let eff_prefix = prefix.as_deref().unwrap_or("tether");
+            let reaped =
+                cloud_reap_with_provider(&provider, &store, Some(eff_prefix), !yes).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&reaped)?);
+            } else if reaped.is_empty() {
+                println!(
+                    "No se encontraron instancias huérfanas con prefijo '{eff_prefix}'."
+                );
+            } else if !yes {
+                println!(
+                    "Vista previa (agrega --yes para destruir {} instancia(s) huérfana(s)):",
+                    reaped.len()
+                );
+                for r in &reaped {
+                    println!("  - {} | {} | {}", r.id, r.label, r.main_ip);
+                }
+            } else {
+                println!("Instancias huérfanas destruidas: {}", reaped.len());
+                for r in &reaped {
+                    println!("  - {} ({})", r.id, r.label);
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
         CloudCommands::Watchdog { profile } => {
-            let cfg = Config::load(_config_path)?;
+            let cfg = Config::load(config_path)?;
             let (name, prof) = cfg.get_profile(profile.as_deref())?;
             run_cloud_watchdog(&cfg, name, prof).await?;
             Ok(ExitCode::SUCCESS)
         }
 
         CloudCommands::UpdateDns { profile } => {
-            let cfg = Config::load(_config_path)?;
+            let cfg = Config::load(config_path)?;
             let cloud_cfg = cfg.require_cloud()?;
             let (name, prof) = cfg.get_profile(profile.as_deref())?;
             let msg = cloud_update_dns(cloud_cfg, name, prof).await?;
@@ -420,9 +714,7 @@ async fn handle_session_command(
                 "Sesión '{}': túnel detenido={}, instancia destruida={}.",
                 name, stopped_tunnel, destroyed_cloud
             );
-            if !destroyed_cloud
-                && CloudStateStore::default_store().load_state(name).is_some()
-            {
+            if !destroyed_cloud && CloudStateStore::default_store().load_state(name).is_some() {
                 println!("{BILLING_WARNING}");
             }
             Ok(ExitCode::SUCCESS)
@@ -544,6 +836,7 @@ fn print_cloud_status(cfg: &Config, filter_profile: Option<&str>, json: bool) ->
             uptime: String,
             hourly_rate_usd: f64,
             estimated_cost_usd: f64,
+            max_cost_usd: Option<f64>,
             ttl_remaining: String,
             status: String,
         }
@@ -559,6 +852,7 @@ fn print_cloud_status(cfg: &Config, filter_profile: Option<&str>, json: bool) ->
                 uptime: format_duration(c.uptime_secs(now)),
                 hourly_rate_usd: c.hourly_rate_usd,
                 estimated_cost_usd: (c.estimated_cost_usd(now) * 10000.0).round() / 10000.0,
+                max_cost_usd: c.max_cost_usd,
                 ttl_remaining: c.format_ttl_remaining(now),
                 status: c.status.clone(),
             })
