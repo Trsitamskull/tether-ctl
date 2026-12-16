@@ -27,7 +27,7 @@ const HEALTHY_RESET_SECS: u64 = 60;
 const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_LOG_ROTATIONS: usize = 3;
 
-/// Exponential backoff sequence: 3s, 5s, 10s, 20s, capped at 30s.
+/// Exponential backoff sequence: 3s, 5s, 10s, 20s, capped at 30s, with ±20% jitter.
 #[derive(Debug, Default, Clone)]
 pub struct BackoffSchedule {
     attempt: usize,
@@ -38,18 +38,50 @@ impl BackoffSchedule {
         Self { attempt: 0 }
     }
 
-    pub fn next_delay(&mut self) -> Duration {
+    pub fn next_base_delay_secs(&mut self) -> u64 {
         let idx = self.attempt.min(BACKOFF_STEPS_SECS.len() - 1);
         let secs = BACKOFF_STEPS_SECS[idx];
         if self.attempt + 1 < BACKOFF_STEPS_SECS.len() {
             self.attempt += 1;
         }
-        Duration::from_secs(secs)
+        secs
+    }
+
+    pub fn next_delay(&mut self) -> Duration {
+        let base_secs = self.next_base_delay_secs();
+        apply_backoff_jitter(base_secs, fast_entropy_u64())
     }
 
     pub fn reset(&mut self) {
         self.attempt = 0;
     }
+}
+
+/// Apply ±20% jitter around `base_secs`.
+pub fn apply_backoff_jitter(base_secs: u64, random_bits: u64) -> Duration {
+    let base_ms = base_secs.saturating_mul(1000);
+    let max_delta = base_ms / 5; // 20%
+    if max_delta == 0 {
+        return Duration::from_millis(base_ms);
+    }
+    let span = max_delta * 2 + 1;
+    let offset = random_bits % span;
+    let jittered_ms = base_ms - max_delta + offset;
+    Duration::from_millis(jittered_ms)
+}
+
+/// Lightweight SplitMix64 entropy source (time nanos + PID + atomic counter) for jitter.
+pub fn fast_entropy_u64() -> u64 {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut z = nanos ^ ((std::process::id() as u64) << 32) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 /// Lifecycle state of a supervised tunnel.
@@ -866,6 +898,8 @@ pub async fn run_attach(
             &known_hosts,
             false,
             None,
+            effective.keepalive_jitter_secs,
+            effective.proxy_command.as_deref(),
         )
         .await
         {
@@ -1322,6 +1356,81 @@ pub fn load_or_default_state(
     }
 }
 
+/// Remove local state/log files for a single profile or the entire state/logs directory (`--all`).
+/// Never modifies or destroys cloud instances.
+pub fn clean_local_state(profile: Option<&str>, all: bool) -> Result<Vec<PathBuf>> {
+    let base = resolve_base_data_dir();
+    clean_local_state_in_dir(&base, profile, all)
+}
+
+pub fn clean_local_state_in_dir(
+    base_dir: &Path,
+    profile: Option<&str>,
+    all: bool,
+) -> Result<Vec<PathBuf>> {
+    let mut removed = Vec::new();
+    let custom_override = std::env::var("TETHER_STATE_DIR")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+        && base_dir == resolve_base_data_dir();
+    let state_dir = if custom_override {
+        base_dir.to_path_buf()
+    } else {
+        base_dir.join("state")
+    };
+    let logs_dir = base_dir.join("logs");
+
+    if all {
+        for dir in [&state_dir, &logs_dir] {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file() && fs::remove_file(&p).is_ok() {
+                        removed.push(p);
+                    }
+                }
+            }
+        }
+        return Ok(removed);
+    }
+
+    let Some(prof) = profile.map(str::trim).filter(|s| !s.is_empty()) else {
+        bail!("Debes indicar --profile <nombre> o --all para limpiar.");
+    };
+    let safe_name: String = prof
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+
+    for file_name in [format!("{safe_name}.json"), format!("cloud-{safe_name}.json")] {
+        let candidate = state_dir.join(file_name);
+        if candidate.exists() && fs::remove_file(&candidate).is_ok() {
+            removed.push(candidate);
+        }
+    }
+
+    // Remove rotated historical log files (`tetherctl.log.*`).
+    if let Ok(entries) = fs::read_dir(&logs_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Some(fname) = p.file_name().and_then(|s| s.to_str())
+                && fname.starts_with("tetherctl.log.")
+                && fs::remove_file(&p).is_ok()
+            {
+                removed.push(p);
+            }
+        }
+    }
+
+    Ok(removed)
+}
+
 /// Validate SSH key existence (when `identity_file` is explicitly configured) before launching supervisor.
 pub fn validate_profile_for_up(profile: &ProfileConfig) -> Result<()> {
     if let Some(identity) = profile.expanded_identity_file()?
@@ -1342,14 +1451,51 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
-    fn backoff_follows_exact_sequence_and_resets() {
+    fn backoff_follows_exact_sequence_with_jitter_and_resets() {
         let mut backoff = BackoffSchedule::new();
-        let seq: Vec<u64> = (0..7).map(|_| backoff.next_delay().as_secs()).collect();
-        assert_eq!(seq, vec![3, 5, 10, 20, 30, 30, 30]);
+        let bases: Vec<u64> = (0..7).map(|_| backoff.next_base_delay_secs()).collect();
+        assert_eq!(bases, vec![3, 5, 10, 20, 30, 30, 30]);
 
         backoff.reset();
-        assert_eq!(backoff.next_delay().as_secs(), 3);
-        assert_eq!(backoff.next_delay().as_secs(), 5);
+        assert_eq!(backoff.next_base_delay_secs(), 3);
+
+        for base in [3u64, 5, 10, 20, 30] {
+            for sample in [0u64, 1, 17, 999_999] {
+                let d = apply_backoff_jitter(base, sample);
+                let ms = d.as_millis() as u64;
+                assert!(ms >= base * 800 && ms <= base * 1200);
+            }
+        }
+    }
+
+    #[test]
+    fn clean_local_state_removes_profile_and_all_safely() {
+        let tmp = std::env::temp_dir().join(format!("tetherctl-clean-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let state_dir = tmp.join("state");
+        let logs_dir = tmp.join("logs");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&logs_dir).unwrap();
+
+        fs::write(state_dir.join("p1.json"), "{}").unwrap();
+        fs::write(state_dir.join("cloud-p1.json"), "{}").unwrap();
+        fs::write(state_dir.join("p2.json"), "{}").unwrap();
+        fs::write(logs_dir.join("tetherctl.log"), "active").unwrap();
+        fs::write(logs_dir.join("tetherctl.log.1"), "old").unwrap();
+
+        let removed_p1 = clean_local_state_in_dir(&tmp, Some("p1"), false).unwrap();
+        assert_eq!(removed_p1.len(), 3);
+        assert!(!state_dir.join("p1.json").exists());
+        assert!(!state_dir.join("cloud-p1.json").exists());
+        assert!(state_dir.join("p2.json").exists());
+        assert!(logs_dir.join("tetherctl.log").exists());
+        assert!(!logs_dir.join("tetherctl.log.1").exists());
+
+        let removed_all = clean_local_state_in_dir(&tmp, None, true).unwrap();
+        assert_eq!(removed_all.len(), 2);
+        assert!(!state_dir.join("p2.json").exists());
+        assert!(!logs_dir.join("tetherctl.log").exists());
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -1453,6 +1599,7 @@ mod tests {
         let mut cfg = Config {
             cloud: None,
             agent: None,
+            endpoints: Default::default(),
             remote_endpoints: Default::default(),
             profiles: Default::default(),
         };
@@ -1482,6 +1629,8 @@ mod tests {
                 duckdns_domain: None,
                 remote_agent: None,
                 max_cost_usd: None,
+                keepalive_jitter_secs: 0,
+                proxy_command: None,
             },
         );
 

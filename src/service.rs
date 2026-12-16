@@ -22,6 +22,8 @@ pub struct ServiceSpec {
     pub config_path: PathBuf,
     pub system_scope: bool,
     pub working_dir: PathBuf,
+    pub ssh_host: Option<String>,
+    pub ssh_port: Option<u16>,
 }
 
 impl ServiceSpec {
@@ -30,6 +32,7 @@ impl ServiceSpec {
         config_path: &Path,
         system_scope: bool,
         kind: ServiceKind,
+        target_probe: Option<(String, u16)>,
     ) -> Result<Self> {
         let service_id = if kind == ServiceKind::Agent {
             "agent".to_string()
@@ -50,6 +53,11 @@ impl ServiceSpec {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
 
+        let (ssh_host, ssh_port) = match target_probe {
+            Some((h, p)) => (Some(h), Some(p)),
+            None => (None, None),
+        };
+
         Ok(Self {
             profile: profile.to_string(),
             service_id,
@@ -58,6 +66,8 @@ impl ServiceSpec {
             config_path: abs_config,
             system_scope,
             working_dir,
+            ssh_host,
+            ssh_port,
         })
     }
 
@@ -146,6 +156,17 @@ pub fn render_systemd_unit(spec: &ServiceSpec) -> String {
     let _ = writeln!(unit, "Type=simple");
     let _ = writeln!(unit, "WorkingDirectory={workdir}");
     let _ = writeln!(unit, "Environment=TETHER_LOG=info");
+    if spec.kind != ServiceKind::Watchdog
+        && let (Some(host), Some(port)) = (spec.ssh_host.as_deref(), spec.ssh_port)
+        && is_safe_probe_host(host)
+        && !host.eq_ignore_ascii_case("auto")
+        && port > 0
+    {
+        let _ = writeln!(
+            unit,
+            "ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do nc -z {host} {port} && exit 0; sleep 2; done; exit 1'"
+        );
+    }
     let _ = writeln!(unit, "ExecStart={exec_cmd}");
     let _ = writeln!(unit, "Restart=always");
     let _ = writeln!(unit, "RestartSec=5");
@@ -154,6 +175,14 @@ pub fn render_systemd_unit(spec: &ServiceSpec) -> String {
     let _ = writeln!(unit, "[Install]");
     let _ = writeln!(unit, "WantedBy={wanted_by}");
     unit
+}
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn is_safe_probe_host(host: &str) -> bool {
+    !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
 }
 
 #[cfg_attr(target_os = "windows", allow(dead_code))]
@@ -268,9 +297,10 @@ pub fn install_service(
     config_path: &Path,
     system_scope: bool,
     kind: ServiceKind,
+    target_probe: Option<(String, u16)>,
     dry_run: bool,
 ) -> Result<()> {
-    let spec = ServiceSpec::build(profile, config_path, system_scope, kind)?;
+    let spec = ServiceSpec::build(profile, config_path, system_scope, kind, target_probe)?;
 
     if dry_run {
         #[cfg(target_os = "windows")]
@@ -487,6 +517,8 @@ mod tests {
             config_path: PathBuf::from("/etc/tetherctl/tether.toml"),
             system_scope,
             working_dir: PathBuf::from("/etc/tetherctl"),
+            ssh_host: Some("203.0.113.10".to_string()),
+            ssh_port: Some(8080),
         }
     }
 
@@ -496,13 +528,21 @@ mod tests {
         assert!(user_unit.contains("After=network-online.target"));
         assert!(user_unit.contains("Restart=always"));
         assert!(user_unit.contains("WantedBy=default.target"));
+        assert!(user_unit.contains("ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do nc -z 203.0.113.10 8080 && exit 0; sleep 2; done; exit 1'"));
         assert!(user_unit.contains("up --profile lab-http"));
+
+        let mut auto_spec = test_spec(false, ServiceKind::Tunnel);
+        auto_spec.ssh_host = Some("auto".to_string());
+        let auto_unit = render_systemd_unit(&auto_spec);
+        assert!(!auto_unit.contains("ExecStartPre="));
 
         let wd_unit = render_systemd_unit(&test_spec(true, ServiceKind::Watchdog));
         assert!(wd_unit.contains("WantedBy=multi-user.target"));
+        assert!(!wd_unit.contains("ExecStartPre="));
         assert!(wd_unit.contains("cloud watchdog --profile lab-http"));
 
         let ag_unit = render_systemd_unit(&test_spec(true, ServiceKind::Agent));
+        assert!(ag_unit.contains("ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do nc -z 203.0.113.10 8080 && exit 0; sleep 2; done; exit 1'"));
         assert!(ag_unit.contains("ExecStart=/usr/local/bin/tetherctl --config /etc/tetherctl/tether.toml agent"));
     }
 

@@ -96,30 +96,35 @@ pub fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>> {
 }
 
 /// Decode and validate an incoming JSON-RPC 2.0 request line.
-pub fn decode_request(line: &str) -> std::result::Result<RpcRequest, RpcResponse> {
+pub fn decode_request(line: &str) -> std::result::Result<RpcRequest, Box<RpcResponse>> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
-        return Err(RpcResponse::err(
+        return Err(Box::new(RpcResponse::err(
             Value::Null,
             ERR_INVALID_REQUEST,
             "Trama JSON-RPC vacía",
-        ));
+        )));
     }
     if trimmed.len() > MAX_RPC_LINE_BYTES {
-        return Err(RpcResponse::err(
+        return Err(Box::new(RpcResponse::err(
             Value::Null,
             ERR_INVALID_REQUEST,
             "Trama JSON-RPC excede tamaño máximo permitido",
-        ));
+        )));
     }
-    let req: RpcRequest = serde_json::from_str(trimmed)
-        .map_err(|e| RpcResponse::err(Value::Null, ERR_PARSE, format!("JSON inválido: {e}")))?;
+    let req: RpcRequest = serde_json::from_str(trimmed).map_err(|e| {
+        Box::new(RpcResponse::err(
+            Value::Null,
+            ERR_PARSE,
+            format!("JSON inválido: {e}"),
+        ))
+    })?;
     if req.jsonrpc != "2.0" || req.method.trim().is_empty() {
-        return Err(RpcResponse::err(
+        return Err(Box::new(RpcResponse::err(
             req.id,
             ERR_INVALID_REQUEST,
             "Se requiere jsonrpc=\"2.0\" y un método no vacío",
-        ));
+        )));
     }
     Ok(req)
 }

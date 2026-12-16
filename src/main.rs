@@ -11,7 +11,9 @@ mod ssh;
 mod supervisor;
 mod tui;
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -30,13 +32,13 @@ use crate::cloud::{
     cloud_recreate_with_provider, cloud_update_dns, run_cloud_watchdog, session_start,
     session_stop,
 };
-use crate::config::{Config, SshBackend};
+use crate::config::{Config, ProfileConfig, SshBackend, TunnelMode};
 use crate::health::check_health;
 use crate::remote::{call_remote_rpc, list_configured_endpoints, resolve_remote_target};
 use crate::report::{build_report, render_markdown, write_reports};
 use crate::service::{ServiceKind, install_service, uninstall_service};
 use crate::supervisor::{
-    CheckStatus, RotatingLogWriter, StateStore, TunnelState, format_duration,
+    CheckStatus, RotatingLogWriter, StateStore, TunnelState, clean_local_state, format_duration,
     load_or_default_state, resolve_effective_profile, run_attach, run_doctor, run_supervisor,
     validate_profile_for_up,
 };
@@ -169,7 +171,45 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
 
-        Commands::Remote { action } => handle_remote_command(&cli.config, action).await,
+        Commands::Remote {
+            endpoint,
+            profile,
+            action,
+        } => handle_remote_command(&cli.config, endpoint, profile, action).await,
+
+        Commands::Init { out } => {
+            run_init_wizard(&out)?;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Clean { profile, all, yes } => {
+            if !all && profile.is_none() {
+                bail!("Debes especificar --profile <nombre> o --all.");
+            }
+            if !yes {
+                let target_desc = if all {
+                    "todos los estados y logs locales".to_string()
+                } else {
+                    format!(
+                        "el estado y logs locales del perfil '{}'",
+                        profile.as_deref().unwrap_or_default()
+                    )
+                };
+                confirm_interactive(&format!(
+                    "¿Eliminar {target_desc}? (No afecta instancias cloud)"
+                ))?;
+            }
+            let removed = clean_local_state(profile.as_deref(), all)?;
+            if removed.is_empty() {
+                println!("No se encontraron archivos locales que limpiar.");
+            } else {
+                println!("Archivos locales eliminados ({}):", removed.len());
+                for p in removed {
+                    println!("  - {}", p.display());
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
 
         Commands::Status {
             tui: use_tui,
@@ -260,17 +300,25 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             dry_run,
         } => {
             let cfg = Config::load(&cli.config)?;
-            let (kind, name) = if agent {
-                cfg.require_agent()?;
-                (ServiceKind::Agent, "agent")
+            let (kind, name, target_probe) = if agent {
+                let ag = cfg.require_agent()?;
+                (
+                    ServiceKind::Agent,
+                    "agent",
+                    Some((ag.ssh_host.clone(), ag.ssh_port)),
+                )
             } else if watchdog {
                 let (n, _) = cfg.get_profile(profile.as_deref())?;
-                (ServiceKind::Watchdog, n)
+                (ServiceKind::Watchdog, n, None)
             } else {
-                let (n, _) = cfg.get_profile(profile.as_deref())?;
-                (ServiceKind::Tunnel, n)
+                let (n, prof) = cfg.get_profile(profile.as_deref())?;
+                (
+                    ServiceKind::Tunnel,
+                    n,
+                    Some((prof.ssh_host.clone(), prof.effective_tunnel_port())),
+                )
             };
-            install_service(name, &cli.config, system, kind, dry_run)?;
+            install_service(name, &cli.config, system, kind, target_probe, dry_run)?;
             Ok(ExitCode::SUCCESS)
         }
 
@@ -314,7 +362,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
 }
 
 async fn handle_remote_command(
-    config_path: &std::path::Path,
+    config_path: &Path,
+    default_endpoint: Option<String>,
+    default_profile: Option<String>,
     action: RemoteCommands,
 ) -> Result<ExitCode> {
     let cfg = Config::load(config_path)?;
@@ -324,7 +374,7 @@ async fn handle_remote_command(
             if json {
                 println!("{}", serde_json::to_string_pretty(&endpoints)?);
             } else if endpoints.is_empty() {
-                println!("No hay endpoints configurados en [remote_endpoints].");
+                println!("No hay endpoints configurados en [endpoints] ni [remote_endpoints].");
             } else {
                 let mut table = Table::new();
                 table.load_style(UTF8_FULL_CONDENSED);
@@ -347,13 +397,11 @@ async fn handle_remote_command(
             profile,
             json,
         } => {
-            let target = resolve_remote_target(&cfg, endpoint.as_deref(), profile.as_deref())?;
-            let res = call_remote_rpc(
-                &target,
-                "status",
-                serde_json::json!({"profile": profile}),
-            )
-            .await?;
+            let ep = endpoint.or(default_endpoint);
+            let prof = profile.or(default_profile);
+            let target = resolve_remote_target(&cfg, ep.as_deref(), prof.as_deref())?;
+            let res = call_remote_rpc(&target, "status", serde_json::json!({"profile": prof}))
+                .await?;
             print_remote_value(&res, json)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -362,13 +410,11 @@ async fn handle_remote_command(
             profile,
             json,
         } => {
-            let target = resolve_remote_target(&cfg, endpoint.as_deref(), profile.as_deref())?;
-            let res = call_remote_rpc(
-                &target,
-                "start",
-                serde_json::json!({"profile": profile}),
-            )
-            .await?;
+            let ep = endpoint.or(default_endpoint);
+            let prof = profile.or(default_profile);
+            let target = resolve_remote_target(&cfg, ep.as_deref(), prof.as_deref())?;
+            let res = call_remote_rpc(&target, "start", serde_json::json!({"profile": prof}))
+                .await?;
             print_remote_value(&res, json)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -377,13 +423,11 @@ async fn handle_remote_command(
             profile,
             json,
         } => {
-            let target = resolve_remote_target(&cfg, endpoint.as_deref(), profile.as_deref())?;
-            let res = call_remote_rpc(
-                &target,
-                "stop",
-                serde_json::json!({"profile": profile}),
-            )
-            .await?;
+            let ep = endpoint.or(default_endpoint);
+            let prof = profile.or(default_profile);
+            let target = resolve_remote_target(&cfg, ep.as_deref(), prof.as_deref())?;
+            let res = call_remote_rpc(&target, "stop", serde_json::json!({"profile": prof}))
+                .await?;
             print_remote_value(&res, json)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -392,13 +436,11 @@ async fn handle_remote_command(
             profile,
             json,
         } => {
-            let target = resolve_remote_target(&cfg, endpoint.as_deref(), profile.as_deref())?;
-            let res = call_remote_rpc(
-                &target,
-                "health",
-                serde_json::json!({"profile": profile}),
-            )
-            .await?;
+            let ep = endpoint.or(default_endpoint);
+            let prof = profile.or(default_profile);
+            let target = resolve_remote_target(&cfg, ep.as_deref(), prof.as_deref())?;
+            let res = call_remote_rpc(&target, "health", serde_json::json!({"profile": prof}))
+                .await?;
             print_remote_value(&res, json)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -407,7 +449,9 @@ async fn handle_remote_command(
             tail,
             json,
         } => {
-            let target = resolve_remote_target(&cfg, endpoint.as_deref(), None)?;
+            let ep = endpoint.or(default_endpoint);
+            let target =
+                resolve_remote_target(&cfg, ep.as_deref(), default_profile.as_deref())?;
             let res = call_remote_rpc(&target, "logs", serde_json::json!({"tail": tail})).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
@@ -426,11 +470,13 @@ async fn handle_remote_command(
             pru_id,
             json,
         } => {
-            let target = resolve_remote_target(&cfg, endpoint.as_deref(), profile.as_deref())?;
+            let ep = endpoint.or(default_endpoint);
+            let prof = profile.or(default_profile);
+            let target = resolve_remote_target(&cfg, ep.as_deref(), prof.as_deref())?;
             let res = call_remote_rpc(
                 &target,
                 "report",
-                serde_json::json!({"profile": profile, "pru_id": pru_id}),
+                serde_json::json!({"profile": prof, "pru_id": pru_id}),
             )
             .await?;
             if json {
@@ -449,11 +495,13 @@ async fn handle_remote_command(
             port,
             json,
         } => {
-            let target = resolve_remote_target(&cfg, endpoint.as_deref(), profile.as_deref())?;
+            let ep = endpoint.or(default_endpoint);
+            let prof = profile.or(default_profile);
+            let target = resolve_remote_target(&cfg, ep.as_deref(), prof.as_deref())?;
             let res = call_remote_rpc(
                 &target,
                 "set_host",
-                serde_json::json!({"profile": profile, "host": host, "port": port}),
+                serde_json::json!({"profile": prof, "host": host, "port": port}),
             )
             .await?;
             print_remote_value(&res, json)?;
@@ -470,11 +518,13 @@ async fn handle_remote_command(
                     "¿Confirmas solicitar al endpoint remoto que DESTRUYA su instancia cloud?",
                 )?;
             }
-            let target = resolve_remote_target(&cfg, endpoint.as_deref(), profile.as_deref())?;
+            let ep = endpoint.or(default_endpoint);
+            let prof = profile.or(default_profile);
+            let target = resolve_remote_target(&cfg, ep.as_deref(), prof.as_deref())?;
             let res = call_remote_rpc(
                 &target,
                 "destroy_cloud",
-                serde_json::json!({"profile": profile}),
+                serde_json::json!({"profile": prof}),
             )
             .await?;
             print_remote_value(&res, json)?;
@@ -735,6 +785,107 @@ fn confirm_interactive(prompt: &str) -> Result<()> {
     }
 }
 
+fn prompt_with_default(label: &str, default: &str) -> Result<String> {
+    if default.is_empty() {
+        print!("{label}: ");
+    } else {
+        print!("{label} [{default}]: ");
+    }
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        Ok(default.to_string())
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+fn run_init_wizard(out: &Path) -> Result<()> {
+    println!("Asistente interactivo de configuración tetherctl -> {}", out.display());
+    if out.exists() {
+        confirm_interactive(&format!(
+            "El archivo {} ya existe. ¿Sobrescribir?",
+            out.display()
+        ))?;
+    }
+
+    let profile_name = prompt_with_default("Nombre del perfil", "lab-http")?;
+    let mode_raw = prompt_with_default("Modo (local/reverse)", "local")?;
+    let mode = match mode_raw.trim().to_ascii_lowercase().as_str() {
+        "local" => TunnelMode::Local,
+        "reverse" => TunnelMode::Reverse,
+        other => bail!("Modo inválido '{other}': usa 'local' o 'reverse'"),
+    };
+    let ssh_host = prompt_with_default("Host o IP SSH (o 'auto' para cloud)", "203.0.113.10")?;
+    let ssh_port: u16 = prompt_with_default("Puerto SSH", "22")?
+        .parse()
+        .map_err(|_| anyhow::anyhow!("ssh_port debe ser un entero positivo"))?;
+    let ssh_user = prompt_with_default("Usuario SSH", "audit")?;
+    let identity_file = prompt_with_default("Llave SSH privada", "~/.ssh/id_ed25519")?;
+    let local_bind = prompt_with_default("Bind local (host:puerto)", "127.0.0.1:8080")?;
+    let remote_bind = prompt_with_default("Bind remoto (host:puerto)", "127.0.0.1:9000")?;
+    let health_url = prompt_with_default("URL de health check", "http://127.0.0.1:8080/")?;
+    let cloud_ttl_hours: u64 = prompt_with_default("TTL cloud en horas (0 = persistente)", "0")?
+        .parse()
+        .map_err(|_| anyhow::anyhow!("cloud_ttl_hours debe ser un entero >= 0"))?;
+
+    let mut cfg = Config {
+        cloud: None,
+        agent: None,
+        remote_endpoints: BTreeMap::new(),
+        endpoints: BTreeMap::new(),
+        profiles: BTreeMap::new(),
+    };
+    cfg.profiles.insert(
+        profile_name.clone(),
+        ProfileConfig {
+            mode,
+            ssh_host,
+            ssh_port,
+            tunnel_port: None,
+            tunnel_ports: Vec::new(),
+            ssh_user,
+            identity_file: if identity_file.trim().is_empty() {
+                None
+            } else {
+                Some(identity_file)
+            },
+            local_bind,
+            remote_bind,
+            health_url: if health_url.trim().is_empty() {
+                None
+            } else {
+                Some(health_url)
+            },
+            check_interval_secs: 20,
+            max_failures: 3,
+            keepalive_jitter_secs: 0,
+            proxy_command: None,
+            backend: SshBackend::Russh,
+            known_hosts_file: None,
+            cloud_ttl_hours,
+            auto_destroy_on_stop: false,
+            max_cost_usd: None,
+            label_prefix: "tether".to_string(),
+            cloud_region: None,
+            cloud_plan: None,
+            cloud_os: None,
+            remote_agent: None,
+            duckdns_domain: None,
+        },
+    );
+    cfg.validate()?;
+    cfg.save(out)?;
+    println!(
+        "Configuración '{}' validada y guardada en {}",
+        profile_name,
+        out.display()
+    );
+    Ok(())
+}
+
 fn print_status_json(cfg: &Config, filter_profile: Option<&str>) -> Result<()> {
     let store = StateStore::default_store();
     let list: Vec<_> = cfg
@@ -838,6 +989,7 @@ fn print_cloud_status(cfg: &Config, filter_profile: Option<&str>, json: bool) ->
             estimated_cost_usd: f64,
             max_cost_usd: Option<f64>,
             ttl_remaining: String,
+            tags: Vec<String>,
             status: String,
         }
         let out: Vec<CloudStatusJson> = rows
@@ -854,6 +1006,7 @@ fn print_cloud_status(cfg: &Config, filter_profile: Option<&str>, json: bool) ->
                 estimated_cost_usd: (c.estimated_cost_usd(now) * 10000.0).round() / 10000.0,
                 max_cost_usd: c.max_cost_usd,
                 ttl_remaining: c.format_ttl_remaining(now),
+                tags: c.tags.clone(),
                 status: c.status.clone(),
             })
             .collect();
@@ -879,10 +1032,16 @@ fn print_cloud_status(cfg: &Config, filter_profile: Option<&str>, json: bool) ->
         "USD/H",
         "EST_COST",
         "TTL_REM",
+        "TAGS",
         "STATE",
     ]);
 
     for c in &rows {
+        let tags_str = if c.tags.is_empty() {
+            "-".to_string()
+        } else {
+            c.tags.join(",")
+        };
         table.add_row([
             Cell::new(&c.profile),
             Cell::new(&c.instance_id),
@@ -894,6 +1053,7 @@ fn print_cloud_status(cfg: &Config, filter_profile: Option<&str>, json: bool) ->
             Cell::new(format!("${:.4}", c.hourly_rate_usd)),
             Cell::new(format!("${:.4}", c.estimated_cost_usd(now))),
             Cell::new(c.format_ttl_remaining(now)),
+            Cell::new(tags_str),
             Cell::new(&c.status),
         ]);
     }

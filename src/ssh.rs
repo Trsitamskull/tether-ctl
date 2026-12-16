@@ -1,6 +1,9 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -10,21 +13,39 @@ use russh::keys::known_hosts::{check_known_hosts_path, learn_known_hosts_path};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
 use russh::{Channel, ChannelOpenFailure, Disconnect};
 use socket2::{SockRef, TcpKeepalive};
-use tokio::io::{AsyncReadExt, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
 use crate::config::{ProfileConfig, TunnelMode, parse_host_port};
 use crate::health::{check_tcp_port, sanitize_text};
+use crate::supervisor::fast_entropy_u64;
 
 pub const SERVER_ALIVE_INTERVAL_SECS: u64 = 15;
 pub const SERVER_ALIVE_COUNT_MAX: usize = 3;
 
-/// Build the `russh::client::Config` enforcing `ServerAliveInterval=15` and `ServerAliveCountMax=3`.
+/// Compute ServerAliveInterval in seconds around 15s (`15 ± jitter_secs`, clamped >= 1s).
+pub fn effective_keepalive_interval_secs(jitter_secs: u64) -> u64 {
+    if jitter_secs == 0 {
+        return SERVER_ALIVE_INTERVAL_SECS;
+    }
+    let min = SERVER_ALIVE_INTERVAL_SECS.saturating_sub(jitter_secs).max(1);
+    let max = SERVER_ALIVE_INTERVAL_SECS.saturating_add(jitter_secs);
+    let span = max - min + 1;
+    min + (fast_entropy_u64() % span)
+}
+
+/// Build the `russh::client::Config` enforcing `ServerAliveInterval` and `ServerAliveCountMax=3`.
 pub fn build_russh_config() -> client::Config {
+    build_russh_config_with_jitter(0)
+}
+
+pub fn build_russh_config_with_jitter(jitter_secs: u64) -> client::Config {
+    let interval = effective_keepalive_interval_secs(jitter_secs);
     client::Config {
-        keepalive_interval: Some(Duration::from_secs(SERVER_ALIVE_INTERVAL_SECS)),
+        keepalive_interval: Some(Duration::from_secs(interval)),
         keepalive_max: SERVER_ALIVE_COUNT_MAX,
         ..Default::default()
     }
@@ -59,6 +80,7 @@ pub fn build_openssh_args(profile: &ProfileConfig) -> Result<Vec<String>> {
         ),
     };
 
+    let keepalive_secs = effective_keepalive_interval_secs(profile.keepalive_jitter_secs);
     let mut args = vec![
         "-N".to_string(),
         "-T".to_string(),
@@ -69,7 +91,7 @@ pub fn build_openssh_args(profile: &ProfileConfig) -> Result<Vec<String>> {
         "-o".to_string(),
         "KbdInteractiveAuthentication=no".to_string(),
         "-o".to_string(),
-        format!("ServerAliveInterval={SERVER_ALIVE_INTERVAL_SECS}"),
+        format!("ServerAliveInterval={keepalive_secs}"),
         "-o".to_string(),
         format!("ServerAliveCountMax={SERVER_ALIVE_COUNT_MAX}"),
         "-o".to_string(),
@@ -81,6 +103,11 @@ pub fn build_openssh_args(profile: &ProfileConfig) -> Result<Vec<String>> {
         "-o".to_string(),
         format!("UserKnownHostsFile={}", known_hosts.to_string_lossy()),
     ];
+
+    if let Some(proxy_cmd) = &profile.proxy_command {
+        args.push("-o".to_string());
+        args.push(format!("ProxyCommand={}", proxy_cmd.trim()));
+    }
 
     if let Some(id_path) = identity {
         args.push("-o".to_string());
@@ -269,8 +296,95 @@ impl client::Handler for TunnelHandler {
     }
 }
 
+struct ProxyCommandStream {
+    _child: Child,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+}
+
+impl AsyncRead for ProxyCommandStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stdout).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ProxyCommandStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stdin).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stdin).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stdin).poll_shutdown(cx)
+    }
+}
+
+fn spawn_proxy_command(template: &str, host: &str, port: u16) -> Result<ProxyCommandStream> {
+    let expanded = template
+        .replace("%h", host)
+        .replace("%p", &port.to_string());
+
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", &expanded]);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", &expanded]);
+        c
+    };
+
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().with_context(|| {
+        format!(
+            "No se pudo lanzar ProxyCommand '{}'",
+            sanitize_text(&expanded)
+        )
+    })?;
+    let stdin = child
+        .stdin
+        .take()
+        .context("ProxyCommand sin stdin disponible")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("ProxyCommand sin stdout disponible")?;
+    Ok(ProxyCommandStream {
+        _child: child,
+        stdin,
+        stdout,
+    })
+}
+
 /// Connect and authenticate an SSH session using `russh` (`-N` semantics).
-/// Supports key file authentication and fallback to OS `ssh-agent` (`SSH_AUTH_SOCK` / OpenSSH pipe / Pageant).
+/// Supports key file authentication, OS `ssh-agent`, keepalive jitter, and optional `ProxyCommand`.
+#[allow(clippy::too_many_arguments)]
 pub async fn connect_russh_session(
     ssh_host: &str,
     ssh_port: u16,
@@ -279,19 +393,13 @@ pub async fn connect_russh_session(
     known_hosts_path: &Path,
     allow_reverse_forward: bool,
     local_target: Option<String>,
+    keepalive_jitter_secs: u64,
+    proxy_command: Option<&str>,
 ) -> Result<(
     Arc<client::Handle<TunnelHandler>>,
     oneshot::Receiver<Option<String>>,
 )> {
-    let config = Arc::new(build_russh_config());
-    let ssh_target = format!("{}:{ssh_port}", fmt_host_for_ssh(ssh_host));
-
-    let tcp_stream = tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(&ssh_target))
-        .await
-        .with_context(|| format!("Timeout conectando por TCP a {ssh_target}"))?
-        .with_context(|| format!("No se pudo conectar por TCP a {ssh_target}"))?;
-    configure_tcp_keepalive(&tcp_stream);
-
+    let config = Arc::new(build_russh_config_with_jitter(keepalive_jitter_secs));
     let (disconnect_tx, disconnect_rx) = oneshot::channel();
     let handler = TunnelHandler {
         ssh_host: ssh_host.to_string(),
@@ -302,9 +410,30 @@ pub async fn connect_russh_session(
         disconnect_tx: Some(disconnect_tx),
     };
 
-    let mut handle = client::connect_stream(config, tcp_stream, handler)
-        .await
-        .map_err(|e| anyhow::anyhow!("Handshake SSH fallido: {}", sanitize_text(&e.to_string())))?;
+    let mut handle = if let Some(pc) = proxy_command.map(str::trim).filter(|s| !s.is_empty()) {
+        let proxy_stream = spawn_proxy_command(pc, ssh_host, ssh_port)?;
+        client::connect_stream(config, proxy_stream, handler)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Handshake SSH (ProxyCommand) fallido: {}",
+                    sanitize_text(&e.to_string())
+                )
+            })?
+    } else {
+        let ssh_target = format!("{}:{ssh_port}", fmt_host_for_ssh(ssh_host));
+        let tcp_stream =
+            tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(&ssh_target))
+                .await
+                .with_context(|| format!("Timeout conectando por TCP a {ssh_target}"))?
+                .with_context(|| format!("No se pudo conectar por TCP a {ssh_target}"))?;
+        configure_tcp_keepalive(&tcp_stream);
+        client::connect_stream(config, tcp_stream, handler)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("Handshake SSH fallido: {}", sanitize_text(&e.to_string()))
+            })?
+    };
 
     authenticate_session(&mut handle, ssh_user, ssh_host, identity_file).await?;
     Ok((Arc::new(handle), disconnect_rx))
@@ -467,6 +596,8 @@ pub async fn run_russh_tunnel(profile: &ProfileConfig) -> Result<()> {
         &known_hosts_path,
         profile.mode == TunnelMode::Reverse,
         local_target,
+        profile.keepalive_jitter_secs,
+        profile.proxy_command.as_deref(),
     )
     .await?;
 
@@ -511,6 +642,8 @@ pub async fn run_control_reverse_tunnel(
         known_hosts_path,
         true,
         Some(local_target.clone()),
+        0,
+        None,
     )
     .await?;
 
@@ -849,17 +982,32 @@ mod tests {
             duckdns_domain: None,
             remote_agent: None,
             max_cost_usd: None,
+            keepalive_jitter_secs: 0,
+            proxy_command: None,
         }
     }
 
     #[test]
-    fn russh_config_enforces_mandatory_keepalive() {
+    fn russh_config_enforces_mandatory_keepalive_and_jitter() {
         let cfg = build_russh_config();
         assert_eq!(
             cfg.keepalive_interval,
             Some(Duration::from_secs(SERVER_ALIVE_INTERVAL_SECS))
         );
         assert_eq!(cfg.keepalive_max, SERVER_ALIVE_COUNT_MAX);
+
+        for _ in 0..20 {
+            let iv = effective_keepalive_interval_secs(3);
+            assert!((12..=18).contains(&iv));
+        }
+    }
+
+    #[test]
+    fn openssh_args_support_proxy_command_when_configured() {
+        let mut p = sample_profile(TunnelMode::Local);
+        p.proxy_command = Some("nc -X connect -x 127.0.0.1:3128 %h %p".to_string());
+        let args = build_openssh_args(&p).unwrap();
+        assert!(args.contains(&"ProxyCommand=nc -X connect -x 127.0.0.1:3128 %h %p".to_string()));
     }
 
     #[test]

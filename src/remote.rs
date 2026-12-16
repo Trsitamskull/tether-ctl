@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -37,21 +38,38 @@ pub struct EndpointSummary {
     pub token_env: String,
 }
 
-/// List configured `[remote_endpoints.*]` entries.
+/// List configured `[endpoints.*]` and legacy `[remote_endpoints.*]` entries.
 pub fn list_configured_endpoints(cfg: &Config) -> Vec<EndpointSummary> {
-    cfg.remote_endpoints
-        .iter()
-        .map(|(name, ep)| EndpointSummary {
-            name: name.clone(),
-            ssh_host: ep.ssh_host.clone(),
-            ssh_port: ep.ssh_port,
-            control_port: ep.control_port,
-            token_env: ep.token_env.clone(),
-        })
-        .collect()
+    let mut merged: BTreeMap<String, EndpointSummary> = BTreeMap::new();
+    for (name, ep) in &cfg.remote_endpoints {
+        merged.insert(
+            name.clone(),
+            EndpointSummary {
+                name: name.clone(),
+                ssh_host: ep.ssh_host.clone(),
+                ssh_port: ep.ssh_port,
+                control_port: ep.control_port,
+                token_env: ep.token_env.clone(),
+            },
+        );
+    }
+    for (name, ep) in &cfg.endpoints {
+        merged.insert(
+            name.clone(),
+            EndpointSummary {
+                name: name.clone(),
+                ssh_host: ep.vps_host.clone(),
+                ssh_port: ep.vps_port,
+                control_port: ep.control_port,
+                token_env: ep.token_env.clone(),
+            },
+        );
+    }
+    merged.into_values().collect()
 }
 
-/// Resolve a `RemoteTarget` from explicit `--endpoint`, `profile.remote_agent`, or `[remote_endpoints]` / `[agent]`.
+/// Resolve a `RemoteTarget` from explicit `--endpoint`, `profile.remote_agent`, `[endpoints.*]`,
+/// `[remote_endpoints.*]`, or `[agent]`.
 pub fn resolve_remote_target(
     cfg: &Config,
     endpoint_opt: Option<&str>,
@@ -67,19 +85,40 @@ pub fn resolve_remote_target(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         })
+        .or_else(|| cfg.endpoints.keys().next().map(String::as_str))
         .or_else(|| cfg.remote_endpoints.keys().next().map(String::as_str));
+
+    if let Some(name) = endpoint_name
+        && let Some(ep) = cfg.endpoints.get(name)
+    {
+        let host = resolve_auto_host(&ep.vps_host, profile_opt);
+        let identity_file = ep
+            .identity_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(expand_tilde)
+            .transpose()?;
+        let known_hosts = match &ep.known_hosts_file {
+            Some(p) if !p.trim().is_empty() => expand_tilde(p)?,
+            _ => expand_tilde("~/.ssh/known_hosts")?,
+        };
+        return Ok(RemoteTarget {
+            name: name.to_string(),
+            ssh_host: host,
+            ssh_port: ep.vps_port,
+            ssh_user: ep.vps_user.clone(),
+            identity_file,
+            known_hosts,
+            control_port: ep.control_port,
+            token_env: ep.token_env.clone(),
+        });
+    }
 
     if let Some(name) = endpoint_name
         && let Some(ep) = cfg.remote_endpoints.get(name)
     {
-        let host = if ep.ssh_host.trim().eq_ignore_ascii_case("auto") {
-            profile_opt
-                .and_then(|p| CloudStateStore::default_store().load_state(p))
-                .map(|c| c.ip)
-                .unwrap_or_else(|| ep.ssh_host.clone())
-        } else {
-            ep.ssh_host.clone()
-        };
+        let host = resolve_auto_host(&ep.ssh_host, profile_opt);
         let identity_file = ep
             .identity_file
             .as_deref()
@@ -127,8 +166,19 @@ pub fn resolve_remote_target(
     }
 
     bail!(
-        "No se encontró endpoint remoto. Configura [remote_endpoints.<nombre>] en tether.toml o pasa --endpoint."
+        "No se encontró endpoint remoto. Configura [endpoints.<nombre>] en tether.toml o pasa --endpoint."
     )
+}
+
+fn resolve_auto_host(raw: &str, profile_opt: Option<&str>) -> String {
+    if raw.trim().eq_ignore_ascii_case("auto") {
+        profile_opt
+            .and_then(|p| CloudStateStore::default_store().load_state(p))
+            .map(|c| c.ip)
+            .unwrap_or_else(|| raw.to_string())
+    } else {
+        raw.to_string()
+    }
 }
 
 /// Execute one authenticated JSON-RPC call against a remote agent through an SSH `-L` (`direct-tcpip`)
@@ -147,6 +197,8 @@ pub async fn call_remote_rpc(
         target.identity_file.as_deref(),
         &target.known_hosts,
         false,
+        None,
+        0,
         None,
     )
     .await
@@ -169,7 +221,6 @@ pub async fn call_remote_rpc(
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
 
-    // 1. Mandatory `hello` handshake with protocol version and shared token.
     let hello_req = RpcRequest::new(
         1,
         "hello",
@@ -200,7 +251,6 @@ pub async fn call_remote_rpc(
         );
     }
 
-    // 2. Actual RPC method call.
     let rpc_req = RpcRequest::new(2, method, params);
     write_half.write_all(&encode_frame(&rpc_req)?).await?;
     write_half.flush().await?;

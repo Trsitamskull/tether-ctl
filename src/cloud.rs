@@ -57,6 +57,8 @@ pub struct CloudInstanceState {
     pub hourly_rate_usd: f64,
     #[serde(default)]
     pub max_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub status: String,
 }
 
@@ -323,6 +325,7 @@ pub struct CreateInstanceRequest {
     pub os: String,
     pub ssh_key_id: String,
     pub user_data_b64: String,
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -336,6 +339,8 @@ pub struct ProviderInstance {
     pub status: String,
     pub power_status: String,
     pub date_created: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// Abstract cloud provider trait allowing additional backends beyond Vultr.
@@ -557,6 +562,8 @@ struct VultrInstanceRaw {
     power_status: String,
     #[serde(default)]
     date_created: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
 impl From<VultrInstanceRaw> for ProviderInstance {
@@ -571,6 +578,7 @@ impl From<VultrInstanceRaw> for ProviderInstance {
             status: raw.status,
             power_status: raw.power_status,
             date_created: raw.date_created,
+            tags: raw.tags,
         }
     }
 }
@@ -640,6 +648,7 @@ impl Provider for VultrProvider {
             "hostname": req.hostname,
             "sshkey_id": [req.ssh_key_id],
             "user_data": req.user_data_b64,
+            "tags": req.tags,
             "backups": "disabled",
             "enable_ipv6": false
         });
@@ -783,6 +792,7 @@ pub async fn cloud_create_with_provider<P: Provider>(
     }
 
     let label = profile.cloud_label(profile_name);
+    let tags = build_cloud_tags(profile_name);
     let tunnel_ports = profile.effective_tunnel_ports();
     let region = profile
         .cloud_region
@@ -830,6 +840,7 @@ pub async fn cloud_create_with_provider<P: Provider>(
         os: os.clone(),
         ssh_key_id,
         user_data_b64: encode_cloud_init_b64(&tunnel_ports, &public_key),
+        tags: tags.clone(),
     };
     let created = provider.create_instance(&req).await?;
     let instance_id = created.id.clone();
@@ -846,6 +857,7 @@ pub async fn cloud_create_with_provider<P: Provider>(
         &tunnel_ports,
         ttl_hours,
         profile.max_cost_usd,
+        &tags,
         progress,
     )
     .await;
@@ -883,6 +895,7 @@ async fn wait_and_bootstrap_instance<P: Provider>(
     tunnel_ports: &[u16],
     ttl_hours: u64,
     max_cost_usd: Option<f64>,
+    tags: &[String],
     progress: Option<&ProgressTx>,
 ) -> Result<CloudInstanceState> {
     emit_progress(
@@ -954,8 +967,34 @@ async fn wait_and_bootstrap_instance<P: Provider>(
         ttl_hours,
         hourly_rate_usd,
         max_cost_usd,
+        tags: tags.to_vec(),
         status: live_status,
     })
+}
+
+/// Build standardized cloud tags from profile name and optional `TETHER_OWNER` / `TETHER_PURPOSE`.
+pub fn build_cloud_tags(profile_name: &str) -> Vec<String> {
+    build_cloud_tags_with_env(
+        profile_name,
+        std::env::var("TETHER_OWNER").ok().as_deref(),
+        std::env::var("TETHER_PURPOSE").ok().as_deref(),
+    )
+}
+
+fn build_cloud_tags_with_env(
+    profile_name: &str,
+    owner: Option<&str>,
+    purpose: Option<&str>,
+) -> Vec<String> {
+    let mut tags = Vec::new();
+    if let Some(o) = owner.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(format!("owner:{o}"));
+    }
+    tags.push(format!("profile:{profile_name}"));
+    if let Some(p) = purpose.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(format!("purpose:{p}"));
+    }
+    tags
 }
 
 /// Destroy cloud instance for `profile_name`, checking active tunnels unless `force` is set.
@@ -1068,6 +1107,11 @@ pub async fn cloud_adopt_with_provider<P: Provider>(
         ttl_hours: profile.cloud_ttl_hours,
         hourly_rate_usd,
         max_cost_usd: profile.max_cost_usd,
+        tags: if inst.tags.is_empty() {
+            build_cloud_tags(profile_name)
+        } else {
+            inst.tags
+        },
         status: inst.status,
     };
     CloudStateStore::default_store().save_state(&state)?;
@@ -1415,6 +1459,7 @@ mod tests {
             ttl_hours: 48,
             hourly_rate_usd: 0.007,
             max_cost_usd: Some(0.05),
+            tags: vec!["profile:lab-http".to_string()],
             status: "active".to_string(),
         };
 
@@ -1512,6 +1557,7 @@ mod tests {
                 ttl_hours: 48,
                 hourly_rate_usd: 0.007,
                 max_cost_usd: None,
+                tags: vec!["profile:a".to_string()],
                 status: "active".to_string(),
             })
             .unwrap();
@@ -1533,6 +1579,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_clone = Arc::clone(&calls);
+        let captured_post_body = Arc::new(std::sync::Mutex::new(String::new()));
+        let post_body_clone = Arc::clone(&captured_post_body);
 
         tokio::spawn(async move {
             loop {
@@ -1540,8 +1588,9 @@ mod tests {
                     break;
                 };
                 let counter = Arc::clone(&calls_clone);
+                let post_body_ref = Arc::clone(&post_body_clone);
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
+                    let mut buf = [0u8; 8192];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     let req_str = String::from_utf8_lossy(&buf[..n]);
                     let first_line = req_str.lines().next().unwrap_or("");
@@ -1561,9 +1610,12 @@ mod tests {
                             r#"{"os":[{"id":2284,"name":"Ubuntu 24.04 LTS x64"}]}"#,
                         )
                     } else if first_line.starts_with("POST /v2/instances") {
+                        if let Some((_, payload)) = req_str.split_once("\r\n\r\n") {
+                            *post_body_ref.lock().unwrap() = payload.to_string();
+                        }
                         (
                             "202 Accepted",
-                            r#"{"instance":{"id":"inst-99","label":"tether-test","main_ip":"203.0.113.42","region":"mia","plan":"vc2-1c-1gb","os":"Ubuntu 24.04 LTS x64","status":"active","power_status":"running","date_created":"2026-12-16T00:00:00Z"}}"#,
+                            r#"{"instance":{"id":"inst-99","label":"tether-test","main_ip":"203.0.113.42","region":"mia","plan":"vc2-1c-1gb","os":"Ubuntu 24.04 LTS x64","status":"active","power_status":"running","date_created":"2026-12-16T00:00:00Z","tags":["owner:alice","profile:test"]}}"#,
                         )
                     } else if first_line.starts_with("GET /v2/instances/inst-99") {
                         (
@@ -1611,11 +1663,22 @@ mod tests {
                 os: "ubuntu-24.04".to_string(),
                 ssh_key_id: key_id,
                 user_data_b64: encode_cloud_init_b64(&[8080], "ssh-ed25519 AAAATEST"),
+                tags: vec!["owner:alice".to_string(), "profile:test".to_string()],
             })
             .await
             .unwrap();
         assert_eq!(created.id, "inst-99");
         assert_eq!(created.main_ip, "203.0.113.42");
+        assert_eq!(
+            created.tags,
+            vec!["owner:alice".to_string(), "profile:test".to_string()]
+        );
+        let sent_json: serde_json::Value =
+            serde_json::from_str(&captured_post_body.lock().unwrap()).unwrap();
+        assert_eq!(
+            sent_json["tags"],
+            serde_json::json!(["owner:alice", "profile:test"])
+        );
 
         let fetched = provider.get_instance("inst-99").await.unwrap().unwrap();
         assert_eq!(fetched.status, "active");
@@ -1624,5 +1687,21 @@ mod tests {
         assert!((rate - 0.007).abs() < 1e-6);
 
         provider.delete_instance("inst-99").await.unwrap();
+    }
+
+    #[test]
+    fn build_cloud_tags_includes_profile_and_optional_env_vars() {
+        assert_eq!(
+            build_cloud_tags_with_env("lab-http", None, Some("")),
+            vec!["profile:lab-http".to_string()]
+        );
+        assert_eq!(
+            build_cloud_tags_with_env("lab-http", Some("sec-team"), Some("audit-tunnel")),
+            vec![
+                "owner:sec-team".to_string(),
+                "profile:lab-http".to_string(),
+                "purpose:audit-tunnel".to_string()
+            ]
+        );
     }
 }

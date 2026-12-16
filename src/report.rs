@@ -474,6 +474,8 @@ mod tests {
             duckdns_domain: None,
             remote_agent: Some("endpoint-c".to_string()),
             max_cost_usd: Some(2.0),
+            keepalive_jitter_secs: 0,
+            proxy_command: None,
         };
 
         let mut headers = BTreeMap::new();
@@ -506,6 +508,7 @@ mod tests {
             ttl_hours: 48,
             hourly_rate_usd: 0.007,
             max_cost_usd: Some(2.0),
+            tags: vec!["profile:lab-http".to_string()],
             status: "active".to_string(),
         };
 

@@ -31,7 +31,7 @@ use crate::cloud::{
     BILLING_WARNING, CloudInstanceState, CloudStateStore, build_vultr_provider,
     cloud_create_with_provider, cloud_destroy_with_provider, cloud_recreate_with_provider,
 };
-use crate::config::Config;
+use crate::config::{Config, ProfileConfig, SshBackend, TunnelMode};
 use crate::health::{check_health, sanitize_text};
 use crate::remote::{call_remote_rpc, list_configured_endpoints, resolve_remote_target};
 use crate::report::{build_report, render_markdown};
@@ -160,6 +160,11 @@ enum ModalKind {
     },
     ProfileEditor {
         profile_name: String,
+        field_idx: usize,
+        fields: Vec<(&'static str, TextArea<'static>)>,
+        validation_err: Option<String>,
+    },
+    NewProfileWizard {
         field_idx: usize,
         fields: Vec<(&'static str, TextArea<'static>)>,
         validation_err: Option<String>,
@@ -663,6 +668,9 @@ fn handle_key(app: &mut AppState, key: KeyEvent) -> bool {
                 app.modal = Some(build_editor_modal(&view.name, &view.config));
             }
         }
+        KeyCode::Char('n') => {
+            app.modal = Some(build_new_profile_wizard());
+        }
         KeyCode::Char('l') => {
             if modifiers.contains(KeyModifiers::CONTROL) {
                 let total = app.file_logs.len() + app.app_logs.len();
@@ -861,6 +869,63 @@ fn handle_modal_key(app: &mut AppState, key: KeyEvent) -> bool {
                 });
             }
         },
+        ModalKind::NewProfileWizard {
+            mut field_idx,
+            mut fields,
+            mut validation_err,
+        } => match code {
+            KeyCode::Esc => {}
+            KeyCode::Tab | KeyCode::Down => {
+                field_idx = (field_idx + 1) % fields.len();
+                app.modal = Some(ModalKind::NewProfileWizard {
+                    field_idx,
+                    fields,
+                    validation_err,
+                });
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                field_idx = if field_idx == 0 {
+                    fields.len() - 1
+                } else {
+                    field_idx - 1
+                };
+                app.modal = Some(ModalKind::NewProfileWizard {
+                    field_idx,
+                    fields,
+                    validation_err,
+                });
+            }
+            KeyCode::Enter => match apply_new_profile_wizard_and_save(app, &fields) {
+                Ok(created_name) => {
+                    app.refresh_data();
+                    if let Some(idx) = app.profiles.iter().position(|p| p.name == created_name) {
+                        app.list_state.select(Some(idx));
+                    }
+                    app.push_app_log(format!(
+                        "Perfil '{created_name}' creado y guardado en {}.",
+                        app.config_path.display()
+                    ));
+                }
+                Err(e) => {
+                    validation_err = Some(sanitize_text(&e.to_string()));
+                    app.modal = Some(ModalKind::NewProfileWizard {
+                        field_idx,
+                        fields,
+                        validation_err,
+                    });
+                }
+            },
+            _ => {
+                if let Some((_, textarea)) = fields.get_mut(field_idx) {
+                    textarea.input(key);
+                }
+                app.modal = Some(ModalKind::NewProfileWizard {
+                    field_idx,
+                    fields,
+                    validation_err: None,
+                });
+            }
+        },
         m @ (ModalKind::Help | ModalKind::Error { .. } | ModalKind::ProfileDetail { .. }) => {
             if !matches!(
                 code,
@@ -974,6 +1039,112 @@ fn apply_editor_and_save(
     Ok(())
 }
 
+fn build_new_profile_wizard() -> ModalKind {
+    let raw_fields = [
+        ("nombre_perfil", "nuevo-perfil"),
+        ("mode (local/reverse)", "local"),
+        ("ssh_host", "203.0.113.10"),
+        ("ssh_port", "22"),
+        ("ssh_user", "audit"),
+        ("identity_file", "~/.ssh/id_ed25519"),
+        ("local_bind", "127.0.0.1:8080"),
+        ("remote_bind", "127.0.0.1:9000"),
+        ("health_url", "http://127.0.0.1:8080/"),
+        ("cloud_ttl_hours", "0"),
+    ];
+
+    let fields = raw_fields
+        .into_iter()
+        .map(|(label, val)| {
+            let mut ta = TextArea::new(vec![val.to_string()]);
+            ta.move_cursor(ratatui_textarea::CursorMove::End);
+            (label, ta)
+        })
+        .collect();
+
+    ModalKind::NewProfileWizard {
+        field_idx: 0,
+        fields,
+        validation_err: None,
+    }
+}
+
+fn apply_new_profile_wizard_and_save(
+    app: &mut AppState,
+    fields: &[(&'static str, TextArea<'static>)],
+) -> Result<String> {
+    let get = |idx: usize| -> String {
+        fields
+            .get(idx)
+            .map(|(_, ta)| ta.lines().join("").trim().to_string())
+            .unwrap_or_default()
+    };
+
+    let profile_name = get(0);
+    if profile_name.is_empty() {
+        anyhow::bail!("nombre_perfil no puede estar vacío");
+    }
+    if app.cfg.profiles.contains_key(&profile_name) {
+        anyhow::bail!("Ya existe el perfil '{profile_name}'");
+    }
+
+    let mode = match get(1).to_ascii_lowercase().as_str() {
+        "local" => TunnelMode::Local,
+        "reverse" => TunnelMode::Reverse,
+        other => anyhow::bail!("mode inválido '{other}': usa 'local' o 'reverse'"),
+    };
+    let ssh_host = get(2);
+    let ssh_port = get(3)
+        .parse::<u16>()
+        .map_err(|_| anyhow::anyhow!("ssh_port inválido"))?;
+    let ssh_user = get(4);
+    let id_raw = get(5);
+    let identity_file = if id_raw.is_empty() { None } else { Some(id_raw) };
+    let local_bind = get(6);
+    let remote_bind = get(7);
+    let hu = get(8);
+    let health_url = if hu.is_empty() { None } else { Some(hu) };
+    let cloud_ttl_hours = get(9)
+        .parse::<u64>()
+        .map_err(|_| anyhow::anyhow!("cloud_ttl_hours inválido"))?;
+
+    let mut next_cfg = app.cfg.clone();
+    next_cfg.profiles.insert(
+        profile_name.clone(),
+        ProfileConfig {
+            mode,
+            ssh_host,
+            ssh_port,
+            tunnel_port: None,
+            tunnel_ports: Vec::new(),
+            ssh_user,
+            identity_file,
+            local_bind,
+            remote_bind,
+            health_url,
+            check_interval_secs: 20,
+            max_failures: 3,
+            keepalive_jitter_secs: 0,
+            proxy_command: None,
+            backend: SshBackend::Russh,
+            known_hosts_file: None,
+            cloud_ttl_hours,
+            auto_destroy_on_stop: false,
+            max_cost_usd: None,
+            label_prefix: "tether".to_string(),
+            cloud_region: None,
+            cloud_plan: None,
+            cloud_os: None,
+            remote_agent: None,
+            duckdns_domain: None,
+        },
+    );
+    next_cfg.validate()?;
+    next_cfg.save(&app.config_path)?;
+    app.cfg = next_cfg;
+    Ok(profile_name)
+}
+
 fn copy_to_clipboard(text: &str) -> bool {
     #[cfg(target_os = "windows")]
     let candidates: &[(&str, &[&str])] = &[("clip", &[])];
@@ -1006,7 +1177,9 @@ fn copy_to_clipboard(text: &str) -> bool {
 }
 
 fn spawn_remote_poll(app: &mut AppState) {
-    if app.remote_poll_inflight || app.cfg.remote_endpoints.is_empty() {
+    if app.remote_poll_inflight
+        || (app.cfg.endpoints.is_empty() && app.cfg.remote_endpoints.is_empty())
+    {
         return;
     }
     app.remote_poll_inflight = true;
@@ -1947,7 +2120,7 @@ fn draw_bottom_bar(frame: &mut ratatui::Frame, app: &AppState, area: Rect) {
         " Escribiendo búsqueda en logs — [Enter/Esc] Fijar | [Backspace] Borrar".to_string()
     } else {
         format!(
-            " [{target_tag}] [Tab] Panel [j/k] Nav [s] Start [x] Stop [c] Crear [d] Destruir [h] Health [e] Editar [R] Reporte [P] Pánico [?] Ayuda [q] Salir"
+            " [{target_tag}] [Tab] Panel [j/k] Nav [s] Start [x] Stop [c] Crear [d] Destruir [h] Health [n] Nuevo [e] Editar [R] Reporte [P] Pánico [?] Ayuda [q] Salir"
         )
     };
     let bar = Paragraph::new(text).style(Style::default().fg(Color::Black).bg(Color::Gray));
@@ -1988,60 +2161,19 @@ fn draw_modal(frame: &mut ratatui::Frame, app: &AppState) {
             fields,
             validation_err,
         } => {
-            let area = centered_rect(76, 80, frame.area());
-            frame.render_widget(Clear, area);
-            let outer = Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan))
-                .title(format!(
-                    " Editor de perfil '{profile_name}' [Tab/↑/↓ Campo | Enter Guardar | Esc Cancelar] "
-                ));
-            let inner = outer.inner(area);
-            frame.render_widget(outer, area);
-
-            let mut constraints = vec![Constraint::Length(2); fields.len()];
-            constraints.push(Constraint::Min(2));
-            let rows = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints(constraints)
-                .split(inner);
-
-            for (idx, (label, textarea)) in fields.iter().enumerate() {
-                let cols = Layout::default()
-                    .direction(Direction::Horizontal)
-                    .constraints([Constraint::Length(22), Constraint::Min(20)])
-                    .split(rows[idx]);
-                let active = idx == *field_idx;
-                let lbl_style = if active {
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(Color::Gray)
-                };
-                frame.render_widget(Paragraph::new(format!("{label}:")).style(lbl_style), cols[0]);
-                let mut cloned = textarea.clone();
-                let box_style = if active {
-                    Style::default().fg(Color::Yellow)
-                } else {
-                    Style::default().fg(Color::DarkGray)
-                };
-                cloned.set_block(Block::default().borders(Borders::BOTTOM).border_style(box_style));
-                frame.render_widget(&cloned, cols[1]);
-            }
-
-            let footer_txt = validation_err
-                .as_deref()
-                .unwrap_or("Los cambios se validan antes de guardarse en tether.toml.");
-            let footer_color = if validation_err.is_some() {
-                Color::Red
-            } else {
-                Color::DarkGray
-            };
-            frame.render_widget(
-                Paragraph::new(footer_txt).style(Style::default().fg(footer_color)),
-                rows[fields.len()],
+            let title = format!(
+                " Editor de perfil '{profile_name}' [Tab/↑/↓ Campo | Enter Guardar | Esc Cancelar] "
             );
+            render_form_modal(frame, &title, *field_idx, fields, validation_err.as_deref());
+        }
+        ModalKind::NewProfileWizard {
+            field_idx,
+            fields,
+            validation_err,
+        } => {
+            let title =
+                " Asistente: Nuevo perfil [Tab/↑/↓ Campo | Enter Guardar | Esc Cancelar] ";
+            render_form_modal(frame, title, *field_idx, fields, validation_err.as_deref());
         }
         _ => {
             let (title, body, style) = match modal {
@@ -2114,7 +2246,7 @@ fn draw_modal(frame: &mut ratatui::Frame, app: &AppState) {
                         "Enter           : Ver detalle del perfil seleccionado\n",
                         "s / x / h       : Start / Stop / Health (en endpoint Local o Remoto)\n",
                         "c / d           : Crear-Recrear / Destruir cloud (doble confirm. remoto)\n",
-                        "e / R / P       : Editor perfil / Visor reporte / Botón de Pánico\n",
+                        "n / e / R / P   : Nuevo perfil / Editor / Visor reporte / Botón de Pánico\n",
                         "r / l / /       : Refrescar / Nivel logs / Buscar en logs\n",
                         "q               : Salir\n\n",
                         "[Esc / Enter] Cerrar"
@@ -2158,13 +2290,79 @@ fn draw_modal(frame: &mut ratatui::Frame, app: &AppState) {
                         Style::default().fg(Color::White).bg(Color::Blue),
                     )
                 }
-                ModalKind::ReportViewer { .. } | ModalKind::ProfileEditor { .. } => unreachable!(),
+                ModalKind::ReportViewer { .. }
+                | ModalKind::ProfileEditor { .. }
+                | ModalKind::NewProfileWizard { .. } => unreachable!(),
             };
 
             let popup = Popup::new(body.as_str()).title(title).style(style);
             frame.render_widget(popup, frame.area());
         }
     }
+}
+
+fn render_form_modal(
+    frame: &mut ratatui::Frame,
+    title: &str,
+    field_idx: usize,
+    fields: &[(&'static str, TextArea<'static>)],
+    validation_err: Option<&str>,
+) {
+    let area = centered_rect(76, 80, frame.area());
+    frame.render_widget(Clear, area);
+    let outer = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(title.to_string());
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let mut constraints = vec![Constraint::Length(2); fields.len()];
+    constraints.push(Constraint::Min(2));
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(inner);
+
+    for (idx, (label, textarea)) in fields.iter().enumerate() {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(22), Constraint::Min(20)])
+            .split(rows[idx]);
+        let active = idx == field_idx;
+        let lbl_style = if active {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        frame.render_widget(Paragraph::new(format!("{label}:")).style(lbl_style), cols[0]);
+        let mut cloned = textarea.clone();
+        let box_style = if active {
+            Style::default().fg(Color::Yellow)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        cloned.set_block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(box_style),
+        );
+        frame.render_widget(&cloned, cols[1]);
+    }
+
+    let footer_txt =
+        validation_err.unwrap_or("Los cambios se validan antes de guardarse en tether.toml.");
+    let footer_color = if validation_err.is_some() {
+        Color::Red
+    } else {
+        Color::DarkGray
+    };
+    frame.render_widget(
+        Paragraph::new(footer_txt).style(Style::default().fg(footer_color)),
+        rows[fields.len()],
+    );
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {

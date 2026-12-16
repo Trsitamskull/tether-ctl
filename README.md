@@ -98,7 +98,8 @@ Con `TETHER_AGENT_TOKEN` exportado en Fedora, opera el endpoint C sin tocarlo:
 # Listar endpoints configurados
 tetherctl remote list
 
-# Ver estado remoto de agente y perfiles
+# Ver estado remoto (admite --endpoint antes o después del subcomando; si se omite usa remote_agent)
+tetherctl remote --endpoint endpoint-c status --json
 tetherctl remote status --endpoint endpoint-c --json
 
 # Iniciar / detener el túnel de datos remoto
@@ -163,17 +164,31 @@ Todas las secciones usan `#[serde(deny_unknown_fields)]`: nunca se aceptan contr
 | `allow_remote_destroy` | `false` | Permite `destroy_cloud` por RPC (desactivado por seguridad) |
 | `name` | `"local-agent"` | Nombre lógico reportado en `agent.json` y `hello` |
 
-### Sección `[remote_endpoints.<nombre>]`
+### Sección `[endpoints.<nombre>]` (registro de endpoints para `remote`, alias heredado `[remote_endpoints.<nombre>]`)
+
+Define los saltos VPS hacia agentes remotos para `tetherctl remote --endpoint <nombre> <status|start|stop|health|logs|report>`:
+
+```toml
+[endpoints.endpoint-c]
+vps_host = "149.28.100.218"
+vps_port = 8080
+vps_user = "root"
+identity_file = "~/.ssh/id_ed25519"
+control_port = 9010
+token_env = "TETHER_AGENT_TOKEN"
+```
 
 | Campo | Default | Descripción |
 | --- | --- | --- |
-| `ssh_host` | _(obligatorio)_ | IP/dominio del VPS puente (o `"auto"`) |
-| `ssh_port` | `22` | Puerto SSH del VPS |
-| `ssh_user` | `"root"` | Usuario SSH |
+| `vps_host` / `ssh_host` | _(obligatorio)_ | IP/dominio del VPS puente (o `"auto"` usando estado cloud local) |
+| `vps_port` / `ssh_port` | `22` | Puerto SSH del VPS |
+| `vps_user` / `ssh_user` | `"root"` | Usuario SSH en el VPS |
 | `identity_file` | `None` | Llave privada (o `ssh-agent` si se omite) |
 | `control_port` | `9010` | Puerto remoto donde el agente registró su `-R` |
 | `token_env` | `"TETHER_AGENT_TOKEN"` | Variable/keyring con el token del agente remoto |
 | `known_hosts_file` | `"~/.ssh/known_hosts"` | Archivo `known_hosts` |
+
+Si se omite `--endpoint` en `tetherctl remote`, se usa automáticamente `remote_agent` del perfil (o el único endpoint si solo hay uno).
 
 ### Nuevos campos en `[profiles.<nombre>]` (v0.3.0)
 
@@ -181,8 +196,10 @@ Todas las secciones usan `#[serde(deny_unknown_fields)]`: nunca se aceptan contr
 | --- | --- | --- |
 | `identity_file` | `None` | Opcional: si se omite autentica vía `SSH_AUTH_SOCK` (Linux) o OpenSSH pipe/Pageant (Windows) |
 | `tunnel_ports` | `[]` | Lista ordenada de puertos SSH de respaldo (ej. `[8080, 443, 80, 8443, 2222]`); reemplaza a `tunnel_port` |
-| `remote_agent` | `None` | Nombre lógico de `[remote_endpoints.<nombre>]` asociado al perfil |
+| `remote_agent` | `None` | Nombre lógico de `[endpoints.<nombre>]` (o `[remote_endpoints.<nombre>]`) asociado al perfil |
 | `max_cost_usd` | `None` | Tope duro de costo en USD; el watchdog detiene túneles y destruye la instancia al alcanzarlo |
+| `keepalive_jitter_secs` | `0` | Variación ± en segundos sobre `ServerAliveInterval=15s` (ej. `3` → `12..=18s`) para evitar patrones rígidos de keepalive |
+| `proxy_command` | `None` | **Uso exclusivo para entornos con proxy obligatorio** (por ejemplo HTTP CONNECT: `"nc -X connect -x proxy:8080 %h %p"`). Sustituye tokens `%h`/`%p` en `russh` y pasa `-o ProxyCommand=...` en `openssh` |
 
 ### Variables de entorno
 
@@ -193,6 +210,8 @@ Todas las secciones usan `#[serde(deny_unknown_fields)]`: nunca se aceptan contr
 | `TETHER_LOG` | Nivel de log (`error`, `warn`, `info`, `debug`, `trace`) | `info` |
 | `TETHER_VULTR_API_KEY` | API key Vultr v2 (o keyring `"tetherctl"`) | _(obligatoria para `cloud`)_ |
 | `TETHER_AGENT_TOKEN` | Token compartido para `agent` y `remote` (o keyring `"tetherctl"`) | _(obligatorio para `agent`/`remote`)_ |
+| `TETHER_OWNER` | Opcional: añade tag `owner:<valor>` al crear instancias cloud | _(ninguno)_ |
+| `TETHER_PURPOSE` | Opcional: añade tag `purpose:<valor>` al crear instancias cloud | _(ninguno)_ |
 | `TETHER_DUCKDNS_TOKEN` | Token para actualización DuckDNS (`cloud update-dns`) | _(opcional)_ |
 | `TETHER_STATE_DIR` | Directorio alternativo para estado y logs | Datos locales del SO |
 
@@ -219,12 +238,25 @@ Ejecutar `tetherctl` sin argumentos abre la TUI completa:
 | `c` / `d` | Crear-Recrear / Destruir cloud (**doble confirmación** en endpoints remotos) |
 | `P` | **Botón de pánico**: detiene todos los túneles y destruye todas las instancias efímeras |
 | `R` | **Visor de reporte**: abre el Markdown actual con scroll y copia al portapapeles (`y`/`c`) |
+| `n` | **Nuevo perfil (wizard)**: asistente modal validado para crear un perfil y guardar `tether.toml` |
 | `e` | **Editor de perfil** (`ratatui-textarea`): edita y valida campos guardando `tether.toml` |
 | `Enter` / `r` / `l` / `/` / `?` / `q` | Detalle / Refrescar / Nivel logs / Buscar / Ayuda / Salir (confirma si hay túneles activos) |
 
 ---
 
-## Comandos `attach`, `doctor`, `cloud` y DuckDNS tras `recreate`
+## Comandos `init`, `clean`, `attach`, `doctor`, `cloud` y DuckDNS tras `recreate`
+
+### `init` (asistente de configuración) y `clean` (limpieza local)
+```bash
+# Asistente guiado que valida y genera tether.toml (también accesible en TUI con tecla 'n')
+tetherctl init --out tether.toml
+
+# Elimina state/<perfil>.json, state/cloud-<perfil>.json y logs rotados (NUNCA toca instancias cloud)
+tetherctl clean --profile lab-http --yes
+
+# Elimina todos los estados y logs locales tras confirmación (o --yes)
+tetherctl clean --all --yes
+```
 
 ### `attach` (para perfiles `-L` sobre un salto remoto)
 Antes de abrir el forward local `-L`, verifica mediante `direct-tcpip` que `<vps>:<remote_bind>` esté escuchando:
@@ -247,6 +279,8 @@ tetherctl doctor --profile lab-http --json
 - **Restricción en `/root/.ssh/authorized_keys`:** `cloud create` genera `cloud-init` abriendo todos los puertos de `tunnel_ports` en `sshd` y `ufw`, y antepone a la clave pública:
   `restrict,port-forwarding,permitlisten="127.0.0.1:<p>"` (repitiendo `permitlisten` por cada puerto configurado).
 - **Fallback de puertos (`tunnel_ports`):** al conectar o crear, se prueban en orden y se guarda el primero alcanzable en `active_tunnel_port`.
+- **Etiquetado cloud (`tags`):** además del `label` (`<label_prefix>-<perfil>`), `cloud create` envía tags `["owner:<TETHER_OWNER>", "profile:<perfil>", "purpose:<TETHER_PURPOSE>"]` (incluyendo `owner` y `purpose` cuando sus variables están definidas) y los muestra en `cloud status` (`TAGS`).
+- **Resiliencia con jitter:** la reconexión automática aplica backoff exponencial (`3, 5, 10, 20, 30s`) con aleatoriedad **±20%**, y `keepalive_jitter_secs` permite variar `ServerAliveInterval` alrededor de `15s`.
 - **Tope duro de costo (`max_cost_usd`):** si el costo estimado alcanza `max_cost_usd`, `cloud watchdog` detiene los túneles, destruye la instancia y registra el evento en `state/<perfil>.json` para auditoría.
 - **Limpieza de huérfanas (`cloud reap`):**
   ```bash
@@ -272,7 +306,7 @@ tetherctl doctor --profile lab-http --json
   sudo tetherctl --config /etc/tetherctl/tether.toml install-service --profile lab-ethernet --system
   sudo tetherctl --config /etc/tetherctl/tether.toml install-service --agent --system
   ```
-  Ambas unidades `systemd` incluyen `After=network-online.target`, `Wants=network-online.target`, `Restart=always`, `RestartSec=5` y logs rotativos (`5 MiB × 3`).
+  Ambas unidades `systemd` incluyen `After=network-online.target`, `Wants=network-online.target`, `Restart=always`, `RestartSec=5`, logs rotativos (`5 MiB × 3`) y (para perfiles/agentes con host concreto distinto de `"auto"`) `ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do nc -z <ssh_host> <ssh_port> && exit 0; sleep 2; done; exit 1'` antes de lanzar el túnel.
 
 ---
 
@@ -307,7 +341,7 @@ tetherctl doctor --profile lab-http --json
 ```text
 tether-ctl/
 ├── .github/workflows/release.yml   # CI (Ubuntu/Windows) y publicación de releases estáticos
-├── tether.toml.example             # Plantilla v0.3.0 ([cloud], [agent], [remote_endpoints], [profiles])
+├── tether.toml.example             # Plantilla v0.3.0 ([cloud], [agent], [endpoints], [profiles])
 ├── LICENSE                         # MIT
 ├── Cargo.toml                      # Crate binario tetherctl v0.3.0 (edición 2024)
 ├── README.md                       # Manual técnico completo

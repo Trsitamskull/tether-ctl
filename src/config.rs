@@ -14,6 +14,8 @@ pub struct Config {
     #[serde(default)]
     pub agent: Option<AgentConfig>,
     #[serde(default)]
+    pub endpoints: BTreeMap<String, EndpointConfig>,
+    #[serde(default)]
     pub remote_endpoints: BTreeMap<String, RemoteEndpointConfig>,
     #[serde(default)]
     pub profiles: BTreeMap<String, ProfileConfig>,
@@ -194,6 +196,51 @@ impl AgentConfig {
             .filter(|s| !s.is_empty())
             .unwrap_or("local-agent")
             .to_string()
+    }
+}
+
+/// Endpoint control target definition (`[endpoints.<name>]`, preferred in v0.3.0+).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointConfig {
+    pub vps_host: String,
+    #[serde(default = "default_ssh_port")]
+    pub vps_port: u16,
+    #[serde(default = "default_agent_ssh_user")]
+    pub vps_user: String,
+    #[serde(default)]
+    pub identity_file: Option<String>,
+    #[serde(default = "default_control_port")]
+    pub control_port: u16,
+    #[serde(default = "default_agent_token_env")]
+    pub token_env: String,
+    #[serde(default)]
+    pub known_hosts_file: Option<String>,
+}
+
+impl EndpointConfig {
+    pub fn validate(&self, name: &str) -> Result<()> {
+        if self.vps_host.trim().is_empty() {
+            bail!("[endpoints.{name}].vps_host no puede estar vacío");
+        }
+        if self.vps_port == 0 {
+            bail!("[endpoints.{name}].vps_port debe ser >= 1");
+        }
+        if self.vps_user.trim().is_empty() {
+            bail!("[endpoints.{name}].vps_user no puede estar vacío");
+        }
+        if self.control_port == 0 {
+            bail!("[endpoints.{name}].control_port debe ser >= 1");
+        }
+        if self.token_env.trim().is_empty() {
+            bail!("[endpoints.{name}].token_env no puede estar vacío");
+        }
+        if let Some(id) = &self.identity_file
+            && id.trim().is_empty()
+        {
+            bail!("[endpoints.{name}].identity_file no puede estar vacío");
+        }
+        Ok(())
     }
 }
 
@@ -384,6 +431,12 @@ pub struct ProfileConfig {
     /// Hard cost cap in USD for ephemeral cloud instances (`None` = disabled).
     #[serde(default)]
     pub max_cost_usd: Option<f64>,
+    /// Optional keepalive jitter in seconds around 15s (e.g. 3 -> 12..=18s).
+    #[serde(default)]
+    pub keepalive_jitter_secs: u64,
+    /// Optional SSH ProxyCommand (e.g. HTTP CONNECT wrapper for mandatory-proxy environments).
+    #[serde(default)]
+    pub proxy_command: Option<String>,
 }
 
 fn default_ssh_port() -> u16 {
@@ -419,6 +472,9 @@ impl Config {
         }
         if let Some(agent) = &self.agent {
             agent.validate()?;
+        }
+        for (name, ep) in &self.endpoints {
+            ep.validate(name)?;
         }
         for (name, ep) in &self.remote_endpoints {
             ep.validate(name)?;
@@ -545,6 +601,11 @@ impl ProfileConfig {
             && cost <= 0.0
         {
             bail!("Perfil '{name}': max_cost_usd debe ser > 0");
+        }
+        if let Some(pc) = &self.proxy_command
+            && pc.trim().is_empty()
+        {
+            bail!("Perfil '{name}': proxy_command no puede ser una cadena vacía");
         }
         if let Some(url) = &self.health_url {
             let trimmed = url.trim();
@@ -726,10 +787,18 @@ profiles = ["lab-http"]
 allow_remote_destroy = false
 name = "endpoint-c"
 
-[remote_endpoints.endpoint-c]
+[remote_endpoints.legacy-c]
 ssh_host = "203.0.113.10"
 ssh_port = 22
 ssh_user = "root"
+identity_file = "~/.ssh/id_ed25519"
+control_port = 9010
+token_env = "TETHER_AGENT_TOKEN"
+
+[endpoints.endpoint-c]
+vps_host = "203.0.113.10"
+vps_port = 8080
+vps_user = "root"
 identity_file = "~/.ssh/id_ed25519"
 control_port = 9010
 token_env = "TETHER_AGENT_TOKEN"
@@ -746,6 +815,8 @@ remote_bind = "127.0.0.1:9000"
 health_url = "http://127.0.0.1:8080/login.php"
 check_interval_secs = 20
 max_failures = 3
+keepalive_jitter_secs = 3
+proxy_command = "nc -X connect -x 127.0.0.1:3128 %h %p"
 cloud_ttl_hours = 48
 auto_destroy_on_stop = false
 label_prefix = "tether"
@@ -771,7 +842,10 @@ remote_bind = "127.0.0.1:18000"
         assert_eq!(p1.effective_tunnel_ports(), vec![8080, 443, 80, 8443, 2222]);
         assert_eq!(p1.effective_tunnel_port(), 8080);
         assert_eq!(p1.max_cost_usd, Some(2.0));
+        assert_eq!(p1.keepalive_jitter_secs, 3);
+        assert!(p1.proxy_command.is_some());
         assert_eq!(p1.remote_agent.as_deref(), Some("endpoint-c"));
+        assert!(cfg.endpoints.contains_key("endpoint-c"));
 
         let (_, p2) = cfg.get_profile(Some("agent-only")).unwrap();
         assert!(p2.expanded_identity_file().unwrap().is_none());

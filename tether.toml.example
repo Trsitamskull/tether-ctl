@@ -24,16 +24,16 @@ profiles = ["lab-http", "lab-ethernet"]
 allow_remote_destroy = false
 name = "endpoint-c"
 
-# Endpoints remotos accesibles desde Fedora/externo vía `tetherctl remote` o TUI
-[remote_endpoints.endpoint-c]
-ssh_host = "203.0.113.10"
-ssh_port = 22
-ssh_user = "root"
+# Registro de endpoints remotos accesibles desde Fedora/externo vía `tetherctl remote --endpoint <nombre> ...`
+[endpoints.endpoint-c]
+vps_host = "203.0.113.10"
+vps_port = 8080
+vps_user = "root"
 identity_file = "~/.ssh/id_ed25519"
 control_port = 9010
 token_env = "TETHER_AGENT_TOKEN"
 
-# Perfil efímero con fallback de puertos, tope duro de costo y control remoto
+# Perfil efímero con fallback de puertos, jitter en keepalive, tope duro de costo y control remoto
 [profiles.lab-http]
 mode = "local"
 ssh_host = "auto"
@@ -46,6 +46,9 @@ remote_bind = "127.0.0.1:9000"
 health_url = "http://127.0.0.1:8080/login.php"
 check_interval_secs = 20
 max_failures = 3
+keepalive_jitter_secs = 3
+# Solo para entornos con proxy HTTP CONNECT obligatorio:
+# proxy_command = "nc -X connect -x proxy.corp:3128 %h %p"
 cloud_ttl_hours = 48
 max_cost_usd = 2.00
 auto_destroy_on_stop = false
@@ -65,6 +68,7 @@ remote_bind = "127.0.0.1:9000"
 health_url = "http://127.0.0.1:8080/login.php"
 check_interval_secs = 20
 max_failures = 3
+keepalive_jitter_secs = 3
 cloud_ttl_hours = 0
 auto_destroy_on_stop = false
 label_prefix = "tether"

@@ -329,7 +329,9 @@ pub async fn handle_rpc_connection(stream: TcpStream, ctx: AgentContext) -> Resu
         let req = match decode_request(&line) {
             Ok(r) => r,
             Err(err_resp) => {
-                write_half.write_all(&encode_frame(&err_resp)?).await?;
+                write_half
+                    .write_all(&encode_frame(err_resp.as_ref())?)
+                    .await?;
                 if !authenticated {
                     return Ok(());
                 }
@@ -360,7 +362,9 @@ pub async fn handle_rpc_connection(stream: TcpStream, ctx: AgentContext) -> Resu
                     )
                 }
                 Err(err_resp) => {
-                    write_half.write_all(&encode_frame(&err_resp)?).await?;
+                    write_half
+                        .write_all(&encode_frame(err_resp.as_ref())?)
+                        .await?;
                     return Ok(());
                 }
             };
@@ -373,30 +377,33 @@ pub async fn handle_rpc_connection(stream: TcpStream, ctx: AgentContext) -> Resu
     }
 }
 
-fn verify_hello(req: &RpcRequest, expected_token: &str) -> std::result::Result<(), RpcResponse> {
+fn verify_hello(
+    req: &RpcRequest,
+    expected_token: &str,
+) -> std::result::Result<(), Box<RpcResponse>> {
     let params: HelloParams = serde_json::from_value(req.params.clone()).map_err(|e| {
-        RpcResponse::err(
+        Box::new(RpcResponse::err(
             req.id.clone(),
             ERR_INVALID_PARAMS,
             format!("Parámetros inválidos en hello: {e}"),
-        )
+        ))
     })?;
     if params.protocol_version != PROTOCOL_VERSION {
-        return Err(RpcResponse::err(
+        return Err(Box::new(RpcResponse::err(
             req.id.clone(),
             ERR_INVALID_PARAMS,
             format!(
                 "Versión de protocolo '{}' no soportada (se esperaba '{}')",
                 params.protocol_version, PROTOCOL_VERSION
             ),
-        ));
+        )));
     }
     if !constant_time_token_eq(expected_token, &params.token) {
-        return Err(RpcResponse::err(
+        return Err(Box::new(RpcResponse::err(
             req.id.clone(),
             ERR_UNAUTHORIZED,
             "Token de autenticación inválido",
-        ));
+        )));
     }
     Ok(())
 }
@@ -730,6 +737,7 @@ mod tests {
                 allow_remote_destroy,
                 name: Some("endpoint-test".to_string()),
             }),
+            endpoints: Default::default(),
             remote_endpoints: Default::default(),
             profiles: Default::default(),
         };
@@ -759,6 +767,8 @@ mod tests {
                 duckdns_domain: None,
                 remote_agent: None,
                 max_cost_usd: None,
+                keepalive_jitter_secs: 0,
+                proxy_command: None,
             },
         );
         let agent_cfg = cfg.agent.clone().unwrap();

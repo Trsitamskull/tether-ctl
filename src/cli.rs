@@ -28,6 +28,28 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Wizard interactivo guiado para generar un archivo tether.toml validado
+    Init {
+        /// Ruta del archivo de configuración a crear
+        #[arg(long, default_value = "tether.toml")]
+        out: PathBuf,
+    },
+
+    /// Limpia archivos locales de estado y logs antiguos (no toca instancias cloud)
+    Clean {
+        /// Nombre del perfil a limpiar en state/
+        #[arg(short, long, env = "TETHER_PROFILE")]
+        profile: Option<String>,
+
+        /// Limpia todo el directorio local de estado y logs
+        #[arg(long)]
+        all: bool,
+
+        /// Confirmación no interactiva
+        #[arg(long)]
+        yes: bool,
+    },
+
     /// Abre la interfaz TUI interactiva a pantalla completa
     Tui {
         /// Filtrar por un único perfil
@@ -77,6 +99,14 @@ pub enum Commands {
 
     /// Controla un endpoint remoto a través del canal SSH del VPS
     Remote {
+        /// Endpoint configurado en [endpoints.<nombre>] (por defecto usa profile.remote_agent)
+        #[arg(short, long)]
+        endpoint: Option<String>,
+
+        /// Perfil objetivo en el endpoint remoto
+        #[arg(short, long, env = "TETHER_PROFILE")]
+        profile: Option<String>,
+
         #[command(subcommand)]
         action: RemoteCommands,
     },
