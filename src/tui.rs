@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::Utc;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -17,8 +20,8 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Cell, Clear, Gauge, List, ListItem, ListState, Paragraph, Row, Sparkline,
-    Table, Wrap,
+    Block, BorderType, Borders, Cell, Clear, Gauge, List, ListItem, ListState, Paragraph, Row,
+    Sparkline, Table, Wrap,
 };
 use ratatui_textarea::TextArea;
 use serde_json::Value;
@@ -29,23 +32,25 @@ use tui_popup::Popup;
 use crate::agent::{AgentRuntimeState, AgentStateStore};
 use crate::cloud::{
     BILLING_WARNING, CloudInstanceState, CloudStateStore, build_vultr_provider,
-    cloud_create_with_provider, cloud_destroy_with_provider, cloud_recreate_with_provider,
+    cloud_create_with_provider, cloud_destroy_with_provider, cloud_reap_with_provider,
+    cloud_recreate_with_provider, cloud_update_dns, session_start,
 };
 use crate::config::{Config, ProfileConfig, SshBackend, TunnelMode};
 use crate::health::{check_health, sanitize_text};
 use crate::remote::{call_remote_rpc, list_configured_endpoints, resolve_remote_target};
-use crate::report::{build_report, render_markdown};
+use crate::report::{build_report, render_markdown, write_reports};
 use crate::supervisor::{
-    ProfileRuntimeState, StateStore, TunnelState, format_duration, load_or_default_state,
-    read_recent_log_lines, spawn_detached_supervisor, stop_profile_tunnel,
+    CheckStatus, ProfileRuntimeState, StateStore, TunnelState, clean_local_state, format_duration,
+    load_or_default_state, read_recent_log_lines, run_doctor, spawn_detached_supervisor,
+    stop_profile_tunnel,
 };
 
 struct TerminalGuard;
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
     }
 }
 
@@ -155,8 +160,24 @@ enum ModalKind {
     },
     ReportViewer {
         title: String,
+        profile_name: Option<String>,
         lines: Vec<String>,
         scroll: usize,
+    },
+    DoctorResult {
+        title: String,
+        lines: Vec<(String, Color)>,
+        scroll: usize,
+    },
+    CommandPalette {
+        query: String,
+        selected: usize,
+    },
+    ConfirmClean {
+        profile: String,
+    },
+    ConfirmReap {
+        prefix: String,
     },
     ProfileEditor {
         profile_name: String,
@@ -182,6 +203,15 @@ enum ModalKind {
 enum TuiEvent {
     Progress(String),
     RemotePolled(BTreeMap<String, RemoteEndpointStatus>),
+    ShowDoctor {
+        title: String,
+        lines: Vec<(String, Color)>,
+    },
+    ShowViewer {
+        title: String,
+        profile_name: Option<String>,
+        lines: Vec<String>,
+    },
     OpFinished {
         ok_msg: Option<String>,
         err_msg: Option<String>,
@@ -216,9 +246,135 @@ struct AppState {
     file_logs: Vec<String>,
     logs_cleared_at: usize,
     busy_label: Option<String>,
+    toast: Option<(String, Color, Instant)>,
     throbber_state: ThrobberState,
     modal: Option<ModalKind>,
     tx: mpsc::UnboundedSender<TuiEvent>,
+}
+
+struct PaletteCmd {
+    id: &'static str,
+    label: &'static str,
+    shortcut: &'static str,
+    desc: &'static str,
+}
+
+const PALETTE_COMMANDS: &[PaletteCmd] = &[
+    PaletteCmd {
+        id: "start",
+        label: "Iniciar túnel",
+        shortcut: "s",
+        desc: "Arranca el túnel seleccionado (local o remoto)",
+    },
+    PaletteCmd {
+        id: "stop",
+        label: "Detener túnel",
+        shortcut: "x",
+        desc: "Detiene el túnel seleccionado (local o remoto)",
+    },
+    PaletteCmd {
+        id: "session-start",
+        label: "Sesión completa",
+        shortcut: "S",
+        desc: "Crea instancia si falta + inicia túnel + health check",
+    },
+    PaletteCmd {
+        id: "health",
+        label: "Health check",
+        shortcut: "h",
+        desc: "Sonda HTTP/TCP local o remota sin exponer secretos",
+    },
+    PaletteCmd {
+        id: "doctor",
+        label: "Diagnóstico preflight",
+        shortcut: "D",
+        desc: "Verifica config, llaves SSH, known_hosts, TCP y cloud",
+    },
+    PaletteCmd {
+        id: "cloud-create",
+        label: "Crear / Recrear cloud",
+        shortcut: "c",
+        desc: "Aprovisiona o recrea la instancia Vultr del perfil",
+    },
+    PaletteCmd {
+        id: "cloud-destroy",
+        label: "Destruir cloud",
+        shortcut: "d",
+        desc: "Destruye instancia (local o remoto) y detiene cobro",
+    },
+    PaletteCmd {
+        id: "cloud-reap",
+        label: "Limpiar huérfanas cloud",
+        shortcut: "-",
+        desc: "Destruye instancias Vultr con el prefijo sin estado local",
+    },
+    PaletteCmd {
+        id: "cloud-dns",
+        label: "Actualizar DuckDNS",
+        shortcut: "u",
+        desc: "Actualiza el dominio DuckDNS con la IP actual del perfil",
+    },
+    PaletteCmd {
+        id: "remote-logs",
+        label: "Ver logs remotos",
+        shortcut: "L",
+        desc: "Trae últimas 80 líneas del agente remoto seleccionado",
+    },
+    PaletteCmd {
+        id: "report",
+        label: "Visor / Exportar reporte",
+        shortcut: "R",
+        desc: "Abre reporte Markdown; 'y' copia y 'w' guarda MD+JSON",
+    },
+    PaletteCmd {
+        id: "new-profile",
+        label: "Nuevo perfil (wizard)",
+        shortcut: "n",
+        desc: "Asistente validado para crear un perfil en tether.toml",
+    },
+    PaletteCmd {
+        id: "edit-profile",
+        label: "Editar perfil actual",
+        shortcut: "e",
+        desc: "Edita los parámetros del perfil seleccionado y guarda",
+    },
+    PaletteCmd {
+        id: "clean",
+        label: "Limpiar estado/logs locales",
+        shortcut: "-",
+        desc: "Borra JSON de estado y logs rotados del perfil (sin tocar cloud)",
+    },
+    PaletteCmd {
+        id: "panic",
+        label: "Botón de pánico",
+        shortcut: "P",
+        desc: "Detiene todos los túneles y destruye instancias efímeras",
+    },
+    PaletteCmd {
+        id: "refresh",
+        label: "Refrescar estado",
+        shortcut: "r",
+        desc: "Actualiza métricas locales y sondea endpoints remotos",
+    },
+    PaletteCmd {
+        id: "help",
+        label: "Ayuda y atajos",
+        shortcut: "?",
+        desc: "Muestra la guía rápida de teclado y ratón",
+    },
+];
+
+fn filter_palette_commands(query: &str) -> Vec<&'static PaletteCmd> {
+    let q = query.trim().to_ascii_lowercase();
+    PALETTE_COMMANDS
+        .iter()
+        .filter(|cmd| {
+            q.is_empty()
+                || cmd.id.to_ascii_lowercase().contains(&q)
+                || cmd.label.to_ascii_lowercase().contains(&q)
+                || cmd.desc.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
 }
 
 impl AppState {
@@ -252,12 +408,16 @@ impl AppState {
 
         self.agent_state = AgentStateStore::default_store().load_state();
 
-        let ep_len = 1 + self.cfg.remote_endpoints.len();
+        let ep_len = self.endpoint_entries().len();
         if self.endpoint_list_state.selected().is_none_or(|i| i >= ep_len) {
             self.endpoint_list_state.select(Some(0));
         }
 
         self.file_logs = read_recent_log_lines(200);
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>, color: Color) {
+        self.toast = Some((sanitize_text(&msg.into()), color, Instant::now()));
     }
 
     fn selected_profile(&self) -> Option<&ProfileView> {
@@ -345,14 +505,14 @@ pub async fn run_tui(
 ) -> Result<()> {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
         default_hook(info);
     }));
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let _guard = TerminalGuard;
 
     let backend = CrosstermBackend::new(stdout);
@@ -380,12 +540,20 @@ pub async fn run_tui(
         file_logs: Vec::new(),
         logs_cleared_at: 0,
         busy_label: None,
+        toast: None,
         throbber_state: ThrobberState::default(),
         modal: None,
         tx,
     };
     app.refresh_data();
-    app.push_app_log("TUI v0.3.0 iniciada. '?' ayuda | 'e' editar | 'R' reporte | 'P' pánico.");
+    if app.profiles.is_empty() {
+        app.modal = Some(build_new_profile_wizard());
+        app.push_app_log("Sin perfiles previos: completa el asistente para crear tu primer perfil.");
+    } else {
+        app.push_app_log(
+            "TUI v0.3.0 lista. ':' paleta de comandos | '?' ayuda | 'n' nuevo | 'D' doctor.",
+        );
+    }
     spawn_remote_poll(&mut app);
 
     let refresh_interval = Duration::from_secs(app.refresh_secs);
@@ -405,6 +573,27 @@ pub async fn run_tui(
                     app.remote_poll_inflight = false;
                     app.remote_statuses = map;
                 }
+                TuiEvent::ShowDoctor { title, lines } => {
+                    app.busy_label = None;
+                    app.modal = Some(ModalKind::DoctorResult {
+                        title,
+                        lines,
+                        scroll: 0,
+                    });
+                }
+                TuiEvent::ShowViewer {
+                    title,
+                    profile_name,
+                    lines,
+                } => {
+                    app.busy_label = None;
+                    app.modal = Some(ModalKind::ReportViewer {
+                        title,
+                        profile_name,
+                        lines,
+                        scroll: 0,
+                    });
+                }
                 TuiEvent::OpFinished {
                     ok_msg,
                     err_msg,
@@ -412,10 +601,12 @@ pub async fn run_tui(
                 } => {
                     app.busy_label = None;
                     if let Some(msg) = ok_msg {
+                        app.set_toast(msg.clone(), Color::Green);
                         app.push_app_log(msg);
                     }
                     if let Some(err) = err_msg {
                         let clean = sanitize_text(&err);
+                        app.set_toast(clean.clone(), Color::Red);
                         app.push_app_log(format!("ERROR: {clean}"));
                         app.modal = Some(ModalKind::Error {
                             title: "Error en operación".to_string(),
@@ -448,16 +639,102 @@ pub async fn run_tui(
 
         terminal.draw(|frame| draw_ui(frame, &mut app))?;
 
-        if event::poll(Duration::from_millis(80))?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-            && handle_key(&mut app, key)
-        {
-            break;
+        if event::poll(Duration::from_millis(80))? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    if handle_key(&mut app, key) {
+                        break;
+                    }
+                }
+                Event::Mouse(mouse) => handle_mouse(&mut app, mouse),
+                _ => {}
+            }
         }
     }
 
     Ok(())
+}
+
+fn handle_mouse(app: &mut AppState, mouse: MouseEvent) {
+    let up = match mouse.kind {
+        MouseEventKind::ScrollUp => true,
+        MouseEventKind::ScrollDown => false,
+        _ => return,
+    };
+
+    match &mut app.modal {
+        Some(ModalKind::ReportViewer { lines, scroll, .. }) => {
+            if up {
+                *scroll = scroll.saturating_sub(2);
+            } else {
+                *scroll = scroll.saturating_add(2).min(lines.len().saturating_sub(1));
+            }
+            return;
+        }
+        Some(ModalKind::DoctorResult { lines, scroll, .. }) => {
+            if up {
+                *scroll = scroll.saturating_sub(1);
+            } else {
+                *scroll = scroll.saturating_add(1).min(lines.len().saturating_sub(1));
+            }
+            return;
+        }
+        Some(ModalKind::CommandPalette {
+            query, selected, ..
+        }) => {
+            let count = filter_palette_commands(query).len();
+            if count > 0 {
+                *selected = if up {
+                    if *selected == 0 { count - 1 } else { *selected - 1 }
+                } else if *selected + 1 < count {
+                    *selected + 1
+                } else {
+                    0
+                };
+            }
+            return;
+        }
+        Some(_) => return,
+        None => {}
+    }
+
+    match app.focus {
+        FocusPanel::Logs => {
+            if up {
+                app.log_scroll = app.log_scroll.saturating_add(3);
+            } else {
+                app.log_scroll = app.log_scroll.saturating_sub(3);
+            }
+        }
+        FocusPanel::Endpoints => {
+            let len = app.endpoint_entries().len();
+            if len > 0 {
+                let cur = app.endpoint_list_state.selected().unwrap_or(0);
+                let next = if up {
+                    if cur == 0 { len - 1 } else { cur - 1 }
+                } else if cur + 1 < len {
+                    cur + 1
+                } else {
+                    0
+                };
+                app.endpoint_list_state.select(Some(next));
+            }
+        }
+        _ => {
+            let len = app.profiles.len();
+            if len > 0 {
+                let cur = app.list_state.selected().unwrap_or(0);
+                let next = if up {
+                    if cur == 0 { len - 1 } else { cur - 1 }
+                } else if cur + 1 < len {
+                    cur + 1
+                } else {
+                    0
+                };
+                app.list_state.select(Some(next));
+            }
+        }
+    }
 }
 
 /// Returns `true` when the application should quit.
@@ -644,24 +921,40 @@ fn handle_key(app: &mut AppState, key: KeyEvent) -> bool {
                 ephemeral_clouds,
             });
         }
-        KeyCode::Char('R') => {
-            if let Some(view) = app.selected_profile() {
-                let rep = build_report(
-                    &view.name,
-                    &view.config,
-                    &view.runtime,
-                    view.cloud.as_ref(),
-                    None,
-                    None,
-                );
-                let md = render_markdown(&rep);
-                let lines: Vec<String> = md.lines().map(ToString::to_string).collect();
-                app.modal = Some(ModalKind::ReportViewer {
-                    title: format!(" Reporte Markdown: {} ", view.name),
-                    lines,
-                    scroll: 0,
-                });
+        KeyCode::Char('R') => open_report_viewer_for_selected(app),
+        KeyCode::Char('D') => {
+            if let Some(name) = app.selected_profile_name().map(str::to_string) {
+                spawn_doctor_task(app, name);
             }
+        }
+        KeyCode::Char('S') => {
+            if let Some(name) = app.selected_profile_name().map(str::to_string) {
+                spawn_session_start_task(app, name);
+            }
+        }
+        KeyCode::Char('u') => {
+            if let Some(name) = app.selected_profile_name().map(str::to_string) {
+                spawn_update_dns_task(app, name);
+            }
+        }
+        KeyCode::Char('L') => match app.selected_endpoint() {
+            EndpointSelection::Remote(ep) => spawn_remote_logs_viewer(app, ep),
+            EndpointSelection::Local => {
+                app.focus = FocusPanel::Logs;
+                app.log_scroll = 0;
+            }
+        },
+        KeyCode::Char(':') => {
+            app.modal = Some(ModalKind::CommandPalette {
+                query: String::new(),
+                selected: 0,
+            });
+        }
+        KeyCode::Char('p') if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.modal = Some(ModalKind::CommandPalette {
+                query: String::new(),
+                selected: 0,
+            });
         }
         KeyCode::Char('e') => {
             if let Some(view) = app.selected_profile() {
@@ -766,6 +1059,7 @@ fn handle_modal_key(app: &mut AppState, key: KeyEvent) -> bool {
         },
         ModalKind::ReportViewer {
             title,
+            profile_name,
             lines,
             mut scroll,
         } => match code {
@@ -774,6 +1068,7 @@ fn handle_modal_key(app: &mut AppState, key: KeyEvent) -> bool {
                 scroll = scroll.saturating_add(1).min(lines.len().saturating_sub(1));
                 app.modal = Some(ModalKind::ReportViewer {
                     title,
+                    profile_name,
                     lines,
                     scroll,
                 });
@@ -782,6 +1077,7 @@ fn handle_modal_key(app: &mut AppState, key: KeyEvent) -> bool {
                 scroll = scroll.saturating_sub(1);
                 app.modal = Some(ModalKind::ReportViewer {
                     title,
+                    profile_name,
                     lines,
                     scroll,
                 });
@@ -789,13 +1085,56 @@ fn handle_modal_key(app: &mut AppState, key: KeyEvent) -> bool {
             KeyCode::Char('c') | KeyCode::Char('y') => {
                 let text = lines.join("\n");
                 let copied = copy_to_clipboard(&text);
-                app.push_app_log(if copied {
-                    "Reporte Markdown copiado al portapapeles."
+                let msg = if copied {
+                    "Contenido copiado al portapapeles."
                 } else {
                     "No se encontró utilidad de portapapeles (wl-copy/xclip/xsel/clip)."
-                });
+                };
+                app.set_toast(msg, if copied { Color::Green } else { Color::Yellow });
+                app.push_app_log(msg);
                 app.modal = Some(ModalKind::ReportViewer {
                     title,
+                    profile_name,
+                    lines,
+                    scroll,
+                });
+            }
+            KeyCode::Char('w') => {
+                if let Some(pname) = profile_name.as_deref()
+                    && let Some(view) = app.profiles.iter().find(|v| v.name == pname)
+                {
+                    let rep = build_report(
+                        &view.name,
+                        &view.config,
+                        &view.runtime,
+                        view.cloud.as_ref(),
+                        None,
+                        None,
+                    );
+                    let md_path = PathBuf::from(format!("report-{pname}.md"));
+                    let json_path = PathBuf::from(format!("report-{pname}.json"));
+                    match write_reports(&rep, Some(&md_path), Some(&json_path)) {
+                        Ok(()) => {
+                            let msg = format!(
+                                "Reporte guardado: {} y {}",
+                                md_path.display(),
+                                json_path.display()
+                            );
+                            app.set_toast(msg.clone(), Color::Green);
+                            app.push_app_log(msg);
+                        }
+                        Err(e) => {
+                            let msg = format!("Error guardando reporte: {e}");
+                            app.set_toast(msg.clone(), Color::Red);
+                            app.push_app_log(msg);
+                        }
+                    }
+                } else {
+                    app.set_toast("Solo disponible para reportes de perfil.", Color::Yellow);
+                }
+                app.modal = Some(ModalKind::ReportViewer {
+                    title,
+                    profile_name,
                     lines,
                     scroll,
                 });
@@ -803,10 +1142,110 @@ fn handle_modal_key(app: &mut AppState, key: KeyEvent) -> bool {
             _ => {
                 app.modal = Some(ModalKind::ReportViewer {
                     title,
+                    profile_name,
                     lines,
                     scroll,
                 });
             }
+        },
+        ModalKind::DoctorResult {
+            title,
+            lines,
+            mut scroll,
+        } => match code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {}
+            KeyCode::Down | KeyCode::Char('j') => {
+                scroll = scroll.saturating_add(1).min(lines.len().saturating_sub(1));
+                app.modal = Some(ModalKind::DoctorResult {
+                    title,
+                    lines,
+                    scroll,
+                });
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                scroll = scroll.saturating_sub(1);
+                app.modal = Some(ModalKind::DoctorResult {
+                    title,
+                    lines,
+                    scroll,
+                });
+            }
+            _ => {
+                app.modal = Some(ModalKind::DoctorResult {
+                    title,
+                    lines,
+                    scroll,
+                });
+            }
+        },
+        ModalKind::CommandPalette {
+            mut query,
+            mut selected,
+        } => match code {
+            KeyCode::Esc => {}
+            KeyCode::Down => {
+                let len = filter_palette_commands(&query).len();
+                if len > 0 {
+                    selected = (selected + 1) % len;
+                }
+                app.modal = Some(ModalKind::CommandPalette { query, selected });
+            }
+            KeyCode::Up => {
+                let len = filter_palette_commands(&query).len();
+                if len > 0 {
+                    selected = if selected == 0 { len - 1 } else { selected - 1 };
+                }
+                app.modal = Some(ModalKind::CommandPalette { query, selected });
+            }
+            KeyCode::Enter => {
+                let filtered = filter_palette_commands(&query);
+                if let Some(cmd) = filtered.get(selected).copied() {
+                    execute_palette_command(app, cmd.id);
+                }
+            }
+            KeyCode::Backspace => {
+                query.pop();
+                selected = 0;
+                app.modal = Some(ModalKind::CommandPalette { query, selected });
+            }
+            KeyCode::Char(ch) => {
+                query.push(ch);
+                selected = 0;
+                app.modal = Some(ModalKind::CommandPalette { query, selected });
+            }
+            _ => {
+                app.modal = Some(ModalKind::CommandPalette { query, selected });
+            }
+        },
+        ModalKind::ConfirmClean { profile } => match code {
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('s') => {
+                match clean_local_state(Some(&profile), false) {
+                    Ok(removed) => {
+                        let msg = format!(
+                            "Limpieza local de '{profile}': {} archivo(s) eliminados (cloud intacto).",
+                            removed.len()
+                        );
+                        app.set_toast(msg.clone(), Color::Green);
+                        app.push_app_log(msg);
+                        app.refresh_data();
+                    }
+                    Err(e) => {
+                        app.modal = Some(ModalKind::Error {
+                            title: "Error limpiando estado".to_string(),
+                            body: sanitize_text(&e.to_string()),
+                        });
+                    }
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => {}
+            _ => app.modal = Some(ModalKind::ConfirmClean { profile }),
+        },
+        ModalKind::ConfirmReap { prefix } => match code {
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('s') => {
+                spawn_reap_task(app, prefix);
+            }
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => {}
+            _ => app.modal = Some(ModalKind::ConfirmReap { prefix }),
         },
         ModalKind::ProfileEditor {
             profile_name,
@@ -1572,6 +2011,364 @@ fn spawn_destroy_task(app: &mut AppState, profile_name: String) {
     });
 }
 
+fn open_report_viewer_for_selected(app: &mut AppState) {
+    if let Some(view) = app.selected_profile() {
+        let rep = build_report(
+            &view.name,
+            &view.config,
+            &view.runtime,
+            view.cloud.as_ref(),
+            None,
+            None,
+        );
+        let md = render_markdown(&rep);
+        let lines: Vec<String> = md.lines().map(ToString::to_string).collect();
+        app.modal = Some(ModalKind::ReportViewer {
+            title: format!(" Reporte Markdown: {} ", view.name),
+            profile_name: Some(view.name.clone()),
+            lines,
+            scroll: 0,
+        });
+    }
+}
+
+fn execute_palette_command(app: &mut AppState, id: &str) {
+    match id {
+        "start" => match app.selected_endpoint() {
+            EndpointSelection::Remote(ep) => {
+                let prof = app.selected_profile_name().map(str::to_string);
+                spawn_remote_op(app, ep, "start", serde_json::json!({"profile": prof}));
+            }
+            EndpointSelection::Local => {
+                if let Some(name) = app.selected_profile_name().map(str::to_string) {
+                    spawn_start_tunnel_task(app, name);
+                }
+            }
+        },
+        "stop" => match app.selected_endpoint() {
+            EndpointSelection::Remote(ep) => {
+                let prof = app.selected_profile_name().map(str::to_string);
+                spawn_remote_op(app, ep, "stop", serde_json::json!({"profile": prof}));
+            }
+            EndpointSelection::Local => {
+                if let Some(name) = app.selected_profile_name().map(str::to_string) {
+                    spawn_stop_tunnel_task(app, name);
+                }
+            }
+        },
+        "session-start" => {
+            if let Some(name) = app.selected_profile_name().map(str::to_string) {
+                spawn_session_start_task(app, name);
+            }
+        }
+        "health" => match app.selected_endpoint() {
+            EndpointSelection::Remote(ep) => {
+                let prof = app.selected_profile_name().map(str::to_string);
+                spawn_remote_op(app, ep, "health", serde_json::json!({"profile": prof}));
+            }
+            EndpointSelection::Local => {
+                if let Some(view) = app.selected_profile() {
+                    spawn_health_task(app, view.name.clone(), view.config.effective_health_url());
+                }
+            }
+        },
+        "doctor" => {
+            if let Some(name) = app.selected_profile_name().map(str::to_string) {
+                spawn_doctor_task(app, name);
+            }
+        }
+        "cloud-create" => {
+            if let Some(view) = app.selected_profile() {
+                if app.cfg.cloud.is_none() {
+                    app.modal = Some(ModalKind::Error {
+                        title: "Cloud no configurado".to_string(),
+                        body: "Agrega [cloud] en tether.toml para crear o recrear instancias."
+                            .to_string(),
+                    });
+                } else {
+                    app.modal = Some(ModalKind::ConfirmCreate {
+                        profile: view.name.clone(),
+                        exists: view.cloud.is_some(),
+                    });
+                }
+            }
+        }
+        "cloud-destroy" => match app.selected_endpoint() {
+            EndpointSelection::Remote(ep) => {
+                let prof = app
+                    .selected_profile_name()
+                    .unwrap_or("lab-http")
+                    .to_string();
+                app.modal = Some(ModalKind::ConfirmDestroy {
+                    profile: prof,
+                    instance_id: None,
+                    remote_endpoint: Some(ep),
+                    step: 1,
+                });
+            }
+            EndpointSelection::Local => {
+                if let Some(view) = app.selected_profile() {
+                    app.modal = Some(ModalKind::ConfirmDestroy {
+                        profile: view.name.clone(),
+                        instance_id: view.cloud.as_ref().map(|c| c.instance_id.clone()),
+                        remote_endpoint: None,
+                        step: 1,
+                    });
+                }
+            }
+        },
+        "cloud-reap" => {
+            if app.cfg.cloud.is_none() {
+                app.modal = Some(ModalKind::Error {
+                    title: "Cloud no configurado".to_string(),
+                    body: "Agrega [cloud] en tether.toml para buscar huérfanas.".to_string(),
+                });
+            } else {
+                let prefix = app
+                    .selected_profile()
+                    .map(|p| p.config.label_prefix.clone())
+                    .unwrap_or_else(|| "tether".to_string());
+                app.modal = Some(ModalKind::ConfirmReap { prefix });
+            }
+        }
+        "cloud-dns" => {
+            if let Some(name) = app.selected_profile_name().map(str::to_string) {
+                spawn_update_dns_task(app, name);
+            }
+        }
+        "remote-logs" => match app.selected_endpoint() {
+            EndpointSelection::Remote(ep) => spawn_remote_logs_viewer(app, ep),
+            EndpointSelection::Local => {
+                app.focus = FocusPanel::Logs;
+                app.log_scroll = 0;
+            }
+        },
+        "report" => open_report_viewer_for_selected(app),
+        "new-profile" => app.modal = Some(build_new_profile_wizard()),
+        "edit-profile" => {
+            if let Some(view) = app.selected_profile() {
+                app.modal = Some(build_editor_modal(&view.name, &view.config));
+            }
+        }
+        "clean" => {
+            if let Some(name) = app.selected_profile_name().map(str::to_string) {
+                app.modal = Some(ModalKind::ConfirmClean { profile: name });
+            }
+        }
+        "panic" => {
+            let active_tunnels = app.active_tunnel_count();
+            let ephemeral_clouds = app
+                .profiles
+                .iter()
+                .filter(|p| p.cloud.is_some() && p.config.is_ephemeral())
+                .count();
+            app.modal = Some(ModalKind::ConfirmPanic {
+                active_tunnels,
+                ephemeral_clouds,
+            });
+        }
+        "refresh" => {
+            app.refresh_data();
+            spawn_remote_poll(app);
+            app.set_toast("Estado refrescado", Color::Cyan);
+        }
+        "help" => app.modal = Some(ModalKind::Help),
+        _ => {}
+    }
+}
+
+fn spawn_doctor_task(app: &mut AppState, profile_name: String) {
+    if app.busy_label.is_some() {
+        return;
+    }
+    app.busy_label = Some(format!("Diagnóstico doctor '{profile_name}'..."));
+    let cfg_path = app.config_path.clone();
+    let cfg = app.cfg.clone();
+    let tx = app.tx.clone();
+    tokio::spawn(async move {
+        let rep = run_doctor(&cfg_path, &cfg, &profile_name).await;
+        let mut lines = Vec::with_capacity(rep.checks.len() + 2);
+        lines.push((
+            format!(
+                "Resultado general: {}",
+                if rep.ok { "OK (sin fallos)" } else { "CON ERRORES" }
+            ),
+            if rep.ok { Color::Green } else { Color::Red },
+        ));
+        lines.push((String::new(), Color::Gray));
+        for chk in rep.checks {
+            let (tag, col) = match chk.status {
+                CheckStatus::Pass => ("PASS", Color::Green),
+                CheckStatus::Warn => ("WARN", Color::Yellow),
+                CheckStatus::Fail => ("FAIL", Color::Red),
+            };
+            lines.push((format!("[{tag}] {:14} {}", chk.name, chk.detail), col));
+        }
+        let _ = tx.send(TuiEvent::ShowDoctor {
+            title: format!(" Doctor preflight: {profile_name} "),
+            lines,
+        });
+    });
+}
+
+fn spawn_session_start_task(app: &mut AppState, profile_name: String) {
+    if app.busy_label.is_some() {
+        return;
+    }
+    app.busy_label = Some(format!("Iniciando sesión '{profile_name}'..."));
+    let cfg_path = app.config_path.clone();
+    let cfg = app.cfg.clone();
+    let tx = app.tx.clone();
+    tokio::spawn(async move {
+        match session_start(&cfg_path, &cfg, &profile_name, false, None).await {
+            Ok(summary) => {
+                let code = summary
+                    .health
+                    .http_status
+                    .map(|c| format!("HTTP {c} ({}ms)", summary.health.latency_ms))
+                    .unwrap_or_else(|| "sin respuesta HTTP".to_string());
+                let _ = tx.send(TuiEvent::OpFinished {
+                    ok_msg: Some(format!(
+                        "Sesión '{profile_name}' lista (PID {}, {code}).",
+                        summary.supervisor_pid
+                    )),
+                    err_msg: None,
+                    refresh: true,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(TuiEvent::OpFinished {
+                    ok_msg: None,
+                    err_msg: Some(format!("{e:#}")),
+                    refresh: true,
+                });
+            }
+        }
+    });
+}
+
+fn spawn_update_dns_task(app: &mut AppState, profile_name: String) {
+    if app.busy_label.is_some() {
+        return;
+    }
+    let Some(cloud_cfg) = app.cfg.cloud.clone() else {
+        app.modal = Some(ModalKind::Error {
+            title: "Cloud no configurado".to_string(),
+            body: "Agrega [cloud] en tether.toml para actualizar DuckDNS.".to_string(),
+        });
+        return;
+    };
+    let Some(profile_cfg) = app.cfg.profiles.get(&profile_name).cloned() else {
+        return;
+    };
+    app.busy_label = Some(format!("Actualizando DuckDNS para '{profile_name}'..."));
+    let tx = app.tx.clone();
+    tokio::spawn(async move {
+        match cloud_update_dns(&cloud_cfg, &profile_name, &profile_cfg).await {
+            Ok(msg) => {
+                let _ = tx.send(TuiEvent::OpFinished {
+                    ok_msg: Some(msg),
+                    err_msg: None,
+                    refresh: true,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(TuiEvent::OpFinished {
+                    ok_msg: None,
+                    err_msg: Some(format!("{e:#}")),
+                    refresh: true,
+                });
+            }
+        }
+    });
+}
+
+fn spawn_reap_task(app: &mut AppState, prefix: String) {
+    if app.busy_label.is_some() {
+        return;
+    }
+    let Some(cloud_cfg) = app.cfg.cloud.clone() else {
+        return;
+    };
+    app.busy_label = Some(format!("Limpiando huérfanas con prefijo '{prefix}'..."));
+    let tx = app.tx.clone();
+    tokio::spawn(async move {
+        let store = CloudStateStore::default_store();
+        let res = match build_vultr_provider(&cloud_cfg) {
+            Ok(provider) => {
+                cloud_reap_with_provider(&provider, &store, Some(&prefix), false).await
+            }
+            Err(e) => Err(e),
+        };
+        match res {
+            Ok(reaped) => {
+                let _ = tx.send(TuiEvent::OpFinished {
+                    ok_msg: Some(format!(
+                        "Reap '{prefix}': {} instancia(s) huérfana(s) destruida(s).",
+                        reaped.len()
+                    )),
+                    err_msg: None,
+                    refresh: true,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(TuiEvent::OpFinished {
+                    ok_msg: None,
+                    err_msg: Some(format!("{e:#}")),
+                    refresh: true,
+                });
+            }
+        }
+    });
+}
+
+fn spawn_remote_logs_viewer(app: &mut AppState, endpoint_name: String) {
+    if app.busy_label.is_some() {
+        return;
+    }
+    let profile_hint = app.selected_profile_name().map(str::to_string);
+    let target = match resolve_remote_target(&app.cfg, Some(&endpoint_name), profile_hint.as_deref()) {
+        Ok(t) => t,
+        Err(e) => {
+            app.modal = Some(ModalKind::Error {
+                title: "Endpoint inválido".to_string(),
+                body: sanitize_text(&e.to_string()),
+            });
+            return;
+        }
+    };
+    app.busy_label = Some(format!("Leyendo logs remotos de '{endpoint_name}'..."));
+    let tx = app.tx.clone();
+    tokio::spawn(async move {
+        match call_remote_rpc(&target, "logs", serde_json::json!({"tail": 80})).await {
+            Ok(res) => {
+                let lines: Vec<String> = res
+                    .get("lines")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| sanitize_text(s))
+                            .collect()
+                    })
+                    .unwrap_or_else(|| vec!["(Sin líneas de log devueltas)".to_string()]);
+                let _ = tx.send(TuiEvent::ShowViewer {
+                    title: format!(" Logs remotos: {endpoint_name} "),
+                    profile_name: None,
+                    lines,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(TuiEvent::OpFinished {
+                    ok_msg: None,
+                    err_msg: Some(format!("{e:#}")),
+                    refresh: false,
+                });
+            }
+        }
+    });
+}
+
 fn draw_ui(frame: &mut ratatui::Frame, app: &mut AppState) {
     let root = Layout::default()
         .direction(Direction::Vertical)
@@ -1617,6 +2414,25 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut AppState) {
     if app.modal.is_some() {
         draw_modal(frame, app);
     }
+}
+
+fn panel_block(title: impl Into<String>, focused: bool) -> Block<'static> {
+    let raw = title.into();
+    let title_span = if focused {
+        Span::styled(
+            format!(" ▶{}", raw.trim_start()),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(raw, Style::default().fg(Color::Gray))
+    };
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(panel_border_style(focused))
+        .title(title_span)
 }
 
 fn panel_border_style(focused: bool) -> Style {
@@ -1681,12 +2497,14 @@ fn draw_top_bar(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
     let bar = Paragraph::new(line).block(
         Block::default()
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::DarkGray)),
     );
     frame.render_widget(bar, cols[0]);
 
     let spinner_block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(if app.busy_label.is_some() {
             Color::Yellow
         } else {
@@ -1707,6 +2525,13 @@ fn draw_top_bar(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
             .throbber_set(CLOCK)
             .use_type(WhichUse::Spin);
         frame.render_stateful_widget(throbber, inner, &mut app.throbber_state);
+    } else if let Some((msg, color, at)) = &app.toast
+        && at.elapsed() < Duration::from_secs(5)
+    {
+        frame.render_widget(
+            Paragraph::new(msg.as_str()).style(Style::default().fg(*color)),
+            inner,
+        );
     } else {
         let ctrl_txt = match &app.agent_state {
             Some(a) if a.connected => "Canal ctrl: OK",
@@ -1760,12 +2585,7 @@ fn draw_profiles_panel(frame: &mut ratatui::Frame, app: &mut AppState, area: Rec
         .collect();
 
     let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(panel_border_style(app.focus == FocusPanel::Profiles))
-                .title(" Perfiles "),
-        )
+        .block(panel_block(" Perfiles ", app.focus == FocusPanel::Profiles))
         .highlight_style(
             Style::default()
                 .bg(Color::DarkGray)
@@ -1825,12 +2645,10 @@ fn draw_endpoints_panel(frame: &mut ratatui::Frame, app: &mut AppState, area: Re
     }
 
     let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(panel_border_style(app.focus == FocusPanel::Endpoints))
-                .title(" Endpoints (Local / Remotos) "),
-        )
+        .block(panel_block(
+            " Endpoints (Local / Remotos) ",
+            app.focus == FocusPanel::Endpoints,
+        ))
         .highlight_style(
             Style::default()
                 .bg(Color::DarkGray)
@@ -1842,10 +2660,10 @@ fn draw_endpoints_panel(frame: &mut ratatui::Frame, app: &mut AppState, area: Re
 }
 
 fn draw_cloud_panel(frame: &mut ratatui::Frame, app: &AppState, area: Rect) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(panel_border_style(app.focus == FocusPanel::Cloud))
-        .title(" Instancia Cloud / Costo y TTL ");
+    let block = panel_block(
+        " Instancia Cloud / Costo y TTL ",
+        app.focus == FocusPanel::Cloud,
+    );
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1888,13 +2706,18 @@ fn draw_cloud_panel(frame: &mut ratatui::Frame, app: &AppState, area: Rect) {
                     c.format_ttl_remaining(now),
                     pct * 100.0
                 );
+                let tags_part = if c.tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | Tags: {}", c.tags.join(","))
+                };
                 let txt = vec![
                     Line::from(format!(
                         "ID: {} | IP: {} | Región: {} | Plan: {} | Puerto: {}",
                         c.instance_id, c.ip, c.region, c.plan, c.tunnel_port
                     )),
                     Line::from(format!(
-                        "Estado: {} | Uptime: {} | Tarifa: ${:.4}/h | Modo: {}",
+                        "Estado: {} | Uptime: {} | Tarifa: ${:.4}/h | Modo: {}{tags_part}",
                         c.status,
                         format_duration(c.uptime_secs(now)),
                         c.hourly_rate_usd,
@@ -2035,12 +2858,7 @@ fn draw_tunnels_panel(frame: &mut ratatui::Frame, app: &AppState, area: Rect) {
         ],
     )
     .header(header)
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(panel_border_style(app.focus == FocusPanel::Tunnels))
-            .title(" Túneles SSH "),
-    );
+    .block(panel_block(" Túneles SSH ", app.focus == FocusPanel::Tunnels));
 
     frame.render_widget(table, area);
 }
@@ -2056,6 +2874,7 @@ fn draw_latency_sparkline(frame: &mut ratatui::Frame, app: &AppState, area: Rect
         .block(
             Block::default()
                 .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(Color::DarkGray))
                 .title(title),
         )
@@ -2102,12 +2921,7 @@ fn draw_logs_panel(frame: &mut ratatui::Frame, app: &AppState, area: Rect) {
     };
     let title = format!(" Logs [Nivel: {}]{search_part} ", app.log_filter.label());
 
-    let paragraph = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(panel_border_style(app.focus == FocusPanel::Logs))
-            .title(title),
-    );
+    let paragraph = Paragraph::new(lines).block(panel_block(title, app.focus == FocusPanel::Logs));
     frame.render_widget(paragraph, area);
 }
 
@@ -2119,8 +2933,15 @@ fn draw_bottom_bar(frame: &mut ratatui::Frame, app: &AppState, area: Rect) {
     let text = if app.searching_logs {
         " Escribiendo búsqueda en logs — [Enter/Esc] Fijar | [Backspace] Borrar".to_string()
     } else {
+        let ctx_keys = match app.focus {
+            FocusPanel::Profiles => "[j/k] Nav [Enter] Detalle [n] Nuevo [e] Editar [S] Sesión [D] Doctor",
+            FocusPanel::Endpoints => "[j/k] Nav [s] Start [x] Stop [h] Health [L] Logs remotos [d] Destruir",
+            FocusPanel::Cloud => "[c] Crear/Recrear [d] Destruir [u] DuckDNS [D] Doctor [P] Pánico",
+            FocusPanel::Tunnels => "[s] Start [x] Stop [S] Sesión [h] Health [R] Reporte [P] Pánico",
+            FocusPanel::Logs => "[j/k/Rueda] Scroll [l] Nivel [/] Buscar [Ctrl+L] Limpiar",
+        };
         format!(
-            " [{target_tag}] [Tab] Panel [j/k] Nav [s] Start [x] Stop [c] Crear [d] Destruir [h] Health [n] Nuevo [e] Editar [R] Reporte [P] Pánico [?] Ayuda [q] Salir"
+            " [{target_tag}] [:] Comandos | [Tab] Panel | {ctx_keys} | [?] Ayuda [q] Salir"
         )
     };
     let bar = Paragraph::new(text).style(Style::default().fg(Color::Black).bg(Color::Gray));
@@ -2135,6 +2956,7 @@ fn draw_modal(frame: &mut ratatui::Frame, app: &AppState) {
     match modal {
         ModalKind::ReportViewer {
             title,
+            profile_name,
             lines,
             scroll,
         } => {
@@ -2146,14 +2968,98 @@ fn draw_modal(frame: &mut ratatui::Frame, app: &AppState) {
                 .iter()
                 .map(|l| Line::from(l.as_str()))
                 .collect();
+            let save_hint = if profile_name.is_some() {
+                " | w Guardar MD+JSON"
+            } else {
+                ""
+            };
             let block = Block::default()
                 .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(Color::Cyan))
-                .title(format!("{title} [↑/↓ Scroll | y/c Copiar | Esc Cerrar] "));
+                .title(format!(
+                    "{title} [↑/↓ Scroll | y/c Copiar{save_hint} | Esc Cerrar] "
+                ));
             let p = Paragraph::new(body)
                 .block(block)
                 .wrap(Wrap { trim: false });
             frame.render_widget(p, area);
+        }
+        ModalKind::DoctorResult {
+            title,
+            lines,
+            scroll,
+        } => {
+            let area = centered_rect(80, 72, frame.area());
+            frame.render_widget(Clear, area);
+            let visible_height = area.height.saturating_sub(3) as usize;
+            let end = (*scroll + visible_height).min(lines.len());
+            let body: Vec<Line> = lines[*scroll..end]
+                .iter()
+                .map(|(txt, col)| Line::from(Span::styled(txt.as_str(), Style::default().fg(*col))))
+                .collect();
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(format!("{title} [↑/↓ Scroll | Esc/Enter Cerrar] "));
+            frame.render_widget(Paragraph::new(body).block(block).wrap(Wrap { trim: true }), area);
+        }
+        ModalKind::CommandPalette { query, selected } => {
+            let area = centered_rect(72, 68, frame.area());
+            frame.render_widget(Clear, area);
+            let outer = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(" Paleta de Comandos (tetherctl) [↑/↓ Elegir | Enter Ejecutar | Esc Cerrar] ");
+            let inner = outer.inner(area);
+            frame.render_widget(outer, area);
+
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(3), Constraint::Min(4)])
+                .split(inner);
+
+            let input = Paragraph::new(format!(" > {query}_"))
+                .style(Style::default().fg(Color::Yellow))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::default().fg(Color::DarkGray))
+                        .title(" Filtrar acción "),
+                );
+            frame.render_widget(input, chunks[0]);
+
+            let cmds = filter_palette_commands(query);
+            let items: Vec<ListItem> = cmds
+                .iter()
+                .enumerate()
+                .map(|(idx, cmd)| {
+                    let is_sel = idx == *selected;
+                    let prefix = if is_sel { "▶ " } else { "  " };
+                    let line = Line::from(vec![
+                        Span::styled(
+                            format!("{prefix}{:<22}", cmd.label),
+                            Style::default()
+                                .fg(if is_sel { Color::Cyan } else { Color::White })
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("[{}] ", cmd.shortcut),
+                            Style::default().fg(Color::Yellow),
+                        ),
+                        Span::styled(cmd.desc, Style::default().fg(Color::Gray)),
+                    ]);
+                    if is_sel {
+                        ListItem::new(line).style(Style::default().bg(Color::Rgb(32, 38, 48)))
+                    } else {
+                        ListItem::new(line)
+                    }
+                })
+                .collect();
+            frame.render_widget(List::new(items), chunks[1]);
         }
         ModalKind::ProfileEditor {
             profile_name,
@@ -2241,18 +3147,33 @@ fn draw_modal(frame: &mut ratatui::Frame, app: &AppState) {
                 ModalKind::Help => (
                     " Ayuda — Atajos tetherctl v0.3.0 ",
                     concat!(
+                        ": o Ctrl+P      : Abrir Paleta de Comandos (todas las acciones)\n",
                         "Tab / Shift+Tab : Cambiar panel (Perfiles/Endpoints/Cloud/Túneles/Logs)\n",
-                        "↑/↓ o j/k       : Navegar lista o scroll en logs\n",
-                        "Enter           : Ver detalle del perfil seleccionado\n",
-                        "s / x / h       : Start / Stop / Health (en endpoint Local o Remoto)\n",
-                        "c / d           : Crear-Recrear / Destruir cloud (doble confirm. remoto)\n",
-                        "n / e / R / P   : Nuevo perfil / Editor / Visor reporte / Botón de Pánico\n",
-                        "r / l / /       : Refrescar / Nivel logs / Buscar en logs\n",
+                        "↑/↓, j/k, Rueda : Navegar listas o hacer scroll en logs/modales\n",
+                        "Enter           : Ver detalle completo del perfil seleccionado\n",
+                        "s / x / S / h   : Start / Stop / Sesión completa / Health (Local o Remoto)\n",
+                        "c / d / u / D   : Crear cloud / Destruir / DuckDNS / Doctor preflight\n",
+                        "n / e / R / L   : Nuevo perfil / Editor / Reporte (w=guardar) / Logs remotos\n",
+                        "P / r / l / /   : Botón de Pánico / Refrescar / Nivel logs / Buscar logs\n",
                         "q               : Salir\n\n",
                         "[Esc / Enter] Cerrar"
                     )
                     .to_string(),
                     Style::default().fg(Color::White).bg(Color::DarkGray),
+                ),
+                ModalKind::ConfirmClean { profile } => (
+                    " Limpiar estado y logs locales ",
+                    format!(
+                        "Se borrarán state/{profile}.json, state/cloud-{profile}.json y logs rotados locales.\nNO afecta ninguna instancia cloud.\n\n[Enter / y] Confirmar    [Esc / n] Cancelar"
+                    ),
+                    Style::default().fg(Color::Black).bg(Color::Yellow),
+                ),
+                ModalKind::ConfirmReap { prefix } => (
+                    " Limpiar instancias huérfanas (cloud reap) ",
+                    format!(
+                        "Se buscarán y DESTRUIRÁN en Vultr todas las instancias con prefijo '{prefix}' sin estado local.\n\n[Enter / y] Confirmar    [Esc / n] Cancelar"
+                    ),
+                    Style::default().fg(Color::White).bg(Color::Red),
                 ),
                 ModalKind::Error { title, body } => (
                     title.as_str(),
@@ -2267,8 +3188,9 @@ fn draw_modal(frame: &mut ratatui::Frame, app: &AppState) {
                             .last()
                             .map(|e| e.message.clone())
                             .unwrap_or_else(|| "Ninguno".to_string());
+                        let proxy_txt = p.config.proxy_command.as_deref().unwrap_or("(ninguno)");
                         format!(
-                            "Perfil: {}\nModo: {} ({})\nSSH: {}@{}:{}\nPuertos fallback: {:?}\nLocal bind: {}\nRemote bind: {}\nHealth URL: {}\nÚltimo error: {}\n\n[Esc / Enter] Cerrar",
+                            "Perfil: {}\nModo: {} ({})\nSSH: {}@{}:{}\nPuertos fallback: {:?}\nLocal bind: {}\nRemote bind: {}\nHealth URL: {}\nKeepalive jitter: {}s | ProxyCommand: {}\nÚltimo error: {}\n\n[Esc / Enter] Cerrar",
                             p.name,
                             p.config.mode,
                             p.config.lifecycle_mode_label(),
@@ -2279,6 +3201,8 @@ fn draw_modal(frame: &mut ratatui::Frame, app: &AppState) {
                             p.config.local_bind,
                             p.config.remote_bind,
                             p.config.effective_health_url(),
+                            p.config.keepalive_jitter_secs,
+                            proxy_txt,
                             err_txt
                         )
                     } else {
@@ -2291,6 +3215,8 @@ fn draw_modal(frame: &mut ratatui::Frame, app: &AppState) {
                     )
                 }
                 ModalKind::ReportViewer { .. }
+                | ModalKind::DoctorResult { .. }
+                | ModalKind::CommandPalette { .. }
                 | ModalKind::ProfileEditor { .. }
                 | ModalKind::NewProfileWizard { .. } => unreachable!(),
             };
@@ -2312,6 +3238,7 @@ fn render_form_modal(
     frame.render_widget(Clear, area);
     let outer = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan))
         .title(title.to_string());
     let inner = outer.inner(area);
@@ -2382,4 +3309,23 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vert[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_palette_filters_by_id_and_description() {
+        let all = filter_palette_commands("");
+        assert_eq!(all.len(), PALETTE_COMMANDS.len());
+
+        let doc = filter_palette_commands("doctor");
+        assert_eq!(doc.len(), 1);
+        assert_eq!(doc[0].id, "doctor");
+
+        let dns = filter_palette_commands("duckdns");
+        assert_eq!(dns.len(), 1);
+        assert_eq!(dns[0].id, "cloud-dns");
+    }
 }

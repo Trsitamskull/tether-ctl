@@ -101,7 +101,17 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             profile,
             refresh_secs,
         } => {
-            let cfg = Config::load(&cli.config)?;
+            let cfg = if cli.config.exists() {
+                Config::load(&cli.config)?
+            } else {
+                Config {
+                    cloud: None,
+                    agent: None,
+                    remote_endpoints: BTreeMap::new(),
+                    endpoints: BTreeMap::new(),
+                    profiles: BTreeMap::new(),
+                }
+            };
             if let Some(ref p) = profile {
                 let _ = cfg.get_profile(Some(p))?;
             }
