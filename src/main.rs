@@ -37,7 +37,7 @@ use crate::supervisor::{
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let is_tui_mode = matches!(cli.command, None if !cli.no_tui)
+    let is_tui_mode = (cli.command.is_none() && !cli.no_tui)
         || matches!(cli.command, Some(Commands::Tui { .. }))
         || matches!(cli.command, Some(Commands::Status { tui: true, .. }));
     init_logging(&cli.log, is_tui_mode);

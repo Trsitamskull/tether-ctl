@@ -417,8 +417,7 @@ impl VultrProvider {
 fn normalize_os_needle(raw: &str) -> String {
     raw.trim()
         .to_ascii_lowercase()
-        .replace('-', " ")
-        .replace('_', " ")
+        .replace(['-', '_'], " ")
 }
 
 #[derive(Debug, Deserialize)]
@@ -703,16 +702,15 @@ pub async fn cloud_create_with_provider<P: Provider>(
     progress: Option<&ProgressTx>,
 ) -> Result<CloudInstanceState> {
     let store = CloudStateStore::default_store();
-    if let Some(existing) = store.load_state(profile_name) {
-        if let Ok(Some(live)) = provider.get_instance(&existing.instance_id).await
-            && live.status != "deleting"
-        {
-            bail!(
-                "El perfil '{profile_name}' ya tiene una instancia activa ({}, IP {}). Usa 'cloud destroy' o 'cloud recreate'.",
-                existing.instance_id,
-                live.main_ip
-            );
-        }
+    if let Some(existing) = store.load_state(profile_name)
+        && let Ok(Some(live)) = provider.get_instance(&existing.instance_id).await
+        && live.status != "deleting"
+    {
+        bail!(
+            "El perfil '{profile_name}' ya tiene una instancia activa ({}, IP {}). Usa 'cloud destroy' o 'cloud recreate'.",
+            existing.instance_id,
+            live.main_ip
+        );
     }
 
     let pub_key_path = cloud_cfg.expanded_ssh_key_path()?;

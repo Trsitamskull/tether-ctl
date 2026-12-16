@@ -344,10 +344,9 @@ pub async fn run_tui(
         if event::poll(Duration::from_millis(80))?
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
+            && handle_key(&mut app, key.code, key.modifiers)
         {
-            if handle_key(&mut app, key.code, key.modifiers) {
-                break;
-            }
+            break;
         }
     }
 
