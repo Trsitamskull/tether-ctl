@@ -1,0 +1,47 @@
+[package]
+name = "tetherctl"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Cross-platform SSH local and reverse tunnel manager (CLI/TUI) with Vultr cloud lifecycle, anti-zombie watchdog, and sanitized reporting"
+repository = "https://github.com/Trsitamskull/tether-ctl"
+readme = "README.md"
+keywords = ["ssh", "tunnel", "cli", "tui", "vultr"]
+categories = ["command-line-utilities", "network-programming"]
+
+[[bin]]
+name = "tetherctl"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4.6", features = ["derive", "env"] }
+comfy-table = "8"
+crossterm = "0.29"
+dirs = "7"
+keyring = { version = "3.6", default-features = false, features = ["linux-native", "windows-native"] }
+ratatui = { version = "0.30", features = ["crossterm_0_29"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "query"] }
+russh = "0.66"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = "0.5"
+thiserror = "2"
+throbber-widgets-tui = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "signal", "sync", "time", "io-util", "fs"] }
+toml = "1.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tui-popup = "0.7"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

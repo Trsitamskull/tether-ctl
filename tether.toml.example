@@ -1,0 +1,62 @@
+# Configuración de ejemplo para tetherctl (tether.toml)
+# Todas las rutas con ~ se expanden al directorio HOME en Linux y Windows.
+# NUNCA guardes contraseñas ni API keys aquí. Usa TETHER_VULTR_API_KEY o el keyring del SO.
+
+[cloud]
+provider = "vultr"
+api_key_env = "TETHER_VULTR_API_KEY"
+default_region = "mia"
+default_plan = "vc2-1c-1gb"
+default_os = "ubuntu-24.04"
+ssh_key_path = "~/.ssh/id_ed25519.pub"
+# hourly_rate_usd = 0.007        # Opcional: sobreescribe la tarifa/hora estimada
+
+# Perfil efímero: TTL de 48 horas; el watchdog destruye la instancia automáticamente al vencer.
+# ssh_host = "auto" toma automáticamente la IP de la instancia creada por Vultr.
+[profiles.lab-http]
+mode = "local"
+ssh_host = "auto"
+ssh_port = 22
+tunnel_port = 8080
+ssh_user = "root"
+identity_file = "~/.ssh/id_ed25519"
+local_bind = "127.0.0.1:8080"
+remote_bind = "127.0.0.1:9000"
+health_url = "http://127.0.0.1:8080/login.php"
+check_interval_secs = 20
+max_failures = 3
+cloud_ttl_hours = 48
+auto_destroy_on_stop = false
+label_prefix = "tether"
+
+# Perfil persistente de larga duración (semanas o meses por Ethernet):
+# cloud_ttl_hours = 0 desactiva la autodestrucción; solo se destruye con `cloud destroy`.
+[profiles.lab-ethernet]
+mode = "reverse"
+ssh_host = "mi-equipo.duckdns.org"
+ssh_port = 8080
+tunnel_port = 8080
+ssh_user = "root"
+identity_file = "~/.ssh/id_ed25519"
+local_bind = "127.0.0.1:8080"
+remote_bind = "127.0.0.1:9000"
+health_url = "http://127.0.0.1:8080/login.php"
+check_interval_secs = 20
+max_failures = 3
+cloud_ttl_hours = 0
+auto_destroy_on_stop = false
+label_prefix = "tether"
+duckdns_domain = "mi-equipo"
+
+# Perfil directo sin aprovisionamiento cloud (host estático RFC 5737)
+[profiles.lab-reverse]
+mode = "reverse"
+ssh_host = "203.0.113.10"
+ssh_port = 22
+ssh_user = "audit"
+identity_file = "~/.ssh/id_ed25519"
+local_bind = "127.0.0.1:8000"
+remote_bind = "127.0.0.1:18000"
+health_url = "http://127.0.0.1:8000/healthz"
+check_interval_secs = 20
+max_failures = 3

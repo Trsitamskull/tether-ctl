@@ -1,0 +1,990 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tracing::{info, warn};
+
+use crate::cloud::CloudStateStore;
+use crate::config::{ProfileConfig, SshBackend, TunnelMode};
+use crate::health::{HealthResult, check_health, check_tcp_port, sanitize_text};
+use crate::ssh;
+
+const BACKOFF_STEPS_SECS: [u64; 5] = [3, 5, 10, 20, 30];
+const MAX_RECENT_ERRORS: usize = 20;
+const HEALTHY_RESET_SECS: u64 = 60;
+const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_LOG_ROTATIONS: usize = 3;
+
+/// Exponential backoff sequence: 3s, 5s, 10s, 20s, capped at 30s.
+#[derive(Debug, Default, Clone)]
+pub struct BackoffSchedule {
+    attempt: usize,
+}
+
+impl BackoffSchedule {
+    pub fn new() -> Self {
+        Self { attempt: 0 }
+    }
+
+    pub fn next_delay(&mut self) -> Duration {
+        let idx = self.attempt.min(BACKOFF_STEPS_SECS.len() - 1);
+        let secs = BACKOFF_STEPS_SECS[idx];
+        if self.attempt + 1 < BACKOFF_STEPS_SECS.len() {
+            self.attempt += 1;
+        }
+        Duration::from_secs(secs)
+    }
+
+    pub fn reset(&mut self) {
+        self.attempt = 0;
+    }
+}
+
+/// Lifecycle state of a supervised tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TunnelState {
+    Running,
+    Reconnecting,
+    Stopped,
+}
+
+impl std::fmt::Display for TunnelState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TunnelState::Running => write!(f, "running"),
+            TunnelState::Reconnecting => write!(f, "reconnecting"),
+            TunnelState::Stopped => write!(f, "stopped"),
+        }
+    }
+}
+
+/// Sanitized error entry recorded by the supervisor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SanitizedError {
+    pub timestamp: DateTime<Utc>,
+    pub message: String,
+}
+
+/// Persistent runtime snapshot for a tunnel profile, read by `status`, `tui`, and `report`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileRuntimeState {
+    pub profile: String,
+    pub mode: TunnelMode,
+    pub local_bind: String,
+    pub remote_bind: String,
+    pub ssh_host: String,
+    pub ssh_port: u16,
+    pub state: TunnelState,
+    pub supervisor_pid: Option<u32>,
+    pub tunnel_pid: Option<u32>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+    pub restart_count: u64,
+    pub consecutive_failures: u32,
+    pub last_health: Option<HealthResult>,
+    pub recent_errors: Vec<SanitizedError>,
+}
+
+impl ProfileRuntimeState {
+    pub fn uptime_secs(&self, now: DateTime<Utc>) -> Option<u64> {
+        if self.state == TunnelState::Stopped {
+            return None;
+        }
+        let started = self.started_at?;
+        let secs = now.signed_duration_since(started).num_seconds();
+        Some(secs.max(0) as u64)
+    }
+
+    fn push_error(&mut self, msg: String) {
+        let clean = sanitize_text(msg.trim());
+        if clean.is_empty() {
+            return;
+        }
+        self.recent_errors.push(SanitizedError {
+            timestamp: Utc::now(),
+            message: clean,
+        });
+        if self.recent_errors.len() > MAX_RECENT_ERRORS {
+            let drain_count = self.recent_errors.len() - MAX_RECENT_ERRORS;
+            self.recent_errors.drain(0..drain_count);
+        }
+    }
+}
+
+/// Resolve base local data directory (`TETHER_STATE_DIR` override or OS local data dir).
+pub fn resolve_base_data_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("TETHER_STATE_DIR")
+        && !custom.trim().is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("tetherctl")
+}
+
+/// Path to the active rotating log file read by the TUI and long-running daemons.
+pub fn log_file_path() -> PathBuf {
+    resolve_base_data_dir().join("logs").join("tetherctl.log")
+}
+
+/// Size-rotating file writer (5 MiB per file, up to 3 rotations) for months-long operation.
+#[derive(Clone)]
+pub struct RotatingLogWriter {
+    inner: Arc<Mutex<RotatingLogInner>>,
+}
+
+struct RotatingLogInner {
+    path: PathBuf,
+    max_bytes: u64,
+    max_rotations: usize,
+    file: Option<File>,
+    current_size: u64,
+}
+
+impl RotatingLogWriter {
+    pub fn open_default() -> Self {
+        Self::new(log_file_path(), MAX_LOG_FILE_BYTES, MAX_LOG_ROTATIONS)
+    }
+
+    pub fn new(path: PathBuf, max_bytes: u64, max_rotations: usize) -> Self {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let current_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let file = OpenOptions::new().create(true).append(true).open(&path).ok();
+        Self {
+            inner: Arc::new(Mutex::new(RotatingLogInner {
+                path,
+                max_bytes,
+                max_rotations,
+                file,
+                current_size,
+            })),
+        }
+    }
+
+    pub fn make_writer(&self) -> RotatingLogHandle {
+        RotatingLogHandle {
+            writer: self.clone(),
+        }
+    }
+
+    fn write_bytes(&self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| std::io::Error::other("log mutex poisoned"))?;
+        if guard.current_size + buf.len() as u64 > guard.max_bytes {
+            guard.rotate();
+        }
+        if guard.file.is_none() {
+            if let Some(parent) = guard.path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            guard.file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&guard.path)
+                .ok();
+        }
+        if let Some(ref mut file) = guard.file {
+            file.write_all(buf)?;
+            guard.current_size += buf.len() as u64;
+        }
+        Ok(buf.len())
+    }
+}
+
+impl RotatingLogInner {
+    fn rotate(&mut self) {
+        self.file = None;
+        for idx in (1..=self.max_rotations).rev() {
+            let src = if idx == 1 {
+                self.path.clone()
+            } else {
+                PathBuf::from(format!("{}.{}", self.path.display(), idx - 1))
+            };
+            let dst = PathBuf::from(format!("{}.{}", self.path.display(), idx));
+            if src.exists() {
+                let _ = fs::rename(&src, &dst);
+            }
+        }
+        self.file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.path)
+            .ok();
+        self.current_size = 0;
+    }
+}
+
+pub struct RotatingLogHandle {
+    writer: RotatingLogWriter,
+}
+
+impl std::io::Write for RotatingLogHandle {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.writer.write_bytes(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RotatingLogWriter {
+    type Writer = RotatingLogHandle;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        RotatingLogWriter::make_writer(self)
+    }
+}
+
+/// Read the last `max_lines` sanitized lines from the rotating log file.
+pub fn read_recent_log_lines(max_lines: usize) -> Vec<String> {
+    let path = log_file_path();
+    let Ok(content) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let all: Vec<String> = content.lines().map(sanitize_text).collect();
+    if all.len() <= max_lines {
+        all
+    } else {
+        all[all.len() - max_lines..].to_vec()
+    }
+}
+
+/// File-backed cross-platform runtime state store.
+#[derive(Debug, Clone)]
+pub struct StateStore {
+    dir: PathBuf,
+}
+
+impl StateStore {
+    pub fn default_store() -> Self {
+        let base = if std::env::var("TETHER_STATE_DIR")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            resolve_base_data_dir()
+        } else {
+            resolve_base_data_dir().join("state")
+        };
+        Self { dir: base }
+    }
+
+    #[cfg(test)]
+    pub fn with_dir(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    fn state_path(&self, profile: &str) -> PathBuf {
+        let safe_name: String = profile
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.dir.join(format!("{safe_name}.json"))
+    }
+
+    pub fn save_state(&self, state: &ProfileRuntimeState) -> Result<()> {
+        fs::create_dir_all(&self.dir).with_context(|| {
+            format!(
+                "No se pudo crear el directorio de estado {}",
+                self.dir.display()
+            )
+        })?;
+        let target = self.state_path(&state.profile);
+        let tmp = target.with_extension("json.tmp");
+        let payload = serde_json::to_string_pretty(state)?;
+        fs::write(&tmp, payload)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+
+        #[cfg(windows)]
+        if target.exists() {
+            let _ = fs::remove_file(&target);
+        }
+        fs::rename(&tmp, &target).with_context(|| {
+            format!(
+                "No se pudo persistir el estado en {}",
+                target.display()
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn load_state(&self, profile: &str) -> Option<ProfileRuntimeState> {
+        let path = self.state_path(profile);
+        let raw = fs::read_to_string(path).ok()?;
+        let parsed: ProfileRuntimeState = serde_json::from_str(&raw).ok()?;
+        Some(effective_state(parsed))
+    }
+}
+
+/// Reconcile persisted state against live OS processes so stale crashes show `stopped`.
+pub fn effective_state(mut state: ProfileRuntimeState) -> ProfileRuntimeState {
+    if state.state != TunnelState::Stopped {
+        let alive = state.supervisor_pid.is_some_and(is_pid_alive);
+        if !alive {
+            state.state = TunnelState::Stopped;
+            state.tunnel_pid = None;
+        }
+    }
+    state
+}
+
+/// Check whether `pid` is currently alive on Linux or Windows.
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let stat_path = format!("/proc/{pid}/stat");
+        match fs::read_to_string(stat_path) {
+            Ok(content) => {
+                if let Some(rparen) = content.rfind(')') {
+                    let state_char = content[rparen + 1..].trim_start().chars().next();
+                    !matches!(state_char, Some('Z' | 'X'))
+                } else {
+                    true
+                }
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut exit_code);
+            let _ = CloseHandle(handle);
+            ok != 0 && exit_code == STILL_ACTIVE as u32
+        }
+    }
+}
+
+/// Terminate a running OS process by PID (cross-platform).
+pub fn terminate_pid(pid: u32) -> Result<()> {
+    if !is_pid_alive(pid) {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        let status = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .with_context(|| format!("No se pudo enviar SIGTERM a PID {pid}"))?;
+        if !status.success() && is_pid_alive(pid) {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .status();
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .output();
+    }
+    Ok(())
+}
+
+/// Spawn a detached background supervisor (`tetherctl --config <cfg> up --profile <p>`)
+/// used by `session start` and the TUI `s` shortcut.
+pub fn spawn_detached_supervisor(config_path: &Path, profile_name: &str) -> Result<u32> {
+    let store = StateStore::default_store();
+    if let Some(existing) = store.load_state(profile_name)
+        && existing.state != TunnelState::Stopped
+        && existing.supervisor_pid.is_some_and(is_pid_alive)
+    {
+        return Ok(existing.supervisor_pid.unwrap_or_default());
+    }
+
+    let abs_config = fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+    let exe = std::env::current_exe().context("No se pudo resolver el binario tetherctl")?;
+
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--config")
+        .arg(&abs_config)
+        .arg("up")
+        .arg("--profile")
+        .arg(profile_name)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+
+    let child = cmd
+        .spawn()
+        .context("No se pudo lanzar el supervisor en segundo plano")?;
+    Ok(child.id())
+}
+
+/// Stop a running supervisor and tunnel child process for `profile_name` and mark `Stopped`.
+pub fn stop_profile_tunnel(profile_name: &str) -> Result<bool> {
+    let store = StateStore::default_store();
+    let Some(mut state) = store.load_state(profile_name) else {
+        return Ok(false);
+    };
+
+    let mut stopped_any = false;
+    if let Some(tpid) = state.tunnel_pid
+        && is_pid_alive(tpid)
+    {
+        terminate_pid(tpid)?;
+        stopped_any = true;
+    }
+    if let Some(spid) = state.supervisor_pid
+        && is_pid_alive(spid)
+    {
+        terminate_pid(spid)?;
+        stopped_any = true;
+    }
+
+    // Brief wait so child processes release ports cleanly.
+    for _ in 0..10 {
+        let sup_alive = state.supervisor_pid.is_some_and(is_pid_alive);
+        let tun_alive = state.tunnel_pid.is_some_and(is_pid_alive);
+        if !sup_alive && !tun_alive {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    mark_stopped(&store, &mut state);
+    Ok(stopped_any)
+}
+
+/// Resolve `ssh_host = "auto"` using local cloud state when present.
+pub fn resolve_effective_profile(profile_name: &str, profile: &ProfileConfig) -> Result<ProfileConfig> {
+    if profile.ssh_host.trim().eq_ignore_ascii_case("auto") {
+        let cloud_store = CloudStateStore::default_store();
+        if let Some(cloud_state) = cloud_store.load_state(profile_name)
+            && !cloud_state.ip.trim().is_empty()
+            && cloud_state.ip != "0.0.0.0"
+        {
+            let port = profile.effective_tunnel_port();
+            return Ok(profile.with_ssh_override(cloud_state.ip, port));
+        }
+        bail!(
+            "El perfil '{profile_name}' usa ssh_host = \"auto\" pero no hay instancia cloud activa. Ejecuta 'tetherctl cloud create --profile {profile_name}' o 'tetherctl session start --profile {profile_name}'."
+        );
+    }
+    Ok(profile.clone())
+}
+
+/// Format seconds into `Xd Xh Xm Xs` or `Xh Xm Xs`.
+pub fn format_duration(secs: u64) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    let rem = secs % 60;
+    if days > 0 {
+        format!("{days}d {hours}h {mins}m {rem}s")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m {rem}s")
+    } else if mins > 0 {
+        format!("{mins}m {rem}s")
+    } else {
+        format!("{rem}s")
+    }
+}
+
+/// Supervise a tunnel profile with exponential backoff (3s..30s), zombie-tunnel watchdog,
+/// suspend/wake detection, and clean shutdown handling.
+pub async fn run_supervisor(
+    config_path: &Path,
+    profile_name: &str,
+    profile: &ProfileConfig,
+) -> Result<()> {
+    let effective_profile = resolve_effective_profile(profile_name, profile)?;
+    let abs_config = fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+    let store = StateStore::default_store();
+    let mut backoff = BackoffSchedule::new();
+
+    let mut state = ProfileRuntimeState {
+        profile: profile_name.to_string(),
+        mode: effective_profile.mode,
+        local_bind: effective_profile.local_bind.clone(),
+        remote_bind: effective_profile.remote_bind.clone(),
+        ssh_host: effective_profile.ssh_host.clone(),
+        ssh_port: effective_profile.ssh_port,
+        state: TunnelState::Reconnecting,
+        supervisor_pid: Some(std::process::id()),
+        tunnel_pid: None,
+        started_at: None,
+        updated_at: Utc::now(),
+        restart_count: 0,
+        consecutive_failures: 0,
+        last_health: None,
+        recent_errors: Vec::new(),
+    };
+    let _ = store.save_state(&state);
+
+    let shutdown = supervisor_shutdown_signal();
+    tokio::pin!(shutdown);
+
+    loop {
+        // Re-resolve in case a cloud recreate updated the IP between restarts.
+        let active_profile = resolve_effective_profile(profile_name, profile)
+            .unwrap_or_else(|_| effective_profile.clone());
+        state.ssh_host = active_profile.ssh_host.clone();
+        state.ssh_port = active_profile.ssh_port;
+
+        let mut child = match spawn_tunnel_child(&abs_config, profile_name, &active_profile) {
+            Ok(c) => c,
+            Err(e) => {
+                let err_msg = sanitize_text(&format!("Error al lanzar túnel: {e:#}"));
+                warn!(profile = %profile_name, error = %err_msg, "Fallo al iniciar proceso hijo");
+                state.state = TunnelState::Reconnecting;
+                state.tunnel_pid = None;
+                state.restart_count += 1;
+                state.updated_at = Utc::now();
+                state.push_error(err_msg);
+                let _ = store.save_state(&state);
+
+                let delay = backoff.next_delay();
+                info!(profile = %profile_name, delay_secs = delay.as_secs(), "Reintentando tras backoff");
+                tokio::select! {
+                    _ = &mut shutdown => {
+                        mark_stopped(&store, &mut state);
+                        return Ok(());
+                    }
+                    _ = tokio::time::sleep(delay) => continue,
+                }
+            }
+        };
+
+        let child_pid = child.id();
+        let (err_tx, mut err_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let clean = sanitize_text(&line);
+                    if !clean.is_empty() {
+                        let _ = err_tx.send(clean);
+                    }
+                }
+            });
+        }
+
+        state.state = TunnelState::Running;
+        state.tunnel_pid = child_pid;
+        state.started_at = Some(Utc::now());
+        state.consecutive_failures = 0;
+        state.updated_at = Utc::now();
+        let _ = store.save_state(&state);
+
+        info!(
+            profile = %profile_name,
+            pid = ?child_pid,
+            mode = %active_profile.mode,
+            ssh_host = %active_profile.ssh_host,
+            ssh_port = active_profile.ssh_port,
+            local_bind = %active_profile.local_bind,
+            remote_bind = %active_profile.remote_bind,
+            "Túnel iniciado y bajo supervisión"
+        );
+
+        let launched_at = Instant::now();
+        let interval_dur = Duration::from_secs(active_profile.check_interval_secs);
+        let mut watchdog_tick = tokio::time::interval(interval_dur);
+        watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        watchdog_tick.tick().await;
+        let warmup_sleep = tokio::time::sleep(Duration::from_secs(2));
+        tokio::pin!(warmup_sleep);
+        let mut did_warmup = false;
+        let mut last_wall = SystemTime::now();
+        let mut backoff_reset = false;
+
+        let restart_reason: Option<String> = loop {
+            tokio::select! {
+                _ = &mut shutdown => {
+                    info!(profile = %profile_name, "Deteniendo supervisor y proceso hijo");
+                    terminate_child(&mut child).await;
+                    mark_stopped(&store, &mut state);
+                    return Ok(());
+                }
+                maybe_err = err_rx.recv() => {
+                    if let Some(line) = maybe_err
+                        && (line.contains("ERROR")
+                            || line.contains("WARN")
+                            || line.contains("failed")
+                            || line.contains("Permission denied"))
+                    {
+                        state.push_error(line);
+                        state.updated_at = Utc::now();
+                        let _ = store.save_state(&state);
+                    }
+                }
+                status = child.wait() => {
+                    let msg = match status {
+                        Ok(s) => format!("Proceso SSH terminó inesperadamente ({s})"),
+                        Err(e) => format!("Error esperando proceso SSH: {e}"),
+                    };
+                    break Some(msg);
+                }
+                _ = &mut warmup_sleep, if !did_warmup => {
+                    did_warmup = true;
+                    run_probe_cycle(&active_profile, &mut state).await;
+                    state.updated_at = Utc::now();
+                    let _ = store.save_state(&state);
+                    if state.consecutive_failures >= active_profile.max_failures {
+                        let msg = format!(
+                            "Watchdog: {} fallos consecutivos en puerto {}",
+                            state.consecutive_failures, active_profile.local_bind
+                        );
+                        terminate_child(&mut child).await;
+                        break Some(msg);
+                    }
+                }
+                _ = watchdog_tick.tick() => {
+                    let now_wall = SystemTime::now();
+                    if let Ok(elapsed) = now_wall.duration_since(last_wall)
+                        && elapsed > interval_dur + Duration::from_secs(15)
+                    {
+                        info!(
+                            profile = %profile_name,
+                            wall_jump_secs = elapsed.as_secs(),
+                            "Reanudación tras suspensión detectada; verificando túnel"
+                        );
+                    }
+                    last_wall = now_wall;
+
+                    if !backoff_reset
+                        && launched_at.elapsed() >= Duration::from_secs(HEALTHY_RESET_SECS)
+                        && state.consecutive_failures == 0
+                    {
+                        backoff.reset();
+                        backoff_reset = true;
+                    }
+
+                    run_probe_cycle(&active_profile, &mut state).await;
+                    state.updated_at = Utc::now();
+                    let _ = store.save_state(&state);
+
+                    if state.consecutive_failures >= active_profile.max_failures {
+                        let msg = format!(
+                            "Watchdog zombie: {} fallos consecutivos detectados en {}",
+                            state.consecutive_failures, active_profile.local_bind
+                        );
+                        warn!(profile = %profile_name, "{msg}; reiniciando proceso hijo");
+                        terminate_child(&mut child).await;
+                        break Some(msg);
+                    }
+                }
+            }
+        };
+
+        if let Some(reason) = restart_reason {
+            warn!(profile = %profile_name, reason = %reason, "Túnel caído; programando reconexión");
+            state.push_error(reason);
+        }
+
+        state.state = TunnelState::Reconnecting;
+        state.tunnel_pid = None;
+        state.restart_count += 1;
+        state.updated_at = Utc::now();
+        let _ = store.save_state(&state);
+
+        let delay = backoff.next_delay();
+        info!(
+            profile = %profile_name,
+            delay_secs = delay.as_secs(),
+            restarts = state.restart_count,
+            "Esperando backoff antes de reconectar"
+        );
+        tokio::select! {
+            _ = &mut shutdown => {
+                mark_stopped(&store, &mut state);
+                return Ok(());
+            }
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+}
+
+async fn run_probe_cycle(profile: &ProfileConfig, state: &mut ProfileRuntimeState) {
+    let tcp_res = check_tcp_port(&profile.local_bind, Duration::from_secs(5)).await;
+    let mut probe_failed = tcp_res.is_err();
+    if let Err(err) = &tcp_res {
+        warn!(profile = %state.profile, error = %err, "Sonda TCP del watchdog falló");
+        state.push_error(err.clone());
+    }
+
+    if let Some(url) = &profile.health_url {
+        let health = check_health(url, Duration::from_secs(5)).await;
+        if profile.mode == TunnelMode::Local && !health.reachable {
+            probe_failed = true;
+            if let Some(err) = &health.error {
+                state.push_error(format!("Health HTTP falló: {err}"));
+            }
+        }
+        state.last_health = Some(health);
+    }
+
+    if probe_failed {
+        state.consecutive_failures += 1;
+    } else {
+        state.consecutive_failures = 0;
+    }
+}
+
+fn spawn_tunnel_child(
+    abs_config: &Path,
+    profile_name: &str,
+    profile: &ProfileConfig,
+) -> Result<Child> {
+    let mut cmd = match profile.backend {
+        SshBackend::Russh => {
+            let exe = std::env::current_exe()
+                .context("No se pudo resolver la ruta del binario actual")?;
+            let mut c = Command::new(exe);
+            c.arg("--config")
+                .arg(abs_config)
+                .arg("_worker")
+                .arg("--profile")
+                .arg(profile_name);
+            c
+        }
+        SshBackend::Openssh => {
+            let args = ssh::build_openssh_args(profile)?;
+            let mut c = Command::new("ssh");
+            c.args(args);
+            c
+        }
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("Fallo al ejecutar backend SSH ({})", profile.backend))?;
+    Ok(child)
+}
+
+async fn terminate_child(child: &mut Child) {
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+}
+
+fn mark_stopped(store: &StateStore, state: &mut ProfileRuntimeState) {
+    state.state = TunnelState::Stopped;
+    state.tunnel_pid = None;
+    state.updated_at = Utc::now();
+    let _ = store.save_state(state);
+}
+
+async fn supervisor_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Helper to load state for a single profile or build an idle `Stopped` snapshot from config.
+pub fn load_or_default_state(
+    store: &StateStore,
+    profile_name: &str,
+    profile: &ProfileConfig,
+) -> ProfileRuntimeState {
+    if let Some(existing) = store.load_state(profile_name) {
+        return existing;
+    }
+    ProfileRuntimeState {
+        profile: profile_name.to_string(),
+        mode: profile.mode,
+        local_bind: profile.local_bind.clone(),
+        remote_bind: profile.remote_bind.clone(),
+        ssh_host: profile.ssh_host.clone(),
+        ssh_port: profile.ssh_port,
+        state: TunnelState::Stopped,
+        supervisor_pid: None,
+        tunnel_pid: None,
+        started_at: None,
+        updated_at: Utc::now(),
+        restart_count: 0,
+        consecutive_failures: 0,
+        last_health: None,
+        recent_errors: Vec::new(),
+    }
+}
+
+/// Validate SSH key existence before launching supervisor.
+pub fn validate_profile_for_up(profile: &ProfileConfig) -> Result<()> {
+    let identity = profile.expanded_identity_file()?;
+    if !identity.exists() {
+        bail!(
+            "No existe la llave privada SSH configurada: {}",
+            identity.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn backoff_follows_exact_sequence_and_resets() {
+        let mut backoff = BackoffSchedule::new();
+        let seq: Vec<u64> = (0..7).map(|_| backoff.next_delay().as_secs()).collect();
+        assert_eq!(seq, vec![3, 5, 10, 20, 30, 30, 30]);
+
+        backoff.reset();
+        assert_eq!(backoff.next_delay().as_secs(), 3);
+        assert_eq!(backoff.next_delay().as_secs(), 5);
+    }
+
+    #[test]
+    fn state_store_persists_and_loads_atomically() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tetherctl-test-state-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let store = StateStore::with_dir(tmp_dir.clone());
+
+        let state = ProfileRuntimeState {
+            profile: "lab-http".to_string(),
+            mode: TunnelMode::Local,
+            local_bind: "127.0.0.1:8080".to_string(),
+            remote_bind: "127.0.0.1:9000".to_string(),
+            ssh_host: "203.0.113.10".to_string(),
+            ssh_port: 22,
+            state: TunnelState::Running,
+            supervisor_pid: Some(std::process::id()),
+            tunnel_pid: Some(12345),
+            started_at: Some(Utc::now()),
+            updated_at: Utc::now(),
+            restart_count: 1,
+            consecutive_failures: 0,
+            last_health: None,
+            recent_errors: vec![],
+        };
+
+        store.save_state(&state).unwrap();
+        let loaded = store.load_state("lab-http").unwrap();
+        assert_eq!(loaded.profile, "lab-http");
+        assert_eq!(loaded.state, TunnelState::Running);
+        assert_eq!(loaded.tunnel_pid, Some(12345));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn dead_pid_downgrades_state_to_stopped() {
+        let state = ProfileRuntimeState {
+            profile: "stale".to_string(),
+            mode: TunnelMode::Local,
+            local_bind: "127.0.0.1:8080".to_string(),
+            remote_bind: "127.0.0.1:9000".to_string(),
+            ssh_host: "203.0.113.10".to_string(),
+            ssh_port: 22,
+            state: TunnelState::Running,
+            supervisor_pid: Some(u32::MAX - 1),
+            tunnel_pid: Some(u32::MAX - 2),
+            started_at: Some(Utc::now()),
+            updated_at: Utc::now(),
+            restart_count: 0,
+            consecutive_failures: 0,
+            last_health: None,
+            recent_errors: vec![],
+        };
+        let eff = effective_state(state);
+        assert_eq!(eff.state, TunnelState::Stopped);
+        assert!(eff.tunnel_pid.is_none());
+    }
+
+    #[test]
+    fn rotating_log_writer_rotates_past_limit() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tetherctl-test-log-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let log_path = tmp_dir.join("tetherctl.log");
+
+        let writer = RotatingLogWriter::new(log_path.clone(), 64, 2);
+        let mut handle = writer.make_writer();
+        for i in 0..10 {
+            writeln!(handle, "evento-prueba-numero-{i:02}-abcdefghij").unwrap();
+        }
+        assert!(log_path.exists());
+        assert!(PathBuf::from(format!("{}.1", log_path.display())).exists());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}
