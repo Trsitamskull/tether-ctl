@@ -1,156 +1,272 @@
-# Capítulo 2 — Instalación en Linux y Windows
+# Capítulo 2 — Instalación paso a paso en Windows y Linux
 
-`tetherctl` es **un solo archivo ejecutable estático**: no necesitas instalar Python, Node, Git Bash ni `ssh.exe`.
+`tetherctl` es **un único archivo ejecutable estático**: no necesitas instalar Python, Node, Git Bash ni `ssh.exe`.
+A continuación tienes instrucciones **probadas y paso a paso** para cada consola de Windows (**PowerShell**, **CMD**, **Git Bash**) y cada distribución de Linux.
 
 ---
 
-## 1. Instalación recomendada en 1 comando (con verificación SHA-256)
+## 1. Instalación en Windows 10 / 11 / Server (`x86_64`)
 
-Los scripts instaladores descargan el paquete oficial desde GitHub Releases, **verifican obligatoriamente su firma `SHA256SUMS.txt`**, configuran la ruta y nunca sobrescriben un `tether.toml` existente.
+> **¿Qué consola usar para la TUI?** Para ver colores, bordes redondeados y gráficas con nitidez se recomienda **Windows Terminal** (preinstalada en Windows 11 o gratis en Microsoft Store). El binario funciona igual en PowerShell, CMD o Git Bash.
 
-### Linux (`x86_64`)
+### Opción 1A — PowerShell 5.1 / PowerShell 7 / Windows Terminal (recomendada)
 
-**Instalación para tu usuario (`~/.local/bin/tetherctl`, sin `sudo`):**
+El instalador oficial `install.ps1` descarga el ZIP, **verifica `SHA256SUMS.txt` con `Get-FileHash`**, ejecuta `Unblock-File`, actualiza tu `PATH` sin duplicados y funciona aunque tu equipo esté usando PowerShell clásico (`5.1`) o moderno (`7+`).
+
+#### Instalación para tu usuario (`%LOCALAPPDATA%\Programs\tetherctl\tetherctl.exe`, no requiere Administrador)
+1. Abre **PowerShell** (o Windows Terminal).
+2. Pega y ejecuta este comando completo (incluye `Tls12` para evitar errores TLS en PowerShell 5.1):
+   ```powershell
+   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+   irm https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1 | iex
+   ```
+3. Verifica que responde:
+   ```powershell
+   tetherctl --version
+   ```
+   *(Nota: `install.ps1` añade la ruta también a la sesión actual; si abres otra consola nueva ya quedará disponible en tu usuario).*
+
+#### Instalación global en `C:\tetherctl\` (OBLIGATORIA si usarás servicios en segundo plano sin sesión / `S4U`)
+1. Abre **PowerShell como Administrador** (clic derecho en el menú Inicio → *Terminal (Administrador)* o *Windows PowerShell (Administrador)*).
+2. Descarga y ejecuta con `-ExecutionPolicy Bypass` (evita bloqueos si Windows tiene la política de scripts en `Restricted`):
+   ```powershell
+   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+   $script = Join-Path $env:TEMP "install-tetherctl.ps1"
+   Invoke-WebRequest -UseBasicParsing "https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1" -OutFile $script
+   powershell -NoProfile -ExecutionPolicy Bypass -File $script -System
+   ```
+3. Cierra o abre una ventana nueva de Windows Terminal y verifica:
+   ```powershell
+   C:\tetherctl\tetherctl.exe --version
+   ```
+
+---
+
+### Opción 1B — Símbolo del sistema (`CMD` / `cmd.exe`)
+
+#### Método automático desde CMD (invoca el instalador verificado)
+- **Para tu usuario (CMD normal):**
+  ```bat
+  powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; irm https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1 | iex"
+  ```
+- **Global en `C:\tetherctl\` (CMD abierto como Administrador):**
+  ```bat
+  curl.exe -fsSL https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1 -o "%TEMP%\install-tetherctl.ps1" && powershell -NoProfile -ExecutionPolicy Bypass -File "%TEMP%\install-tetherctl.ps1" -System
+  ```
+
+#### Método manual 100% CMD (usando herramientas integradas de Windows 10/11: `curl.exe`, `certutil`, `tar.exe`)
+1. Crea carpeta temporal y descarga ZIP + checksums:
+   ```bat
+   mkdir "%TEMP%\tetherctl-dist" 2>nul
+   curl.exe -fsSL "https://github.com/Trsitamskull/tether-ctl/releases/latest/download/tetherctl-windows-x86_64.zip" -o "%TEMP%\tetherctl-dist\tetherctl-windows-x86_64.zip"
+   curl.exe -fsSL "https://github.com/Trsitamskull/tether-ctl/releases/latest/download/SHA256SUMS.txt" -o "%TEMP%\tetherctl-dist\SHA256SUMS.txt"
+   ```
+2. Verifica el hash SHA-256 (compara ambos resultados visualmente; deben ser idénticos):
+   ```bat
+   certutil -hashfile "%TEMP%\tetherctl-dist\tetherctl-windows-x86_64.zip" SHA256
+   findstr /i "tetherctl-windows-x86_64.zip" "%TEMP%\tetherctl-dist\SHA256SUMS.txt"
+   ```
+3. Descomprime en `C:\tetherctl\` con `tar.exe` nativo de Windows:
+   ```bat
+   mkdir C:\tetherctl 2>nul
+   tar.exe -xf "%TEMP%\tetherctl-dist\tetherctl-windows-x86_64.zip" -C C:\tetherctl
+   C:\tetherctl\tetherctl.exe --version
+   ```
+4. Añade `C:\tetherctl` al `PATH` **sin usar `setx PATH "%PATH%;..."`** *(en CMD `setx` trunca a 1024 caracteres y mezcla variables de sistema y usuario; añádelo limpiamente así)*:
+   ```bat
+   powershell -NoProfile -Command "$p=[Environment]::GetEnvironmentVariable('Path','User'); if($p -notlike '*C:\tetherctl*'){[Environment]::SetEnvironmentVariable('Path',($p.TrimEnd(';')+';C:\tetherctl'),'User')}"
+   ```
+
+---
+
+### Opción 1C — Git Bash en Windows (`MINGW64`)
+
+> **Importante:** en Git Bash, `install.sh` **no aplica** porque está hecho para Linux (`uname -s == Linux`). Usa alguno de estos dos métodos nativos para Windows:
+
+#### Método rápido desde Git Bash (llama a `install.ps1` protegiendo flags de MSYS)
+```bash
+MSYS_NO_PATHCONV=1 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; irm https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1 | iex"
+```
+*(Si instalas globalmente en `C:\tetherctl\`, abre Git Bash **como Administrador** y añade `-System` dentro del comando).*
+
+#### Método manual en Git Bash (con `curl`, `sha256sum` y `unzip`)
+```bash
+mkdir -p /tmp/tetherctl-dist && cd /tmp/tetherctl-dist
+curl -fsSLO https://github.com/Trsitamskull/tether-ctl/releases/latest/download/tetherctl-windows-x86_64.zip
+curl -fsSLO https://github.com/Trsitamskull/tether-ctl/releases/latest/download/SHA256SUMS.txt
+grep "tetherctl-windows-x86_64.zip" SHA256SUMS.txt | sha256sum -c -
+
+DEST="${LOCALAPPDATA}/Programs/tetherctl"   # o /c/tetherctl si prefieres global
+mkdir -p "$DEST"
+unzip -o tetherctl-windows-x86_64.zip -d "$DEST"
+"$DEST/tetherctl.exe" --version
+```
+> **Nota visual en Git Bash clásico (mintty):** la ventana clásica de Git Bash usa un emulador diferente al de Windows; para usar la TUI ejecuta `winpty "$DEST/tetherctl.exe"` o ábrela en **Windows Terminal**.
+
+---
+
+### Permisos de llaves SSH, SmartScreen y Windows Defender
+Si descargas manualmente el `.exe` o instalarás servicios en segundo plano (`S4U` / `--system`):
+```powershell
+# 1. Quitar marca de descarga de Internet (evita advertencias SmartScreen):
+Unblock-File -Path "C:\tetherctl\tetherctl.exe"
+
+# 2. (Opcional en equipos administrados) Excluir C:\tetherctl de escaneo continuo de Defender:
+Add-MpPreference -ExclusionPath "C:\tetherctl"
+
+# 3. Restringir lectura de llave privada SSH (equivalente Windows a chmod 600):
+New-Item -ItemType Directory -Force -Path "C:\tetherctl\keys" | Out-Null
+icacls "C:\tetherctl\keys\id_ed25519" /inheritance:r /grant:r "SYSTEM:(R)" "$($env:USERNAME):(R)"
+```
+*(Si Windows muestra el cuadro de **Windows Defender SmartScreen** al abrirlo por primera vez en modo gráfico, pulsa **Más información → Ejecutar de todas formas**, o usa `Unblock-File` / `install.ps1` que ya lo ejecuta).*
+
+---
+
+## 2. Instalación en Linux (`x86_64`)
+
+### Opción 2A — Instalador automático `install.sh` (todas las distros Linux `x86_64`)
+
+Verifica `SHA256SUMS.txt`, reemplaza el binario atómicamente (`.new` + `mv -f` para permitir actualizar aunque esté corriendo) y respeta cualquier `tether.toml` existente.
+
+#### 1. Para tu usuario (`~/.local/bin/tetherctl`, sin `sudo`)
 ```bash
 curl -fsSL https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.sh | sh
 ```
+Si al probar `tetherctl --version` dice `command not found`, añade `~/.local/bin` a tu shell:
+- **Bash (`~/.bashrc`):** `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc`
+- **Zsh (`~/.zshrc`):** `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc`
+- **Fish:** `fish_add_path ~/.local/bin`
 
-**Instalación global en el sistema (`/usr/local/bin/tetherctl`, recomendado para servicios `--system`):**
+#### 2. Global en el sistema (`/usr/local/bin/tetherctl`, recomendado para servicios `systemd --system`)
 ```bash
 curl -fsSL https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.sh | sh -s -- --system
+tetherctl --version
 ```
 
-**Comprobar que quedó listo:**
+#### 3. Instalar una versión específica (`--version`)
 ```bash
-tetherctl --version
-tetherctl --help
-```
-*(Si acabas de instalarlo para tu usuario y dice `command not found`, ejecuta `export PATH="$HOME/.local/bin:$PATH"` o abre una terminal nueva).*
-
----
-
-### Windows 10 / 11 (`x86_64`, PowerShell / Windows Terminal)
-
-> **Consejo visual:** usa **Windows Terminal** (viene preinstalada en Windows 11 o gratis en Microsoft Store) para ver los bordes redondeados y las gráficas de la TUI con total nitidez.
-
-**Instalación para tu usuario (`%LOCALAPPDATA%\Programs\tetherctl\tetherctl.exe`):**
-```powershell
-irm https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1 | iex
-```
-
-**Instalación global en `C:\tetherctl\` (recomendado para servicios en segundo plano sin sesión):**
-Abre PowerShell **como Administrador** y ejecuta:
-```powershell
-$script = Join-Path $env:TEMP "install-tetherctl.ps1"
-Invoke-WebRequest -UseBasicParsing "https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1" -OutFile $script
-& $script -System
-```
-Después abre una **ventana nueva** de PowerShell y verifica:
-```powershell
-tetherctl --version
+curl -fsSL https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.sh | sh -s -- --version v0.4.0 --system
 ```
 
 ---
 
-## 2. Paquetes nativos para Linux (`.deb` y `.rpm`)
-
-Si prefieres gestionar `tetherctl` con el gestor de paquetes de tu distribución:
-
-### Ubuntu / Debian (`.deb`)
+### Opción 2B — Paquete nativo `.deb` (Ubuntu / Debian / Linux Mint)
 ```bash
 VER="0.4.0"
+cd /tmp
 curl -fsSLO "https://github.com/Trsitamskull/tether-ctl/releases/download/v${VER}/tetherctl_${VER}_amd64.deb"
 curl -fsSLO "https://github.com/Trsitamskull/tether-ctl/releases/download/v${VER}/SHA256SUMS.txt"
-sha256sum -c --ignore-missing SHA256SUMS.txt
-sudo dpkg -i "tetherctl_${VER}_amd64.deb"
+
+# Verificación SHA-256 portable (filtra solo la línea del .deb):
+grep "tetherctl_${VER}_amd64.deb" SHA256SUMS.txt | sha256sum -c -
+
+sudo apt install -y "./tetherctl_${VER}_amd64.deb"   # o: sudo dpkg -i "tetherctl_${VER}_amd64.deb"
 tetherctl --version
 ```
 
-### Fedora / RHEL / Rocky (`.rpm`)
+---
+
+### Opción 2C — Paquete nativo `.rpm` (Fedora / RHEL / Rocky / AlmaLinux)
 ```bash
 VER="0.4.0"
+cd /tmp
 curl -fsSLO "https://github.com/Trsitamskull/tether-ctl/releases/download/v${VER}/tetherctl-${VER}-1.x86_64.rpm"
 curl -fsSLO "https://github.com/Trsitamskull/tether-ctl/releases/download/v${VER}/SHA256SUMS.txt"
-sha256sum -c --ignore-missing SHA256SUMS.txt
+
+grep "tetherctl-${VER}-1.x86_64.rpm" SHA256SUMS.txt | sha256sum -c -
 sudo dnf install -y "./tetherctl-${VER}-1.x86_64.rpm"
 tetherctl --version
 ```
 
 ---
 
-## 3. Instalación offline (sin Internet, usando una USB)
-
-Si vas a instalar en un equipo sin acceso directo a GitHub:
-1. Descarga en otra máquina `tetherctl-linux-x86_64.tar.gz` (o `.zip`), `SHA256SUMS.txt`, `install.sh` (o `install.ps1`) y cópialos a una carpeta `/media/usb/tetherctl/`.
-2. Ejecuta apuntando a esa carpeta:
-   - **Linux:**
-     ```bash
-     sudo sh /media/usb/tetherctl/install.sh --from-dir /media/usb/tetherctl --system
-     ```
-   - **Windows (PowerShell Administrador):**
-     ```powershell
-     & "E:\tetherctl\install.ps1" -FromDir "E:\tetherctl" -System
-     ```
-
----
-
-## 4. Permisos de llaves SSH y exclusión en Windows
-
-### En Linux
+### Opción 2D — Instalación manual desde `.tar.gz` (Arch, Alpine, openSUSE o sin `install.sh`)
 ```bash
-chmod 700 ~/.ssh
-chmod 600 ~/.ssh/id_ed25519
+mkdir -p /tmp/tetherctl-dist && cd /tmp/tetherctl-dist
+curl -fsSLO https://github.com/Trsitamskull/tether-ctl/releases/latest/download/tetherctl-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/Trsitamskull/tether-ctl/releases/latest/download/SHA256SUMS.txt
+grep "tetherctl-linux-x86_64.tar.gz" SHA256SUMS.txt | sha256sum -c -
+tar -xzf tetherctl-linux-x86_64.tar.gz
+sudo install -m 0755 tetherctl /usr/local/bin/tetherctl
+tetherctl --version
 ```
-*(Si usas ruta de sistema para servicios `--system`: `/etc/tetherctl/keys/id_ed25519` con `chmod 600`).*
 
-### En Windows
-Windows ignora `chmod`, así que debes restringir lectura de tu llave con `icacls` (y añadir exclusión si Defender bloquea el ejecutable descargado):
-```powershell
-Unblock-File C:\tetherctl\tetherctl.exe
-# Si usarás servicios en segundo plano:
-Add-MpPreference -ExclusionPath C:\tetherctl
-icacls C:\tetherctl\keys\id_ed25519 /inheritance:r /grant:r "SYSTEM:(R)" "$($env:USERNAME):(R)"
+#### Permisos de llaves SSH en Linux
+```bash
+chmod 700 ~/.ssh && chmod 600 ~/.ssh/id_ed25519
+# Si instalas servicios --system:
+sudo mkdir -p /etc/tetherctl/keys && sudo chmod 700 /etc/tetherctl/keys
+sudo chmod 600 /etc/tetherctl/keys/id_ed25519
 ```
 
 ---
 
-## 5. Compilar desde el código fuente (opcional)
+## 3. Instalación offline (sin Internet, desde memoria USB)
 
-Útil si quieres compilar tú mismo o estás en una arquitectura distinta (como Raspberry Pi ARM64):
+Descarga en un equipo con Internet el paquete de tu plataforma (`tetherctl-linux-x86_64.tar.gz` o `tetherctl-windows-x86_64.zip`), `SHA256SUMS.txt` y el script (`install.sh` o `install.ps1`) dentro de una carpeta `tetherctl/` en tu USB:
 
-- **Linux (`git` + `gcc` + Rust `stable`):**
+- **Linux (`--from-dir`):**
+  ```bash
+  sudo sh /media/usb/tetherctl/install.sh --from-dir /media/usb/tetherctl --system --yes
+  tetherctl --version
+  ```
+- **Windows PowerShell Administrador (`-FromDir`):**
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File "E:\tetherctl\install.ps1" -FromDir "E:\tetherctl" -System
+  C:\tetherctl\tetherctl.exe --version
+  ```
+- **Windows CMD Administrador (`-FromDir`):**
+  ```bat
+  powershell -NoProfile -ExecutionPolicy Bypass -File "E:\tetherctl\install.ps1" -FromDir "E:\tetherctl" -System
+  ```
+
+---
+
+## 4. Compilar desde el código fuente (opcional — sirve también para ARM64 / Raspberry Pi)
+
+- **Linux (`git` + `gcc` + Rust `>= 1.89`):**
   ```bash
   git clone https://github.com/Trsitamskull/tether-ctl.git
   cd tether-ctl
-  cargo build --release
+  cargo build --release --locked
   sudo install -m 0755 target/release/tetherctl /usr/local/bin/tetherctl
   ```
-- **Windows (PowerShell + Visual Studio Build Tools C++ + Rust `stable`):**
+- **Windows (PowerShell + Visual Studio Build Tools C++ + Rust `>= 1.89`):**
   ```powershell
   git clone https://github.com/Trsitamskull/tether-ctl.git
   cd tether-ctl
   $env:RUSTFLAGS = "-C target-feature=+crt-static"
-  cargo build --release --target x86_64-pc-windows-msvc
+  cargo build --release --locked --target x86_64-pc-windows-msvc
   New-Item -ItemType Directory -Force -Path "C:\tetherctl" | Out-Null
   Copy-Item target\x86_64-pc-windows-msvc\release\tetherctl.exe C:\tetherctl\tetherctl.exe
   ```
 
 ---
 
-## 6. Actualizar y desinstalar
+## 5. Actualizar y desinstalar limpiamente
 
-- **Actualizar:** vuelve a correr el mismo comando de instalación; reemplaza solo el ejecutable y respeta tu `tether.toml`.
+- **Actualizar:** vuelve a ejecutar el comando de instalación de tu plataforma; reemplaza solo el binario y mantiene intacto tu `tether.toml`.
 - **Desinstalar limpiamente:**
-  1. Detén y elimina servicios si los instalaste:
+  1. Si instalaste servicios persistentes, quítalos primero:
      ```bash
      tetherctl uninstall-service --profile <nombre> [--system]
      tetherctl uninstall-service --agent [--system]
      ```
-  2. (Opcional) Borra estados y logs locales (no toca VPS cloud): `tetherctl clean --all --yes`.
-  3. Borra el binario:
-     - **Linux (`.tar.gz`/`install.sh`):** `sh install.sh --uninstall` (o `--system`)
-     - **Linux (`.deb`/`.rpm`):** `sudo apt remove tetherctl` o `sudo dnf remove tetherctl`
-     - **Windows:** `& "$env:LOCALAPPDATA\Programs\tetherctl\install.ps1" -Uninstall` (o `-System`)
+  2. (Opcional) Borra estados y logs locales (no afecta VPS cloud): `tetherctl clean --all --yes`.
+  3. Elimina el binario según cómo lo instalaste:
+     - **Linux (`install.sh` usuario / `--system`):**
+       ```bash
+       curl -fsSL https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.sh | sh -s -- --uninstall
+       # O global:
+       curl -fsSL https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.sh | sh -s -- --uninstall --system
+       ```
+     - **Linux (`.deb` / `.rpm`):** `sudo apt remove tetherctl` o `sudo dnf remove tetherctl`
+     - **Windows PowerShell (usuario / `-System` como Admin):**
+       ```powershell
+       $s = Join-Path $env:TEMP "uninstall-tetherctl.ps1"
+       Invoke-WebRequest -UseBasicParsing "https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1" -OutFile $s
+       powershell -NoProfile -ExecutionPolicy Bypass -File $s -Uninstall         # añade -System si instalaste en C:\tetherctl
+       ```
 
 ---
 

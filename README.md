@@ -20,12 +20,21 @@ curl -fsSL https://github.com/Trsitamskull/tether-ctl/releases/latest/download/i
 ```
 También hay paquetes nativos **`.deb`** (Ubuntu/Debian) y **`.rpm`** (Fedora/RHEL) en [`Releases`](https://github.com/Trsitamskull/tether-ctl/releases/latest).
 
-### Windows 10 / 11 (`x86_64`, PowerShell / Windows Terminal)
-```powershell
-# Usuario actual (%LOCALAPPDATA%\Programs\tetherctl):
-irm https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1 | iex
-```
-*(Para instalación global en `C:\tetherctl\` con `-System`, instalación offline USB o compilación, ver [Capítulo 2 — Instalación](docs/02-instalacion.md)).*
+### Windows 10 / 11 (`x86_64`)
+- **PowerShell (usuario):**
+  ```powershell
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+  irm https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1 | iex
+  ```
+- **CMD (usuario):**
+  ```bat
+  powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; irm https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1 | iex"
+  ```
+- **Git Bash:**
+  ```bash
+  MSYS_NO_PATHCONV=1 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; irm https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1 | iex"
+  ```
+*(Para instalación global Administrador en `C:\tetherctl\` con `-System`, método manual CMD, instalación offline USB o compilación, ver [Capítulo 2 — Instalación](docs/02-instalacion.md)).*
 
 ---
 

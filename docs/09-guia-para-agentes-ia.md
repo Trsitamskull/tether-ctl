@@ -78,23 +78,29 @@ curl -fsSL https://github.com/Trsitamskull/tether-ctl/releases/latest/download/i
 tetherctl --version
 ```
 
-#### Opción B — Paquetes nativos `.deb` (Ubuntu/Debian) y `.rpm` (Fedora/RHEL)
+#### Opción B — Paquetes nativos `.deb` (Ubuntu/Debian), `.rpm` (Fedora/RHEL) y `.tar.gz` manual
 ```bash
-VER="0.4.0"
+VER="0.4.0" && cd /tmp
 
 # Debian / Ubuntu:
 curl -fsSLO "https://github.com/Trsitamskull/tether-ctl/releases/download/v${VER}/tetherctl_${VER}_amd64.deb"
 curl -fsSLO "https://github.com/Trsitamskull/tether-ctl/releases/download/v${VER}/SHA256SUMS.txt"
-sha256sum -c --ignore-missing SHA256SUMS.txt
-sudo dpkg -i "tetherctl_${VER}_amd64.deb"
+grep "tetherctl_${VER}_amd64.deb" SHA256SUMS.txt | sha256sum -c -
+sudo apt install -y "./tetherctl_${VER}_amd64.deb"
 
 # Fedora / RHEL / Rocky:
 curl -fsSLO "https://github.com/Trsitamskull/tether-ctl/releases/download/v${VER}/tetherctl-${VER}-1.x86_64.rpm"
 curl -fsSLO "https://github.com/Trsitamskull/tether-ctl/releases/download/v${VER}/SHA256SUMS.txt"
-sha256sum -c --ignore-missing SHA256SUMS.txt
+grep "tetherctl-${VER}-1.x86_64.rpm" SHA256SUMS.txt | sha256sum -c -
 sudo dnf install -y "./tetherctl-${VER}-1.x86_64.rpm"
+
+# Manual .tar.gz (Arch / Alpine / openSUSE):
+curl -fsSLO "https://github.com/Trsitamskull/tether-ctl/releases/latest/download/tetherctl-linux-x86_64.tar.gz"
+curl -fsSLO "https://github.com/Trsitamskull/tether-ctl/releases/latest/download/SHA256SUMS.txt"
+grep "tetherctl-linux-x86_64.tar.gz" SHA256SUMS.txt | sha256sum -c -
+tar -xzf tetherctl-linux-x86_64.tar.gz && sudo install -m 0755 tetherctl /usr/local/bin/tetherctl
 ```
-Ambos paquetes instalan el binario en `/usr/bin/tetherctl` (`0755`) y documentación en `/usr/share/doc/tetherctl/`.
+Los paquetes `.deb`/`.rpm` instalan el binario en `/usr/bin/tetherctl` (`0755`) y documentación en `/usr/share/doc/tetherctl/`.
 
 #### Opción C — Instalación offline USB o compilación desde fuente (Linux)
 ```bash
@@ -137,17 +143,42 @@ Parámetros de `install.ps1`:
 - `-Uninstall`: elimina `tetherctl.exe` y limpia la ruta del `PATH` conservando cualquier `tether.toml`.
 - `-NoPath`: no modifica `PATH`.
 
+#### PowerShell 5.1 / PowerShell 7 / Windows Terminal
 ```powershell
-# 1. Instalación por usuario (Windows Terminal / PowerShell):
+# 1. Instalación por usuario (%LOCALAPPDATA%\Programs\tetherctl):
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 irm https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1 | iex
 
-# 2. Instalación global en C:\tetherctl\ (PowerShell como Administrador — recomendada para Scheduled Tasks S4U):
+# 2. Instalación global en C:\tetherctl\ (PowerShell como Administrador — con -ExecutionPolicy Bypass):
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $s = Join-Path $env:TEMP "install-tetherctl.ps1"
 Invoke-WebRequest -UseBasicParsing "https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1" -OutFile $s
-& $s -System
+powershell -NoProfile -ExecutionPolicy Bypass -File $s -System
 
 # 3. Instalación offline USB (PowerShell como Administrador):
-& "E:\tetherctl\install.ps1" -FromDir "E:\tetherctl" -System
+powershell -NoProfile -ExecutionPolicy Bypass -File "E:\tetherctl\install.ps1" -FromDir "E:\tetherctl" -System
+```
+
+#### CMD / Símbolo del sistema (`cmd.exe`)
+```bat
+REM Automático usuario:
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; irm https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1 | iex"
+
+REM Automático global C:\tetherctl\ (CMD como Administrador):
+curl.exe -fsSL https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1 -o "%TEMP%\install-tetherctl.ps1" && powershell -NoProfile -ExecutionPolicy Bypass -File "%TEMP%\install-tetherctl.ps1" -System
+
+REM Manual puro CMD (curl.exe + certutil + tar.exe integrados; NUNCA usar setx PATH "%PATH%;..."):
+mkdir "%TEMP%\tetherctl-dist" C:\tetherctl 2>nul
+curl.exe -fsSL "https://github.com/Trsitamskull/tether-ctl/releases/latest/download/tetherctl-windows-x86_64.zip" -o "%TEMP%\tetherctl-dist\tetherctl-windows-x86_64.zip"
+curl.exe -fsSL "https://github.com/Trsitamskull/tether-ctl/releases/latest/download/SHA256SUMS.txt" -o "%TEMP%\tetherctl-dist\SHA256SUMS.txt"
+certutil -hashfile "%TEMP%\tetherctl-dist\tetherctl-windows-x86_64.zip" SHA256
+findstr /i "tetherctl-windows-x86_64.zip" "%TEMP%\tetherctl-dist\SHA256SUMS.txt"
+tar.exe -xf "%TEMP%\tetherctl-dist\tetherctl-windows-x86_64.zip" -C C:\tetherctl
+```
+
+#### Git Bash (`MINGW64` — `install.sh` es solo Linux; usar `MSYS_NO_PATHCONV=1` o ZIP manual)
+```bash
+MSYS_NO_PATHCONV=1 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; irm https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1 | iex"
 ```
 
 #### Opción B — Endurecimiento obligatorio en Windows (Defender, `icacls` y variables Machine)
