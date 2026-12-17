@@ -7,6 +7,8 @@
 ## 1. Estado actual del proyecto
 - **Versión activa:** `0.4.0` (`Cargo.toml`, `CHANGELOG.md`, `README.md`, `tether.toml.example`).
 - **Repositorio:** `Trsitamskull/tether-ctl` (rama principal `main`, licencia MIT).
+- **CI verificado en `v0.4.0` (`bff26b7`, run `49977741434`):** verde en `ubuntu-latest` y `windows-latest` (`cargo fmt --check`, `clippy -D warnings`, `cargo test --locked`, builds estáticos, empaquetado `.deb`/`.rpm` y smoke tests de `scripts/install.sh` y `scripts/install.ps1`).
+- **Manual autocontenido para agentes:** `docs/09-guia-para-agentes-ia.md` ampliado con instalación completa, esquemas TOML/CLI/RPC/disco y todos los playbooks de laboratorio (`2×2` OS + `PRU-005` con Apéndice).
 - **Releases previos verificados en GitHub:** `v0.3.0`, `v0.3.1`, `v0.3.2` (todos con binario estático Linux musl + Windows MSVC `+crt-static` + `SHA256SUMS.txt`). En `v0.4.0` se añaden paquetes `.deb` / `.rpm` e instaladores `install.sh` / `install.ps1`.
 
 ---

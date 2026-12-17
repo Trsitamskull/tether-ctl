@@ -76,7 +76,7 @@ Organizamos toda la guía en 9 capítulos progresivos: si estás empezando lee d
 | **6. Runbooks paso a paso** | **Los 4 combos Linux/Windows + Runbook completo de Endpoint Linux preconfigurado en sede remota (`PRU-005`)** + salvavidas USB + Apéndice | [`docs/06-runbooks-escenarios.md`](docs/06-runbooks-escenarios.md) |
 | **7. Cloud, costos y seguridad** | Vultr API, modos efímero/persistente, `max_cost_usd`, `audit.log`, `permitlisten` y por qué la herramienta es segura | [`docs/07-cloud-costos-y-seguridad.md`](docs/07-cloud-costos-y-seguridad.md) |
 | **8. Troubleshooting y FAQ** | *"Si te sale este error, significa esto y se arregla así"* + preguntas frecuentes de principiantes | [`docs/08-troubleshooting-y-faq.md`](docs/08-troubleshooting-y-faq.md) |
-| **9. Guía para Agentes de IA** | Códigos de salida, `--json`, protocolo JSON-RPC 2.0, esquemas en disco (`0600`) e invariantes técnicas | [`docs/09-guia-para-agentes-ia.md`](docs/09-guia-para-agentes-ia.md) |
+| **9. Guía para Agentes de IA** | **Manual autocontenido para agentes:** instalación, esquemas TOML/CLI/RPC/disco, todos los playbooks de laboratorio (`PRU-005`, combos OS), salvavidas y TUI | [`docs/09-guia-para-agentes-ia.md`](docs/09-guia-para-agentes-ia.md) |
 | **Reglas y Memoria para Agentes** | Reglas obligatorias al modificar código/docs y memoria persistente del proyecto | [`AGENTS.md`](AGENTS.md) · [`MEMORY.md`](MEMORY.md) |
 
 ---
