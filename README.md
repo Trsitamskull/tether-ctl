@@ -1,6 +1,6 @@
 # `tetherctl` (`tether-ctl`)
 
-> **Utilidad CLI/TUI multiplataforma en Rust (`v0.3.0`) para administrar túneles SSH locales (`-L`) e inversos (`-R`), con consola interactiva tipo k9s / Claude Code / Antigravity, control remoto de endpoints a través del VPS, aprovisionamiento automático en Vultr API v2, watchdog anti-zombi/anti-TTL/anti-sobrecosto, diagnóstico `doctor`, `attach` y reportes técnicos auditables.**
+> **Utilidad CLI/TUI multiplataforma en Rust (`v0.3.1`) para administrar túneles SSH locales (`-L`) e inversos (`-R`), con consola interactiva tipo k9s / Claude Code / Antigravity, control y remediación remota de endpoints vía canal de control independiente (`audit.log`), captura automática de diagnóstico offline (`diag`), aprovisionamiento automático en Vultr API v2, watchdog anti-zombi/anti-TTL/anti-sobrecosto, `doctor`, `attach` y reportes técnicos auditables.**
 
 Diseñada para **diagnóstico de conectividad y auditoría de infraestructura autorizada** en **Linux x86_64** y **Windows x86_64** (consola nativa, Windows Terminal, PowerShell o Git Bash), compilada como **un único binario estático** sin Python, Node ni runtimes externos (motor SSH `russh` embebido: no depende de `ssh.exe`).
 
@@ -13,14 +13,15 @@ Diseñada para **diagnóstico de conectividad y auditoría de infraestructura au
 3. [Arquitectura y matriz multiplataforma (Windows / Linux 2×2)](#arquitectura-y-matriz-multiplataforma-windows--linux-22)
 4. [Guía paso a paso: Endpoint Interno ↔ Equipo Externo (Linux & Windows)](#guía-paso-a-paso-endpoint-interno--equipo-externo-linux--windows)
 5. [Runbooks operativos por combinación de sistemas operativos](#runbooks-operativos-por-combinación-de-sistemas-operativos)
-6. [Instalación en Linux y Windows](#instalación-en-linux-y-windows)
-7. [Referencia completa de `tether.toml` y variables `TETHER_*`](#referencia-completa-de-tethertoml-y-variables-tether_)
-8. [Comandos CLI (`init`, `clean`, `attach`, `doctor`, `cloud`, `session`, `report`)](#comandos-cli-init-clean-attach-doctor-cloud-session-report)
-9. [Modos de vida, resiliencia con jitter y túneles por Ethernet](#modos-de-vida-resiliencia-con-jitter-y-túneles-por-ethernet)
-10. [Contratos de estado, logs rotativos y esquemas JSON/Reporte](#contratos-de-estado-logs-rotativos-y-esquemas-jsonreporte)
-11. [Guía de operación para Agentes de IA y automatización](#guía-de-operación-para-agentes-de-ia-y-automatización)
-12. [Seguridad, invariantes y puntos de extensión](#seguridad-invariantes-y-puntos-de-extensión)
-13. [Estructura del repositorio y licencia](#estructura-del-repositorio-y-licencia)
+6. [Runbook: Endpoint Linux preconfigurado en sede remota por Ethernet (acceso persistente y control remoto)](#runbook-endpoint-linux-preconfigurado-en-sede-remota-por-ethernet-acceso-persistente-y-control-remoto)
+7. [Instalación en Linux y Windows](#instalación-en-linux-y-windows)
+8. [Referencia completa de `tether.toml` y variables `TETHER_*`](#referencia-completa-de-tethertoml-y-variables-tether_)
+9. [Comandos CLI (`init`, `clean`, `attach`, `doctor`, `diag`, `remote`, `cloud`, `session`, `report`)](#comandos-cli-init-clean-attach-doctor-diag-remote-cloud-session-report)
+10. [Modos de vida, resiliencia con jitter y túneles por Ethernet](#modos-de-vida-resiliencia-con-jitter-y-túneles-por-ethernet)
+11. [Contratos de estado, logs rotativos y esquemas JSON/Reporte](#contratos-de-estado-logs-rotativos-y-esquemas-jsonreporte)
+12. [Guía de operación para Agentes de IA y automatización](#guía-de-operación-para-agentes-de-ia-y-automatización)
+13. [Seguridad, invariantes y puntos de extensión](#seguridad-invariantes-y-puntos-de-extensión)
+14. [Estructura del repositorio y licencia](#estructura-del-repositorio-y-licencia)
 
 ---
 
@@ -45,7 +46,7 @@ Al ejecutar `tetherctl` sin subcomandos (o `tetherctl tui`) se abre la **interfa
 
 ```text
 ╭──────────────────────────────────────────────────────────────────╮╭────────────────────────────────────╮
-│ tetherctl v0.3   Perfil: lab-http | 2026-12-16 22:15:08 UTC      ││ ⠋ Creando instancia cloud...       │
+│ tetherctl v0.3.1 Perfil: lab-http | 2026-12-16 22:15:08 UTC      ││ ⠋ Creando instancia cloud...       │
 │                  Costo: $0.0140 | TTL: 46h 00m | Salud: OK 200   ││ (o Toast / Canal ctrl: OK | 2s)    │
 ╰──────────────────────────────────────────────────────────────────╯╰────────────────────────────────────╯
 ╭─ ▶ Perfiles ───────────────╮╭─ Instancia Cloud / Costo y TTL ──────────────────────────────────────────╮
@@ -58,7 +59,7 @@ Al ejecutar `tetherctl` sin subcomandos (o `tetherctl tui`) se abre la **interfa
 ├─ Endpoints (Local/Remotos) ┤╭─ Túneles SSH ────────────────────────────────────────────────────────────╮
 │ [CTRL-OK] Este equipo      ││ PROFILE   MODE  LOCAL_BIND     REMOTE_BIND    PORT PID   STATE   UPTIME  │
 │ [OK] endpoint-c (running   ││ lab-http  local 127.0.0.1:8080 127.0.0.1:9000 8080 18422 running 2h00m   │
-│   | PID 4120 | HTTP 200)   ││ lab-eth   rev   127.0.0.1:8080 127.0.0.1:9000 8080 18510 running 18d4h   │
+│   | PID 4120 | HTTP 200)   ││ lab-eth   rev   <TARGET_IP>:80 127.0.0.1:9000 8080 18510 running 18d4h   │
 │                            │╰──────────────────────────────────────────────────────────────────────────╯
 │ (si cae muestra [CAIDO]    │╭─ Latencia HTTP (últimos 60 checks, actual: 24 ms) ───────────────────────╮
 │  en rojo con puerto ctrl)  ││ ▂▃▂▄▂▃▂▁▂▃▂▄▃▂▃▂▅▃▂▃▂▂▃▂▄▂▃▂▃▂▁▂▃▂▄▃▂▃▂▅▃▂▃▂▂▃▂▄▂▃▂▃▂▁▂▃▂▄▃▂▃▂▅▃▂▃   │
@@ -91,7 +92,11 @@ Overlay de **Paleta de Comandos** al pulsar **`:`** o **`Ctrl+P`** (inspirada en
 | **Iniciar / Detener túnel** | `s` / `x` | `start` / `stop` | Actúa sobre **Local** o sobre el **Endpoint Remoto** seleccionado |
 | **Flujo completo de sesión** | `S` | `session-start` | Crea VPS si no existe, configura SSH, arranca túnel y verifica health |
 | **Health check instantáneo** | `h` | `health` | Sonda local o RPC `health` remota; actualiza **Sparkline** y barra superior |
-| **Diagnóstico preflight (`doctor`)** | `D` | `doctor` | Abre modal coloreado (`PASS`/`WARN`/`FAIL`) con pruebas TCP, llave, `known_hosts` y cloud |
+| **Diagnóstico preflight (`doctor`)** | `D` | `doctor` | Abre modal coloreado (`PASS`/`WARN`/`FAIL`); en Remoto ejecuta **`remote doctor`** dentro del endpoint |
+| **Snapshot diagnóstico offline (`diag`)** | `g` | `diag` | En Local captura snapshot `state/diag/` sin requerir red; en Remoto consulta **`remote diag --latest`** |
+| **Exportar / Descargar diagnóstico** | — | `diag-export` | En Local genera `.tar.gz` USB-ready con `SHA256SUMS.txt`; en Remoto descarga con **`remote diag pull`** a `./diag-<endpoint>/` |
+| **Sonda de destino y red remota** | — | `remote-probe` / `remote-network` | Ejecuta sonda TCP/HTTP o resumen de red (`ip`, DHCP, DNS, rutas) dentro del endpoint remoto vía RPC |
+| **Recargar / Reiniciar perfil remoto** | — | `remote-reload` / `remote-restart` | Con modal de confirmación (`allow_remote_admin = true`, registrado en `audit.log`) |
 | **Crear o Recrear instancia Vultr** | `c` | `cloud-create` | Con spinner en barra superior, backoff de reintentos y limpieza si falla |
 | **Destruir instancia Vultr** | `d` | `cloud-destroy` | Confirmación modal en Local; **doble confirmación** en Endpoint Remoto |
 | **Limpiar huérfanas Vultr (`reap`)** | — | `cloud-reap` | Busca y destruye instancias con `label_prefix` sin estado local |
@@ -164,7 +169,7 @@ El endpoint interno empuja el canal de control (`tetherctl agent`) y uno o más 
    listen = "127.0.0.1:9010"
    control_port = 9010
    token_env = "TETHER_AGENT_TOKEN"
-   ssh_host = "149.28.100.218"   # o dominio DuckDNS / "auto"
+   ssh_host = "<VPS_IP>"   # o dominio DuckDNS / "auto"
    ssh_port = 8080
    ssh_user = "root"
    identity_file = "/home/usuario/.ssh/id_ed25519"
@@ -209,7 +214,7 @@ El endpoint interno empuja el canal de control (`tetherctl agent`) y uno o más 
    listen = "127.0.0.1:9010"
    control_port = 9010
    token_env = "TETHER_AGENT_TOKEN"
-   ssh_host = "149.28.100.218"
+   ssh_host = "<VPS_IP>"
    ssh_port = 8080
    ssh_user = "root"
    identity_file = "C:\\tetherctl\\keys\\id_ed25519"
@@ -252,7 +257,7 @@ El equipo externo consulta y controla remotamente al endpoint interno mediante *
 
 ```toml
 [endpoints.endpoint-c]
-vps_host = "149.28.100.218"
+vps_host = "<VPS_IP>"
 vps_port = 8080
 vps_user = "root"
 identity_file = "~/.ssh/id_ed25519"   # opcional: si se omite usa ssh-agent
@@ -261,7 +266,7 @@ token_env = "TETHER_AGENT_TOKEN"
 
 [profiles.salto-desde-vps]
 mode = "local"
-ssh_host = "149.28.100.218"
+ssh_host = "<VPS_IP>"
 ssh_port = 8080
 ssh_user = "root"
 identity_file = "~/.ssh/id_ed25519"
@@ -853,7 +858,7 @@ auto_destroy_on_stop = false
 **`tether.toml` mínimo del Controlador Externo (ejemplo del laboratorio):**
 ```toml
 [endpoints.endpoint-c]
-vps_host = "149.28.100.218"
+vps_host = "<VPS_IP>"
 vps_port = 8080
 vps_user = "root"
 identity_file = "~/.ssh/id_ed25519"
@@ -861,6 +866,510 @@ control_port = 9010
 token_env = "TETHER_AGENT_TOKEN"
 
 [profiles.visionweb-local]
+mode = "local"
+ssh_host = "<VPS_IP>"
+ssh_port = 8080
+ssh_user = "root"
+identity_file = "~/.ssh/id_ed25519"
+local_bind = "127.0.0.1:8080"
+remote_bind = "127.0.0.1:9000"
+health_url = "http://127.0.0.1:8080/visionweb/login.php"
+check_interval_secs = 20
+max_failures = 3
+cloud_ttl_hours = 0
+auto_destroy_on_stop = false
+remote_agent = "endpoint-c"
+```
+
+---
+
+## Runbook: Endpoint Linux preconfigurado en sede remota por Ethernet (acceso persistente y control remoto)
+
+Este runbook documenta el despliegue de laboratorio autorizado (`PRU-005`) en el que un computador **Linux se preconfigura antes de ser entregado a un compañero funcionario en una sede remota**. Al conectar el cable Ethernet institucional y encender el equipo, el equipo levanta automáticamente su canal de control y el túnel inverso persistente hacia el VPS relay **sin intervención manual, sin iniciar sesión y sin abrir terminales**. Si el túnel de datos o la red fallan, el equipo soporta **diagnóstico y remediación remota** cuando el canal de control sigue vivo, y deja **snapshots offline rotativos exportables por USB** como salvavidas físico cuando la red del sitio bloquea toda salida.
+
+> **Marcadores del flujo principal:** usa `<VPS_IP>`, `<SSH_PORT>`, `<CONTROL_PORT>`, `<REMOTE_BIND_PORT>`, `<LOCAL_BIND_PORT>`, `<INTERNAL_TARGET_IP>`, `<INTERNAL_TARGET_PORT>`, `<INTERNAL_HOSTNAME>` y `<TOKEN>` al adaptar este runbook. Los valores concretos del entorno de pruebas aparecen únicamente en el **[Apéndice: Ejemplo del laboratorio (`PRU-005`)](#apéndice-ejemplo-del-laboratorio-pru-005-datos-reales-de-referencia)** al final de esta sección.
+
+### Sección A — Arquitectura y semántica `reverse`
+
+```text
+  SEDE REMOTA (Red institucional Ethernet)            INTERNET (VPS Relay)               EQUIPO AUDITOR (Externo, ej. Fedora)
+┌───────────────────────────────────────────┐      ┌───────────────────────────┐      ┌────────────────────────────────────────┐
+│ Servicio interno objetivo                 │      │ sshd escuchando en:       │      │ tetherctl (TUI o CLI remote/attach)    │
+│  http://<INTERNAL_TARGET_IP>:<PORT>/...   │      │  :22 y :<SSH_PORT>        │      │                                        │
+│  o <INTERNAL_HOSTNAME>:<PORT>             │      │  AllowTcpForwarding yes   │      │ Canal de control [endpoints.<nombre>]: │
+│              ▲                            │      │  GatewayPorts no          │      │  -L 127.0.0.1:<port> ─► 127.0.0.1:9010 │
+│              │ TCP interno                │      │                           │      │  (doctor, diag, probe-target, network, │
+│ ┌────────────┴──────────────────────────┐ │      │ Binds loopback (VPS):     │      │   reload-config, set-local-bind, etc.) │
+│ │ Endpoint Linux preconfigurado         │ │      │  127.0.0.1:<CONTROL_PORT> │◄─-L──┤                                        │
+│ │ 1) systemd: tetherctl-agent           ├─┼──-R──►   (ej. 9010)              │      │ Túnel local [profiles.<local>]:        │
+│ │    JSON-RPC 2.0 127.0.0.1:<CTRL>      │ │      │                           │      │  -L 127.0.0.1:<LOCAL_BIND_PORT>        │
+│ │ 2) systemd: tetherctl-<perfil> (rev)  ├─┼──-R──► 127.0.0.1:<REMOTE_BIND>   │◄─-L──┤     ─► 127.0.0.1:<REMOTE_BIND_PORT>    │
+│ │ 3) Fallback offline: state/diag/*.json│ │      │   (ej. 9000)              │      │  http://127.0.0.1:<LOCAL_BIND_PORT>/   │
+│ └───────────────────────────────────────┘ │      └───────────────────────────┘      └────────────────────────────────────────┘
+└───────────────────────────────────────────┘
+```
+
+1. **Los tres puertos del flujo:**
+   - `ssh_port` / `tunnel_ports` (ej. `<SSH_PORT>` = `8080`): puerto SSH público del VPS usado tanto por el agente como por el perfil `reverse` (útil cuando el firewall de salida del sitio bloquea `:22` o `:443`).
+   - `remote_bind` (ej. `127.0.0.1:<REMOTE_BIND_PORT>` = `127.0.0.1:9000`): socket en el **loopback del VPS** donde el túnel `reverse` expone el servicio interno.
+   - `control_port` (ej. `<CONTROL_PORT>` = `9010`): socket en el **loopback del VPS** reservado exclusivamente al agente JSON-RPC (`tetherctl agent`).
+2. **Semántica explícita de `mode = "reverse"`:**
+   - En modo `reverse`, `local_bind` **NO es la IP local donde escucha `tetherctl`**, sino el **destino TCP alcanzable DESDE el endpoint interno** (por ejemplo `<INTERNAL_TARGET_IP>:<INTERNAL_TARGET_PORT>` o `<INTERNAL_HOSTNAME>:80`, nunca `127.0.0.1:8080` salvo que el servicio web viva en el propio equipo interno).
+   - `remote_bind` es el bind `127.0.0.1:<REMOTE_BIND_PORT>` en el VPS hacia donde se reenvían las conexiones destinadas a `local_bind`.
+   - `health_url` en el endpoint interno apunta directamente al servicio interno (`http://<INTERNAL_TARGET_IP>/...`) para que el endpoint verifique si alcanza el objetivo sin depender del salto externo.
+3. **Independencia del canal de control:** `tetherctl agent` mantiene su propio forward `-R 127.0.0.1:<CONTROL_PORT>:127.0.0.1:<CONTROL_PORT>` separado del perfil `reverse` de datos. Incluso si el túnel de datos cae o el destino interno cambia de IP/DNS, el auditor puede ejecutar `remote doctor`, `remote diag`, `remote probe-target` o `remote set-local-bind` + `reload-config` desde el exterior sin pedir acceso físico ni abrir shell SSH interactivo.
+
+---
+
+### Sección B — Preparación previa del Linux (antes de entregarlo al compañero)
+
+#### 1. Requisitos de hardware, BIOS y sistema operativo
+- **BIOS / UEFI:** activa **`Restore on AC Power Loss = Power On`** (o *AC Back = Always On*) para que el equipo arranque solo tras cortes eléctricos; activa opcionalmente **Wake-on-LAN** en el adaptador Ethernet.
+- **Deshabilitar suspensión automática del equipo:**
+  ```bash
+  sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
+  ```
+- **SO y red:** Ubuntu / Debian / Fedora actualizado con interfaz Ethernet cableada configurada por DHCP (o reserva DHCP institucional), sincronización horaria NTP activa (`timedatectl set-ntp true`) y cuenta `root`/administrador local para servicios `--system`.
+
+#### 2. Instalación del binario estático y verificación
+```bash
+# Descarga o copia el binario estático x86_64 release (sin Python/Node/ssh.exe requerido):
+sudo install -m 0755 ./tetherctl /usr/local/bin/tetherctl
+sudo mkdir -p /etc/tetherctl/keys
+tetherctl --version
+```
+
+#### 3. Llaves SSH, `known_hosts` y token (`TETHER_AGENT_TOKEN`)
+Nunca guardes contraseñas ni tokens en `tether.toml`.
+```bash
+# 1. Llave Ed25519 dedicada sin passphrase para operación desatendida en arranque:
+sudo ssh-keygen -t ed25519 -f /etc/tetherctl/keys/id_ed25519 -N "" -C "tetherctl-sede-remota"
+sudo chmod 700 /etc/tetherctl/keys
+sudo chmod 600 /etc/tetherctl/keys/id_ed25519
+sudo chmod 644 /etc/tetherctl/keys/id_ed25519.pub
+
+# 2. Pre-poblar known_hosts del sistema (evita problemas de ~ en servicios SYSTEM):
+sudo ssh-keyscan -p <SSH_PORT> -H <VPS_IP> | sudo tee -a /etc/tetherctl/known_hosts
+sudo chmod 644 /etc/tetherctl/known_hosts
+
+# 3. Generar token aleatorio largo (anótalo de forma segura para el equipo externo):
+openssl rand -hex 32
+```
+- **Alta en el VPS (`/root/.ssh/authorized_keys`):** copia `/etc/tetherctl/keys/id_ed25519.pub`. Si el VPS fue creado con `tetherctl cloud create` (`v0.3.1+`), `cloud-init` ya restringe la llave con `restrict,port-forwarding,permitlisten="127.0.0.1:<p>"` para todos los `tunnel_ports`, `remote_bind` y `control_port`. Si el VPS se preparó manualmente, asegúrate de permitir tanto `<REMOTE_BIND_PORT>` como `<CONTROL_PORT>` en `permitlisten` (o no omitir `<CONTROL_PORT>`, o el `-R` del agente será rechazado).
+- **Persistir el token fuera de `tether.toml`:** una vez instalado el servicio `tetherctl-agent`, inyecta el token en su drop-in de `systemd` con permisos `0600` (o usa el keyring del SO):
+  ```bash
+  sudo systemctl edit tetherctl-agent.service
+  # Añade:
+  # [Service]
+  # Environment="TETHER_AGENT_TOKEN=<TOKEN>"
+  ```
+
+#### 4. `/etc/tetherctl/tether.toml` completo del endpoint Linux
+```toml
+[agent]
+listen = "127.0.0.1:<CONTROL_PORT>"      # ej. 127.0.0.1:9010
+control_port = <CONTROL_PORT>            # ej. 9010
+token_env = "TETHER_AGENT_TOKEN"
+ssh_host = "<VPS_IP>"
+ssh_port = <SSH_PORT>                    # ej. 8080
+ssh_user = "root"
+identity_file = "/etc/tetherctl/keys/id_ed25519"
+known_hosts_file = "/etc/tetherctl/known_hosts"
+profiles = ["lab-remote-linux"]
+allow_remote_destroy = false             # seguridad: nunca destruir el VPS remotamente desde aquí
+allow_remote_admin = true                # habilita remediación RPC segura (sin shell)
+remote_admin_allowlist = [
+  "local_bind",
+  "remote_bind",
+  "health_url",
+  "tunnel_ports",
+  "check_interval_secs",
+  "max_failures",
+  "keepalive_jitter_secs",
+]
+audit_log = true                         # registra toda acción RPC en state/audit.log (0600)
+name = "endpoint-sede-remota"
+
+[diag]
+enabled = true                           # captura snapshots automáticos offline al fallar
+on_fail = true
+max_snapshots = 5
+interval_secs = 60
+include_system_info = true
+max_snapshot_bytes = 262144              # 256 KiB máximo por snapshot
+
+[profiles.lab-remote-linux]
+mode = "reverse"
+ssh_host = "<VPS_IP>"
+ssh_port = <SSH_PORT>                    # ej. 8080
+tunnel_ports = [8080, 443, 22]           # orden de fallback; el VPS debe escuchar y permitir ufw en estos puertos
+ssh_user = "root"
+identity_file = "/etc/tetherctl/keys/id_ed25519"
+known_hosts_file = "/etc/tetherctl/known_hosts"
+# Destino interno alcanzable DESDE este Linux (puede usarse hostname interno o IP fija):
+local_bind = "<INTERNAL_TARGET_IP>:<INTERNAL_TARGET_PORT>"
+# Alternativa por DNS interno (se resuelve dentro del endpoint):
+# local_bind = "<INTERNAL_HOSTNAME>:<INTERNAL_TARGET_PORT>"
+remote_bind = "127.0.0.1:<REMOTE_BIND_PORT>"    # ej. 127.0.0.1:9000 en el VPS
+health_url = "http://<INTERNAL_TARGET_IP>/visionweb/login.php"
+check_interval_secs = 20
+max_failures = 3
+keepalive_jitter_secs = 3                # ServerAliveInterval variable entre 12s y 18s
+backend = "russh"                        # motor embebido; no requiere OpenSSH cliente
+cloud_ttl_hours = 0                      # persistente (semanas o meses sin autodestrucción)
+auto_destroy_on_stop = false
+label_prefix = "tether"
+# proxy_command = "nc -X connect -x <PROXY_HOST>:8080 %h %p"  # SOLO si la sede exige proxy HTTP CONNECT
+```
+Protege el archivo de configuración:
+```bash
+sudo chmod 600 /etc/tetherctl/tether.toml
+```
+
+#### 5. Validación previa antes de entregar (sin red interna aún)
+Antes de empacar o enviar el equipo (cuando todavía no ves `<INTERNAL_TARGET_IP>`), valida la sintaxis estricta `deny_unknown_fields`, los permisos de la llave, `known_hosts` y el estado offline con **`--skip-network`** (o **`--offline`**):
+```bash
+sudo tetherctl --config /etc/tetherctl/tether.toml doctor --profile lab-remote-linux --skip-network
+sudo tetherctl --config /etc/tetherctl/tether.toml doctor --profile lab-remote-linux --skip-network --json
+```
+También puedes verificar que el binario responde y capturar un snapshot de referencia inicial (`boot`/`manual`):
+```bash
+tetherctl --version
+sudo TETHER_AGENT_TOKEN="<TOKEN>" tetherctl --config /etc/tetherctl/tether.toml diag collect --profile lab-remote-linux --reason manual
+```
+
+#### 6. Instalación de servicios persistentes `systemd` (como `root`, una sola vez)
+```bash
+# 1. Revisar unidades generadas con --dry-run antes de instalar:
+sudo tetherctl --config /etc/tetherctl/tether.toml install-service --agent --system --dry-run
+sudo tetherctl --config /etc/tetherctl/tether.toml install-service --profile lab-remote-linux --system --dry-run
+
+# 2. Instalar ambos servicios a nivel de sistema:
+sudo tetherctl --config /etc/tetherctl/tether.toml install-service --agent --system
+sudo tetherctl --config /etc/tetherctl/tether.toml install-service --profile lab-remote-linux --system
+
+# 3. Cargar TETHER_AGENT_TOKEN en el servicio del agente:
+sudo systemctl edit tetherctl-agent.service
+# (Añade [Service] y Environment="TETHER_AGENT_TOKEN=<TOKEN>")
+sudo chmod 600 /etc/systemd/system/tetherctl-agent.service.d/override.conf
+sudo systemctl daemon-reload && sudo systemctl restart tetherctl-agent.service
+```
+Verifica que los archivos en `/etc/systemd/system/tetherctl-*.service` contienen:
+- `After=network-online.target` y `Wants=network-online.target`
+- `ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do nc -z <VPS_IP> <SSH_PORT> && exit 0; sleep 2; done; exit 1'` (asegúrate de tener `netcat-openbsd`/`nmap-ncat` instalado para `nc`, o adapta el `ExecStartPre` si tu distro no lo trae)
+- `Restart=always`, `RestartSec=5`, `WantedBy=multi-user.target`
+- **Nota si usas servicios de usuario (sin `--system`):** ejecuta `sudo loginctl enable-linger <usuario>` para que el servicio no dependa de una sesión iniciada.
+- **Nota sobre `--watchdog`:** en modo persistente (`cloud_ttl_hours = 0`) **NO** hace falta instalar `install-service --watchdog`; ese servicio solo aplica a instancias cloud efímeras con TTL/costo límite.
+
+#### 7. Checklist de entrega al compañero
+- [ ] Equipo Linux + cable Ethernet + cargador + etiqueta visible: *"Prueba de conectividad autorizada — NO desconectar ni cambiar configuración"*.
+- [ ] BIOS con `Restore on AC Power Loss = Power On` y suspensión deshabilitada.
+- [ ] `tetherctl --config /etc/tetherctl/tether.toml doctor --profile lab-remote-linux --skip-network` en `PASS`.
+- [ ] Servicios `tetherctl-agent.service` y `tetherctl-lab-remote-linux.service` en `enabled`.
+- [ ] Token `TETHER_AGENT_TOKEN` anotado para el equipo externo del auditor.
+- **Instrucción única para el compañero:** *"Conecta el cable Ethernet, enciende el equipo y espera 2–3 minutos; no necesitas iniciar sesión ni abrir ninguna aplicación; si se reinicia, se recupera solo."*
+- **Qué NO hacer:** no cambiar cables/puertos Ethernet tras validar, no suspender/apagar el equipo manualmente ni modificar red o software.
+
+---
+
+### Sección C — Comportamiento al conectar Ethernet en la nueva sede
+
+1. **Secuencia automática de arranque:** `network-online.target` espera la concesión DHCP → `ExecStartPre` comprueba salida TCP a `<VPS_IP>:<SSH_PORT>` → `tetherctl-agent` levanta su `-R 127.0.0.1:<CONTROL_PORT>` → `tetherctl-lab-remote-linux` levanta `-R 127.0.0.1:<REMOTE_BIND_PORT>` hacia `<INTERNAL_TARGET_IP>:<INTERNAL_TARGET_PORT>` → watchdog y `health_url` sondean cada `20s`. Si cualquier paso inicial falla, `diag` guarda automáticamente un snapshot `reason="boot"`/`"fail"` en `state/diag/` sin frenar los reintentos.
+2. **Cortes de cable, caídas de enlace o apagones:** si desconectan Ethernet o cae la red, el keepalive (`ServerAliveInterval` con jitter ±`3s`) y el watchdog anti-zombi (3 fallos cada 20s) matan la sesión colgada y reintentan indefinidamente con backoff exponencial `3, 5, 10, 20, 30s` (±20% jitter). Si se corta la electricidad y vuelve, el equipo enciende solo (BIOS) y `systemd` reactiva ambos servicios sin intervención.
+3. **Cambio de IP interna o resolución DNS en la sede:**
+   - Si configuras `local_bind = "<INTERNAL_HOSTNAME>:<INTERNAL_TARGET_PORT>"`, `tetherctl` resuelve el hostname **dentro del Linux remoto** al abrir el canal `direct-tcpip`.
+   - Para comprobarlo localmente o por remediación remota: `getent hosts <INTERNAL_HOSTNAME>` y `curl -v http://<INTERNAL_TARGET_IP>/visionweb/login.php`.
+   - Si necesitas conmutar remotamente entre IP y hostname o cambiar el salto VPS: usa `tetherctl remote --endpoint sede-remota set-local-bind ... --yes` + `reload-config --yes` (o `set-host` para el VPS).
+4. **Control de puertos 802.1X / Port Security / VLAN:** si los switches de la sede exigen autenticación 802.1X o asignan el puerto a una VLAN aislada (invitados), el endpoint no obtendrá ruta hacia `<INTERNAL_TARGET_IP>` ni hacia el VPS hasta que el puerto quede autorizado en la VLAN correcta. Verifica primero conectividad local y consulta el snapshot `diag` (checks `dhcp`, `dns_internal`, `target_tcp`, `vps_ssh_port`).
+
+---
+
+### Sección D — Operación, diagnóstico y remediación remota desde el equipo externo (CLI y TUI)
+
+En el equipo del auditor (ej. Fedora o Windows Terminal), configura `[endpoints.sede-remota]` y el perfil local correspondiente en `tether.toml`:
+
+```toml
+[endpoints.sede-remota]
+vps_host = "<VPS_IP>"
+vps_port = <SSH_PORT>                    # ej. 8080
+vps_user = "root"
+identity_file = "~/.ssh/id_ed25519"
+control_port = <CONTROL_PORT>            # ej. 9010
+token_env = "TETHER_AGENT_TOKEN"
+
+[profiles.lab-http]
+mode = "local"
+ssh_host = "<VPS_IP>"
+ssh_port = <SSH_PORT>
+ssh_user = "root"
+identity_file = "~/.ssh/id_ed25519"
+local_bind = "127.0.0.1:<LOCAL_BIND_PORT>"      # ej. 127.0.0.1:8080 en el externo
+remote_bind = "127.0.0.1:<REMOTE_BIND_PORT>"    # ej. 127.0.0.1:9000 en el VPS
+health_url = "http://127.0.0.1:<LOCAL_BIND_PORT>/visionweb/login.php"
+remote_agent = "sede-remota"
+cloud_ttl_hours = 0
+auto_destroy_on_stop = false
+```
+
+#### Flujo operativo por CLI (`TETHER_AGENT_TOKEN` exportado)
+
+```bash
+export TETHER_AGENT_TOKEN="<TOKEN>"
+
+# 1. Consultar estado y salud del endpoint remoto sin tocarlo
+tetherctl remote list
+tetherctl remote --endpoint sede-remota status --json
+tetherctl remote --endpoint sede-remota health --profile lab-remote-linux
+tetherctl remote --endpoint sede-remota logs --tail 80
+tetherctl remote --endpoint sede-remota report --profile lab-remote-linux --pru-id PRU-005
+
+# 2. Diagnóstico profundo dentro del endpoint remoto (cuando hay dudas o fallos)
+tetherctl remote --endpoint sede-remota doctor --profile lab-remote-linux --json
+tetherctl remote --endpoint sede-remota diag --profile lab-remote-linux --latest --json
+tetherctl remote --endpoint sede-remota diag pull --endpoint sede-remota --profile lab-remote-linux --out ./diag-sede-remota
+tetherctl remote --endpoint sede-remota probe-target --profile lab-remote-linux --json
+tetherctl remote --endpoint sede-remota network --json
+
+# 3. Remediación remota segura (requiere allow_remote_admin = true + --yes)
+tetherctl remote --endpoint sede-remota set-local-bind --profile lab-remote-linux --bind <INTERNAL_TARGET_IP>:<INTERNAL_TARGET_PORT> --yes
+tetherctl remote --endpoint sede-remota set-profile-option --profile lab-remote-linux --key tunnel_ports --value '[8080,443]' --yes
+tetherctl remote --endpoint sede-remota reload-config --yes
+tetherctl remote --endpoint sede-remota restart-profile --profile lab-remote-linux --yes
+
+# 4. Traer el túnel a tu localhost esperando a que el remoto esté activo y verificar HTTP
+tetherctl attach --profile lab-http --wait --timeout 120
+curl -v http://127.0.0.1:<LOCAL_BIND_PORT>/visionweb/login.php
+# Esperado: HTTP/1.1 200 OK y cabeceras whitelisted (Server, X-Powered-By, Content-Type)
+```
+
+#### Cómo hacer lo mismo paso a paso desde la TUI (`tetherctl`)
+
+1. Abre la TUI completa en el equipo externo: `tetherctl --config tether.toml`.
+2. Pulsa **`Tab`** hasta enfocar el panel **`Endpoints (Local/Remotos)`** y selecciona **`[OK] sede-remota`** con `j`/`k` o flechas.
+3. Con el endpoint remoto seleccionado puedes ejecutar todo sin salir de la pantalla:
+   - **`s` / `x` / `h`**: iniciar, detener o lanzar health check remoto del perfil.
+   - **`D`**: ejecuta **`remote doctor`** dentro del Linux remoto y abre el modal coloreado (`PASS`/`WARN`/`FAIL`).
+   - **`g`**: consulta el último snapshot **`remote diag --latest`** con estado de enlace, DHCP, DNS interno y acciones sugeridas.
+   - **`L`**: descarga las últimas 80 líneas sanitizadas de log del agente remoto.
+   - **`R`**: abre el reporte Markdown remoto; dentro del popup **`y`** copia al portapapeles y **`w`** exporta Markdown + JSON a disco.
+   - **`:`** (Paleta de Comandos) y escribe:
+     - `diag-export`: ejecuta **`remote diag pull`** y guarda todos los snapshots/estado/logs en `./diag-sede-remota/`.
+     - `remote-probe`: lanza `probe_target` TCP/HTTP desde el Linux interno hacia `<INTERNAL_TARGET_IP>`.
+     - `remote-network`: muestra interfaz, rutas, DNS y alcance al VPS en el endpoint remoto.
+     - `remote-reload` / `remote-restart`: recarga `tether.toml` o reinicia el perfil remoto tras modal de confirmación (`audit.log`).
+   - **`P`**: **Botón de Pánico** para detener túneles activos en emergencia.
+
+#### Qué se puede manipular remotamente vs qué requiere acceso físico
+
+| Capacidad | Vía `remote` (sin tocar el Linux) | Seguridad / Restricción aplicada | Requiere acceso físico al Linux |
+| --- | --- | --- | --- |
+| Consultar estado, health, logs, reporte, `doctor`, `diag`, `diag pull`, `probe-target`, `network` | **Sí** (siempre que el canal `-R <CONTROL_PORT>` viva) | Solo token válido (`hello`); sin shell; cabeceras whitelisted | No |
+| Cambiar `local_bind`, `remote_bind`, `health_url`, `tunnel_ports`, `check_interval_secs`, `max_failures`, `keepalive_jitter_secs` | **Sí** (`set-local-bind`, `set-profile-option`, `set-host`, `reload-config`) | Requiere `allow_remote_admin = true`, validación contra `remote_admin_allowlist`, `--yes` (`-32002` si falta), límite `10 req/min` y registro en `state/audit.log` (`0600`) | No |
+| Reiniciar perfil o agente, instalar/quitar servicio, limpiar `known_hosts` | **Sí** (`restart-profile`, `restart-agent`, `install-service`, `uninstall-service`, `forget-host-key`) | Requiere `allow_remote_admin = true`, `--yes` y `audit.log` | No |
+| Cambiar `ssh_user`, `identity_file`, `token_env`, rutas fuera de `tether.toml` o ejecutar shell remota | **NUNCA permitido** | Bloqueado por diseño (sin shell/exec y allowlist estricta) | **Sí** (rotar llaves SSH o actualizar el binario `tetherctl`) |
+| Ajustar BIOS, cable Ethernet, switch 802.1X/VLAN o firewall perimetral que bloquea toda salida | **No** (canal de control sin red) | `diag` captura el motivo offline automáticamente | **Sí** (usar salvavidas físico USB) |
+
+---
+
+#### Captura automática de diagnóstico (`diag`), prioridad en 3 niveles, remediaciones y salvavidas offline USB
+
+##### 1. Captura automática offline (`[diag]`)
+Cuando el endpoint falla al arrancar (`boot`/`start`), supera `max_failures` en el watchdog (`fail`) o el agente pierde su canal de control, `tetherctl` dispara **sin bloquear los reintentos** una captura local sanitizada (throttled cada `interval_secs = 60` mientras siga en fallo):
+- **Qué captura:** metadatos (`timestamp` UTC, `hostname`, OS/kernel, `uptime_secs`, `config_sha256` sin exponer `tether.toml`), interfaz/IP/rutas/DHCP/DNS/802.1X (`ip -br link`, `ip -br addr`, `ip route`, `ethtool`, `resolv.conf`/`resolvectl`, `nmcli`, `ss -tlnp`; en Windows `ipconfig /all`, `Get-NetAdapter`, `Get-NetRoute`, `Get-DnsClientServerAddress`, `Test-NetConnection`), resolución DNS del target interno, TCP/HTTP al destino (solo código + cabeceras whitelist), TCP/banner al VPS, validación `known_hosts`, resumen `systemctl`/`journalctl` y `logs/tetherctl.log` sanitizados, lista `checks` (`PASS`/`WARN`/`FAIL`) y `suggested_actions`.
+- **Almacenamiento atómico (`0600`) y rotación:** guarda en `state/diag/<perfil>-<UTC>.json` y `<perfil>-latest.json`, rotando a `max_snapshots = 5` por perfil y truncando listas para no superar `max_snapshot_bytes = 262144` (256 KiB), con `summary_sha256` y `snapshot_sha256`.
+
+<details>
+<summary>Ejemplo mínimo del esquema JSON de snapshot diagnóstico (<code>state/diag/&lt;perfil&gt;-latest.json</code>)</summary>
+
+```json
+{
+  "timestamp": "2026-12-17T10:00:00Z",
+  "profile": "lab-remote-linux",
+  "mode": "reverse",
+  "reason": "fail",
+  "tetherctl_version": "0.3.1",
+  "config_sha256": "...",
+  "host": {"hostname": "sede-01", "os": "linux", "kernel": "...", "uptime_secs": 123},
+  "checks": [
+    {"name": "link", "status": "PASS", "detail": "eth0 UP"},
+    {"name": "dhcp", "status": "PASS", "detail": "concesión activa"},
+    {"name": "dns_internal", "status": "FAIL", "detail": "getent hosts <INTERNAL_HOSTNAME> -> NXDOMAIN"},
+    {"name": "target_tcp", "status": "FAIL", "detail": "<INTERNAL_TARGET_IP>:<PORT> timeout"},
+    {"name": "vps_ssh_port", "status": "PASS", "detail": "<VPS_IP>:<SSH_PORT> ok"},
+    {"name": "known_hosts", "status": "PASS", "detail": "host key sin cambios"}
+  ],
+  "suggested_actions": ["Revisar VLAN/802.1X en puerto Ethernet", "Probar conectividad directa al destino interno"],
+  "summary_sha256": "...",
+  "snapshot_sha256": "..."
+}
+```
+</details>
+
+##### 2. Orden de decisión en fallo (prioridad en 3 niveles)
+1. **Nivel 1 — ¿Vive el canal de control?** Ejecuta `tetherctl remote --endpoint sede-remota doctor --profile lab-remote-linux --json` y `remote diag --latest`. Si responde, aplica la remediación segura correspondiente (`set-local-bind`, `set-profile-option`, `reload-config`, `forget-host-key`).
+2. **Nivel 2 — Canal de control caído, pero VPS alcanzable:** entra al VPS y verifica si el `-R <CONTROL_PORT>` está escuchando (`ss -tlnp | grep <CONTROL_PORT>`). Si no aparece, el agente no logra salir del sitio por red/firewall/enlace.
+3. **Nivel 3 — Sin canal ni acceso remoto (Salvavidas físico USB):** al recuperar el equipo físicamente, inspecciona `diag show --latest`, exporta el paquete a una memoria USB con `diag export` e impórtalo en el equipo del auditor con `diag import`.
+
+##### 3. Tabla de remediaciones típicas
+
+| Hallazgo en `doctor` / `diag` | Causa probable | Remediación |
+| --- | --- | --- |
+| DNS interno falla (`NXDOMAIN`), pero la IP directa responde | Split-horizon no resuelve en ese segmento | `remote set-local-bind --bind <INTERNAL_TARGET_IP>:<PORT> --yes` + `remote reload-config --yes` |
+| IP fija cambió o falla, pero hostname interno resuelve | Cambio de direccionamiento tras balanceo | `remote set-local-bind --bind <INTERNAL_HOSTNAME>:<PORT> --yes` + `remote reload-config --yes` |
+| Puerto SSH al VPS bloqueado/inestable | Firewall de salida corta puerto actual | `remote set-profile-option --key tunnel_ports --value '[8080,443,22]' --yes` + `reload-config`; revisar `ufw`/Firewall Group del VPS |
+| `known_hosts` con `KeyChanged` | Reinstalación de VPS conservando IP | `remote forget-host-key --host <VPS_IP> --yes` (solo si el cambio fue autorizado por el operador) |
+| Bind local ocupado (`local_bind` en perfil `local`) | Otro proceso escucha en el puerto | `remote restart-profile --yes` o cambiar `local_bind` |
+| Servicio caído o token no cargado | Faltó `Environment=` o servicio detenido | `remote restart-agent --yes` / `remote install-service ... --yes` |
+| `link` DOWN, sin DHCP, 802.1X/VLAN aislada o todo puerto de salida cerrado | Red física o perímetro del sitio sin salida | **No remediable remotamente** — marcado como *"requiere acceso físico / salvavidas"* |
+
+##### 4. Salvavidas offline por USB (qué hacer en los primeros 5 minutos al recuperar el equipo)
+```bash
+# 1. Ver resumen PASS/WARN/FAIL y acciones sugeridas sin depender de red:
+sudo tetherctl --config /etc/tetherctl/tether.toml diag show --profile lab-remote-linux --latest
+
+# 2. Capturar un snapshot manual adicional del estado actual al recibir el equipo:
+sudo tetherctl --config /etc/tetherctl/tether.toml diag collect --profile lab-remote-linux --reason manual
+
+# 3. Exportar paquete completo (.tar.gz o .zip) al USB montado en /media/usb:
+#    Contiene: snapshots state/diag/, state/*.json sanitizados, logs rotados + audit.log, README.txt y SHA256SUMS.txt
+sudo tetherctl --config /etc/tetherctl/tether.toml diag export --profile lab-remote-linux --out /media/usb/diag-lab-remote-linux.tar.gz
+
+# 4. Ya en el equipo de análisis, verificar SHA-256 y revisar el último snapshot:
+tetherctl diag import --in /media/usb/diag-lab-remote-linux.tar.gz --json
+```
+Checklist de los **primeros 5 minutos** tras recuperar el Linux:
+1. Revisa `diag show --latest` (checks `link`, `dhcp`, `dns_internal`, `target_tcp`, `vps_ssh_port`, `known_hosts`).
+2. Confirma que el archivo USB contiene `README.txt` (resumen automático), `SHA256SUMS.txt`, `diag/*.json`, `state/*.json` y `logs/*.log`.
+3. Registra en `registro_pruebas.md` si la resolución fue por Nivel 1 (control remoto), Nivel 2 (verificación VPS) o Nivel 3 (salvavidas offline).
+
+---
+
+### Sección E — Verificación, evidencias y registro de prueba (`PRU-005`)
+
+1. **Verificación de acceso desde el equipo externo (después de `attach --wait`):**
+   ```bash
+   tetherctl attach --profile lab-http --wait --timeout 120
+   tetherctl health --profile lab-http --json
+   tetherctl remote --endpoint sede-remota report --profile lab-remote-linux --pru-id PRU-005
+   tetherctl report --profile lab-http --pru-id PRU-005 --out report-PRU-005.md --json report-PRU-005.json
+   ```
+   Salida esperada en `health` / `curl -I`: HTTP `200 OK`, cabeceras whitelist (`Server`, `X-Powered-By`, `Content-Type`), **nunca** cuerpos ni cookies.
+2. **Estabilidad multi-día / semanas:**
+   - Toma periódica por CLI: `tetherctl remote --endpoint sede-remota status --json` (observa `uptime_secs` y `reconnect_count`).
+   - En la TUI: gráfica **Sparkline** de latencia de los últimos 60 health checks y panel **Endpoints** en `[OK]`.
+   - Auditoría persistente: logs rotados `5 MiB × 3` + `state/audit.log` (`0600`) + `effective_uptime`, `tunnel_port_active` y `sanitized_payload_sha256` en el reporte final.
+3. **Campos para `registro_pruebas.md` (`PRU-005` — Escenario F):**
+   - El comando `tetherctl report --pru-id PRU-005` genera automáticamente la columna `registro_pruebas_row` lista para pegar con: `ID` (`PRU-005`), fecha UTC, perfil (`lab-remote-linux` / `lab-http`), modo, puerto activo (`tunnel_port_active`), estado, `effective_uptime`, `reconnect_count`, código HTTP `200 OK`, vía de diagnóstico usada (Nivel 1/2/3) y hash `sanitized_payload_sha256`.
+
+---
+
+### Sección F — Desmontaje limpio
+
+1. **Desde el equipo externo (sin tocar el Linux si sigue en línea):**
+   ```bash
+   tetherctl remote --endpoint sede-remota stop --profile lab-remote-linux
+   # En el externo: Ctrl+C al attach (o session stop --profile lab-http)
+   # Opcional (solo si allow_remote_admin = true y quieres desinstalar remotamente antes de retirar el equipo):
+   tetherctl remote --endpoint sede-remota uninstall-service --profile lab-remote-linux --system --yes
+   tetherctl remote --endpoint sede-remota uninstall-service --agent --system --yes
+   ```
+2. **En el Linux entregado (al recuperarlo físicamente):**
+   ```bash
+   sudo tetherctl --config /etc/tetherctl/tether.toml uninstall-service --profile lab-remote-linux --system
+   sudo tetherctl --config /etc/tetherctl/tether.toml uninstall-service --agent --system
+   sudo tetherctl clean --all --yes
+   sudo tetherctl diag clear --all --yes
+   ```
+3. **En el VPS y credenciales:**
+   - Retira la llave pública `tetherctl-sede-remota` de `/root/.ssh/authorized_keys`.
+   - Rota `TETHER_AGENT_TOKEN` y elimina el drop-in `systemd`.
+   - Si el VPS era efímero, destrúyelo (`tetherctl cloud destroy --profile <p> --yes --force` o `cloud adopt` + `cloud destroy`); recuerda que **apagar NO detiene el cobro; solo destruir detiene el cobro**. Si es un relay persistente compartido, déjalo sin binds residuales (`ss -tlnp`).
+
+---
+
+### Sección G — Troubleshooting específico de sede remota por Ethernet
+
+| Síntoma | Causa probable | Diagnóstico y solución |
+| --- | --- | --- |
+| `link` DOWN o sin IP por DHCP | Cable mal conectado o puerto Ethernet inactivo | `diag show --latest` (`ip -br link`, `ethtool <iface>`); verificar LED de enlace y puerto de pared |
+| Enlace UP, DHCP asignado, pero `vps_ssh_port` y `target_tcp` en timeout | Autenticación 802.1X pendiente o VLAN de invitados | Consultar `nmcli device status` en snapshot `diag`; solicitar alta MAC/VLAN o autenticar puerto |
+| `dns_internal` FAIL (`NXDOMAIN`), pero `<INTERNAL_TARGET_IP>` responde | DNS DHCP de la sede no resuelve split-horizon | `remote set-local-bind --bind <INTERNAL_TARGET_IP>:<PORT> --yes` + `reload-config` (o revisar `/etc/resolv.conf`) |
+| `vps_ssh_port` PASS, pero `target_tcp` en `Connection refused` / timeout | Segmento de red sin ruta hacia `<INTERNAL_TARGET_IP>` | Probar otro puerto/segmento o verificar ACL interna hacia el servidor objetivo |
+| FortiGate/firewall bloquea puerto SSH `22` o `8080` | Inspección o bloqueo por puerto saliente | Definir `tunnel_ports = [8080, 443, 8443, 2222, 22]` (con `sshd` y `ufw` abiertos en el VPS) |
+| `known_hosts` reporta `KeyChanged` | Se recreó el VPS con la misma IP | Verificar huella del VPS y ejecutar `remote forget-host-key --host <VPS_IP> --yes` o `ssh-keygen -R [<VPS_IP>]:<SSH_PORT>` |
+| Agente rechaza conexiones o no levanta `-R` tras reinicio | Falta `TETHER_AGENT_TOKEN` en `systemd` o `permitlisten` sin `control_port` | Verificar drop-in `systemctl cat tetherctl-agent` (`Environment=`) y `/root/.ssh/authorized_keys` en el VPS |
+| Error de ruta `No existe la llave` al arrancar como `systemd`/root | Uso de `~` en `tether.toml` de sistema | Sustituir `~` por rutas absolutas (`/etc/tetherctl/keys/id_ed25519` y `/etc/tetherctl/known_hosts`) |
+| El servicio falla en `ExecStartPre` inmediatamente | `nc` (netcat) no está instalado en la imagen Linux | Instalar `netcat-openbsd` / `nmap-ncat` o ajustar el unit file tras inspeccionarlo con `--dry-run` |
+
+---
+
+### Apéndice: Ejemplo del laboratorio (`PRU-005`, datos reales de referencia)
+
+> **Nota de seguridad:** los valores siguientes corresponden a un **laboratorio autorizado específico**. No subas IPs internas, hostnames institucionales ni tokens reales a repositorios públicos; sustitúyelos siempre por marcadores (`<VPS_IP>`, `<INTERNAL_TARGET_IP>`, etc.) en configuraciones compartidas.
+
+| Parámetro del laboratorio | Valor de referencia (`PRU-005`) | Notas |
+| --- | --- | --- |
+| **VPS Relay** | `149.28.100.218` | Ubuntu 26.04 LTS, `sshd` en `22` y `8080`, `ufw allow 8080/tcp` |
+| **Portal interno objetivo** | `http://172.31.75.151/visionweb/login.php` (puerto `80`) | HTTP sin TLS (`:443` rechazado internamente); esperado `HTTP/1.1 200 OK`, `Server: Apache/2.2.26 (Unix)`, `X-Powered-By: PHP/5.1.6` |
+| **Nombre interno (split-horizon)** | `eliseo.defensoria.gov.co` → `172.31.75.151` | Resuelve únicamente dentro de la red interna |
+| **Perímetro público institucional** | `170.246.113.163` (`/26`) | `:80` y `:443` en timeout desde internet; no es ruta de acceso |
+| **Puertos `tetherctl`** | `ssh_port = 8080`, `remote_bind = 127.0.0.1:9000`, `control_port = 9010` | Equivalente a `-R 127.0.0.1:9000:172.31.75.151:80` + `-R 127.0.0.1:9010:127.0.0.1:9010` |
+| **Ciclo de vida** | `cloud_ttl_hours = 0`, `auto_destroy_on_stop = false` | Modo persistente multi-día/semanas; VPS existente adoptable vía `cloud adopt` si se desea destruir por API al final |
+
+**`/etc/tetherctl/tether.toml` de referencia en el Endpoint Linux (`PRU-005`):**
+```toml
+[agent]
+listen = "127.0.0.1:9010"
+control_port = 9010
+token_env = "TETHER_AGENT_TOKEN"
+ssh_host = "149.28.100.218"
+ssh_port = 8080
+ssh_user = "root"
+identity_file = "/etc/tetherctl/keys/id_ed25519"
+known_hosts_file = "/etc/tetherctl/known_hosts"
+profiles = ["lab-remote-linux"]
+allow_remote_destroy = false
+allow_remote_admin = true
+audit_log = true
+name = "sede-remota"
+
+[diag]
+enabled = true
+on_fail = true
+max_snapshots = 5
+interval_secs = 60
+include_system_info = true
+max_snapshot_bytes = 262144
+
+[profiles.lab-remote-linux]
+mode = "reverse"
+ssh_host = "149.28.100.218"
+ssh_port = 8080
+tunnel_ports = [8080, 443, 22]
+ssh_user = "root"
+identity_file = "/etc/tetherctl/keys/id_ed25519"
+known_hosts_file = "/etc/tetherctl/known_hosts"
+local_bind = "172.31.75.151:80"         # o "eliseo.defensoria.gov.co:80"
+remote_bind = "127.0.0.1:9000"
+health_url = "http://172.31.75.151/visionweb/login.php"
+check_interval_secs = 20
+max_failures = 3
+keepalive_jitter_secs = 3
+cloud_ttl_hours = 0
+auto_destroy_on_stop = false
+```
+
+**`tether.toml` de referencia en el Equipo Externo Fedora (`PRU-005`):**
+```toml
+[endpoints.sede-remota]
+vps_host = "149.28.100.218"
+vps_port = 8080
+vps_user = "root"
+identity_file = "~/.ssh/id_ed25519"
+control_port = 9010
+token_env = "TETHER_AGENT_TOKEN"
+
+[profiles.lab-http]
 mode = "local"
 ssh_host = "149.28.100.218"
 ssh_port = 8080
@@ -873,7 +1382,7 @@ check_interval_secs = 20
 max_failures = 3
 cloud_ttl_hours = 0
 auto_destroy_on_stop = false
-remote_agent = "endpoint-c"
+remote_agent = "sede-remota"
 ```
 
 ---
@@ -1038,7 +1547,21 @@ Todas las secciones usan `#[serde(deny_unknown_fields)]`: nunca se aceptan contr
 | `known_hosts_file` | `"~/.ssh/known_hosts"` | Ruta opcional a `known_hosts` |
 | `profiles` | `[]` | Lista de perfiles de datos supervisados por el agente |
 | `allow_remote_destroy` | `false` | Permite `destroy_cloud` por RPC (desactivado por seguridad) |
+| `allow_remote_admin` | `false` | Permite remediación remota RPC (`reload-config`, `set-*`, `restart-*`, `install/uninstall-service`, `forget-host-key`) sin shell |
+| `remote_admin_allowlist` | `["local_bind", ...]` | Subconjunto de claves modificables remotamente (validado contra lista dura segura) |
+| `audit_log` | `true` | Registra toda acción administrativa RPC en `state/audit.log` (`0600`, líneas JSON rotativas) |
 | `name` | `"local-agent"` | Nombre lógico reportado en `agent.json` y `hello` |
+
+### Sección `[diag]` (captura automática de diagnóstico offline)
+
+| Campo | Default | Descripción |
+| --- | --- | --- |
+| `enabled` | `true` | Habilita captura local de snapshots en `state/diag/` |
+| `on_fail` | `true` | Dispara captura automática en fallo de arranque, `max_failures` o caída de canal de control |
+| `max_snapshots` | `5` | Máximo de snapshots rotados conservados por perfil |
+| `interval_secs` | `60` | Periodo mínimo entre capturas consecutivas mientras persiste el fallo (`>= 10s`) |
+| `include_system_info` | `true` | Incluye salida sanitizada de red/DNS/rutas/DHCP/`systemctl`/`journalctl` (o equivalentes Windows) |
+| `max_snapshot_bytes` | `262144` | Tope en bytes por snapshot (`256 KiB`), truncando listas largas |
 
 ### Sección `[endpoints.<nombre>]` (registro de endpoints para `remote`, alias heredado `[remote_endpoints.<nombre>]`)
 
@@ -1095,7 +1618,7 @@ Si se omite `--endpoint` en `tetherctl remote`, se usa automáticamente `remote_
 
 ---
 
-## Comandos CLI (`init`, `clean`, `attach`, `doctor`, `cloud`, `session`, `report`)
+## Comandos CLI (`init`, `clean`, `attach`, `doctor`, `diag`, `remote`, `cloud`, `session`, `report`)
 
 ### `init` (asistente CLI) y `clean` (limpieza local segura)
 ```bash
@@ -1120,10 +1643,33 @@ tetherctl attach --profile lab-http --wait --timeout 120
 ```
 
 ### `doctor` (diagnóstico preflight)
-Verifica `tether.toml`, existencia/permisos de `identity_file` (o `ssh-agent`), DNS, puertos TCP en `tunnel_ports`, banner SSH, `known_hosts` (detecta cambios MITM `KeyChanged`), `health_url` y estado cloud (`TTL`/`max_cost_usd`):
+Verifica `tether.toml`, existencia/permisos de `identity_file` (o `ssh-agent`), DNS, puertos TCP en `tunnel_ports`, banner SSH, `known_hosts` (detecta cambios MITM `KeyChanged`), `health_url` y estado cloud (`TTL`/`max_cost_usd`). En preconfiguraciones sin conectividad puedes omitir las sondas de red con `--skip-network` (alias `--offline`):
 ```bash
 tetherctl doctor --profile lab-http
-tetherctl doctor --profile lab-http --json
+tetherctl doctor --profile lab-http --skip-network --json
+```
+
+### `diag` (snapshots offline y salvavidas físico USB)
+```bash
+tetherctl diag collect --profile lab-http --reason manual
+tetherctl diag show --profile lab-http --latest [--json]
+tetherctl diag export --profile lab-http --out diag-lab-http.tar.gz   # o .zip (incluye README.txt + SHA256SUMS.txt)
+tetherctl diag import --in diag-lab-http.tar.gz [--json]
+tetherctl diag clear --profile lab-http [--all] --yes
+```
+
+### `remote` (control, diagnóstico y remediación segura vía canal de control)
+```bash
+tetherctl remote list [--json]
+tetherctl remote --endpoint sede-remota status|start|stop|health|logs|report [--json]
+tetherctl remote --endpoint sede-remota doctor --profile lab-http [--json]
+tetherctl remote --endpoint sede-remota diag --profile lab-http [--latest|--collect] [--json]
+tetherctl remote --endpoint sede-remota diag pull --endpoint sede-remota --profile lab-http --out ./diag-remoto
+tetherctl remote --endpoint sede-remota probe-target|network [--json]
+# Requieren allow_remote_admin = true + --yes (auditados en state/audit.log, máx. 10/min):
+tetherctl remote --endpoint sede-remota set-local-bind --profile lab-http --bind 172.31.75.151:80 --yes
+tetherctl remote --endpoint sede-remota set-profile-option --profile lab-http --key tunnel_ports --value '[8080,443]' --yes
+tetherctl remote --endpoint sede-remota reload-config|restart-profile|restart-agent|install-service|uninstall-service|forget-host-key --yes
 ```
 
 ### Endurecimiento cloud, `tags`, `tunnel_ports`, `max_cost_usd`, `cloud reap` y DuckDNS
@@ -1158,6 +1704,8 @@ tetherctl doctor --profile lab-http --json
 ## Contratos de estado, logs rotativos y esquemas JSON/Reporte
 
 - **`state/agent.json` (`0600`):** `{ name, listen, control_port, ssh_host, connected, pid, last_error, updated_at }`.
+- **`state/diag/<perfil>-<UTC>.json` y `<perfil>-latest.json` (`0600`):** snapshots offline rotados (`max_snapshots = 5`, `<= 256 KiB`) con `checks`, estado de red/DNS/VPS sanitizado, `suggested_actions`, `summary_sha256` y `snapshot_sha256`.
+- **`state/audit.log` (`0600`):** registro JSON-lines rotativo de todas las acciones administrativas RPC remotas (timestamp UTC, endpoint, acción, parámetros sanitizados, resultado y peer).
 - **`state/<perfil>.json` (`0600`):** incluye `active_tunnel_port`, `control_channel_connected`, `remote_endpoint_name`, `latency_history` (últimos 60 checks) y `session_ended_at`.
 - **`tetherctl report --profile <p> --pru-id PRU-001 --out report.md --json out.json`:** incluye `session_started_at`, `session_ended_at`, `reconnect_count`, `effective_uptime`, `tunnel_port_active`, `sanitized_payload_sha256` (SHA-256 hex sobre payload sanitizado + cabeceras permitidas + estado) y `registro_pruebas_row` (fila Markdown lista para pegar en `registro_pruebas.md`).
 
@@ -1193,18 +1741,19 @@ tether-ctl/
 ├── README.md                       # Manual técnico completo (TUI, Win/Linux 2x2 y CLI)
 └── src/
     ├── main.rs                     # Entrypoint, onboarding zero-config, logger rotativo y despacho CLI
-    ├── cli.rs                      # CLI clap: TUI, init, clean, agent, remote, attach, doctor, cloud, session, service
+    ├── cli.rs                      # CLI clap: TUI, init, clean, agent, remote, attach, doctor, diag, cloud, session, service
     ├── config.rs                   # Validación estricta TOML y persistencia atómica Config::save
     ├── rpc.rs                      # Protocolo JSON-RPC 2.0 por líneas, framing y auth por token
-    ├── agent.rs                    # Daemon tetherctl agent, canal de control -R y state/agent.json
+    ├── agent.rs                    # Daemon tetherctl agent, canal de control -R, remediación RPC y audit.log
     ├── remote.rs                   # Cliente tetherctl remote vía SSH -L y JSON-RPC
+    ├── diag.rs                     # Recolector offline multiplataforma state/diag/, exportación tar.gz/zip y SHA-256
     ├── cloud.rs                    # Provider/VultrProvider, cloud-init restringido, tags, max_cost_usd, reap, DuckDNS
     ├── ssh.rs                      # russh (-N), ssh-agent, keepalive jitter, ProxyCommand y fallback de puertos
-    ├── supervisor.rs               # Watchdog anti-zombi, backoff ±20%, clean, attach, doctor y logs rotativos
+    ├── supervisor.rs               # Watchdog anti-zombi, backoff ±20%, clean, attach, doctor (--skip-network) y logs rotativos
     ├── health.rs                   # Sonda HTTP/TCP y sanitización de cabeceras, URLs y errores
     ├── report.rs                   # Reportes Markdown/JSON con SHA-256 y fila registro_pruebas.md
     ├── service.rs                  # Unidades systemd (ExecStartPre) y Task Scheduler XML S4U
-    └── tui.rs                      # TUI: Paleta (:), Endpoints, Doctor, Sesión, Sparkline, Gauge, Pánico, Visor y Wizards
+    └── tui.rs                      # TUI: Paleta (:), Endpoints, Doctor, Diag, Sesión, Sparkline, Gauge, Pánico, Visor y Wizards
 ```
 
 Distribuido bajo licencia **[MIT](LICENSE)**.

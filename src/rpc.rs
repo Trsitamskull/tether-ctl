@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const PROTOCOL_VERSION: &str = "1.0";
-pub const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
+pub const MAX_RPC_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 pub const ERR_PARSE: i64 = -32700;
 pub const ERR_INVALID_REQUEST: i64 = -32600;

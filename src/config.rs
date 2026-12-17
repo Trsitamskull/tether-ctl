@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 /// Top-level `tether.toml` configuration.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
@@ -14,11 +14,95 @@ pub struct Config {
     #[serde(default)]
     pub agent: Option<AgentConfig>,
     #[serde(default)]
+    pub diag: DiagConfig,
+    #[serde(default)]
     pub endpoints: BTreeMap<String, EndpointConfig>,
     #[serde(default)]
     pub remote_endpoints: BTreeMap<String, RemoteEndpointConfig>,
     #[serde(default)]
     pub profiles: BTreeMap<String, ProfileConfig>,
+}
+
+/// Hard allowlist of profile fields modifiable via remote remediation (`set_profile_option`).
+/// Security-critical fields (`ssh_user`, `identity_file`, `known_hosts_file`, `proxy_command`)
+/// are permanently excluded.
+pub const HARD_REMOTE_ADMIN_ALLOWLIST: &[&str] = &[
+    "local_bind",
+    "remote_bind",
+    "health_url",
+    "tunnel_ports",
+    "check_interval_secs",
+    "max_failures",
+    "keepalive_jitter_secs",
+];
+
+fn default_remote_admin_allowlist() -> Vec<String> {
+    HARD_REMOTE_ADMIN_ALLOWLIST
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_diag_max_snapshots() -> usize {
+    5
+}
+
+fn default_diag_interval_secs() -> u64 {
+    60
+}
+
+fn default_diag_max_snapshot_bytes() -> usize {
+    262_144
+}
+
+/// Offline failure diagnostic snapshot configuration (`[diag]`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiagConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub on_fail: bool,
+    #[serde(default = "default_diag_max_snapshots")]
+    pub max_snapshots: usize,
+    #[serde(default = "default_diag_interval_secs")]
+    pub interval_secs: u64,
+    #[serde(default = "default_true")]
+    pub include_system_info: bool,
+    #[serde(default = "default_diag_max_snapshot_bytes")]
+    pub max_snapshot_bytes: usize,
+}
+
+impl Default for DiagConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            on_fail: true,
+            max_snapshots: default_diag_max_snapshots(),
+            interval_secs: default_diag_interval_secs(),
+            include_system_info: true,
+            max_snapshot_bytes: default_diag_max_snapshot_bytes(),
+        }
+    }
+}
+
+impl DiagConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.max_snapshots == 0 {
+            bail!("[diag].max_snapshots debe ser >= 1");
+        }
+        if self.interval_secs < 5 {
+            bail!("[diag].interval_secs debe ser >= 5");
+        }
+        if self.max_snapshot_bytes < 4096 {
+            bail!("[diag].max_snapshot_bytes debe ser >= 4096");
+        }
+        Ok(())
+    }
 }
 
 /// Global cloud provider configuration (`[cloud]`).
@@ -121,6 +205,12 @@ pub struct AgentConfig {
     #[serde(default)]
     pub allow_remote_destroy: bool,
     #[serde(default)]
+    pub allow_remote_admin: bool,
+    #[serde(default = "default_remote_admin_allowlist")]
+    pub remote_admin_allowlist: Vec<String>,
+    #[serde(default = "default_true")]
+    pub audit_log: bool,
+    #[serde(default)]
     pub name: Option<String>,
 }
 
@@ -137,6 +227,9 @@ impl Default for AgentConfig {
             known_hosts_file: None,
             profiles: Vec::new(),
             allow_remote_destroy: false,
+            allow_remote_admin: false,
+            remote_admin_allowlist: default_remote_admin_allowlist(),
+            audit_log: true,
             name: None,
         }
     }
@@ -164,6 +257,14 @@ impl AgentConfig {
             && id.trim().is_empty()
         {
             bail!("[agent].identity_file no puede ser una cadena vacía (omite el campo para usar ssh-agent)");
+        }
+        for key in &self.remote_admin_allowlist {
+            if !HARD_REMOTE_ADMIN_ALLOWLIST.contains(&key.as_str()) {
+                bail!(
+                    "[agent].remote_admin_allowlist contiene un campo prohibido '{key}'. Permitidos: {}",
+                    HARD_REMOTE_ADMIN_ALLOWLIST.join(", ")
+                );
+            }
         }
         Ok(())
     }
@@ -473,6 +574,7 @@ impl Config {
         if let Some(agent) = &self.agent {
             agent.validate()?;
         }
+        self.diag.validate()?;
         for (name, ep) in &self.endpoints {
             ep.validate(name)?;
         }
@@ -892,5 +994,51 @@ api_key = "NEVER_STORE_IN_TOML"
         let expanded = expand_tilde("~/.ssh/id_ed25519").unwrap();
         assert!(expanded.ends_with(".ssh/id_ed25519") || expanded.ends_with(".ssh\\id_ed25519"));
         assert!(!expanded.to_string_lossy().starts_with('~'));
+    }
+
+    #[test]
+    fn validates_diag_remote_admin_allowlist_and_hostname_local_bind() {
+        let valid_toml = r#"
+[diag]
+enabled = true
+on_fail = true
+max_snapshots = 5
+interval_secs = 60
+include_system_info = true
+max_snapshot_bytes = 262144
+
+[agent]
+listen = "127.0.0.1:9010"
+control_port = 9010
+token_env = "TETHER_AGENT_TOKEN"
+ssh_host = "203.0.113.10"
+allow_remote_admin = true
+remote_admin_allowlist = ["local_bind", "health_url", "tunnel_ports"]
+audit_log = true
+profiles = ["sede"]
+
+[profiles.sede]
+mode = "reverse"
+ssh_host = "203.0.113.10"
+ssh_port = 8080
+ssh_user = "root"
+local_bind = "eliseo.defensoria.gov.co:80"
+remote_bind = "127.0.0.1:9000"
+"#;
+        let cfg: Config = toml::from_str(valid_toml).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.diag.max_snapshots, 5);
+        assert!(cfg.agent.as_ref().unwrap().allow_remote_admin);
+        assert!(cfg.agent.as_ref().unwrap().audit_log);
+
+        let bad_allowlist = r#"
+[agent]
+listen = "127.0.0.1:9010"
+control_port = 9010
+ssh_host = "203.0.113.10"
+remote_admin_allowlist = ["local_bind", "identity_file"]
+"#;
+        let bad_cfg: Config = toml::from_str(bad_allowlist).unwrap();
+        assert!(bad_cfg.validate().is_err());
     }
 }

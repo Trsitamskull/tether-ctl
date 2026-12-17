@@ -191,6 +191,33 @@ pub fn resolve_base_data_dir() -> PathBuf {
         .join("tetherctl")
 }
 
+/// Active directory for runtime state JSONs, `audit.log`, and `diag/` snapshots.
+pub fn default_state_dir() -> PathBuf {
+    let base = resolve_base_data_dir();
+    if std::env::var("TETHER_STATE_DIR")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        base
+    } else {
+        base.join("state")
+    }
+}
+
+/// Sanitize a profile name so it is safe to embed in filenames across Linux and Windows.
+pub fn sanitize_profile_filename(profile: &str) -> String {
+    profile
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 /// Path to the active rotating log file read by the TUI and long-running daemons.
 pub fn log_file_path() -> PathBuf {
     resolve_base_data_dir().join("logs").join("tetherctl.log")
@@ -654,10 +681,18 @@ pub async fn run_supervisor(
     };
     let _ = store.save_state(&state);
 
+    let diag_cfg = Config::load(&abs_config)
+        .map(|c| c.diag)
+        .unwrap_or_default();
+    let mut last_diag_at: Option<Instant> = None;
+    let mut first_attempt = true;
+
     let shutdown = supervisor_shutdown_signal();
     tokio::pin!(shutdown);
 
     loop {
+        let attempt_reason = if first_attempt { "boot" } else { "fail" };
+        first_attempt = false;
         let active_profile = resolve_effective_profile(profile_name, profile)
             .await
             .unwrap_or_else(|_| effective_profile.clone());
@@ -676,6 +711,13 @@ pub async fn run_supervisor(
                 state.updated_at = Utc::now();
                 state.push_error(err_msg);
                 let _ = store.save_state(&state);
+                maybe_spawn_diag_snapshot(
+                    &diag_cfg,
+                    &abs_config,
+                    profile_name,
+                    attempt_reason,
+                    &mut last_diag_at,
+                );
 
                 let delay = backoff.next_delay();
                 info!(profile = %profile_name, delay_secs = delay.as_secs(), "Reintentando tras backoff");
@@ -818,6 +860,13 @@ pub async fn run_supervisor(
             warn!(profile = %profile_name, reason = %reason, "Túnel caído; programando reconexión");
             state.push_error(reason);
         }
+        maybe_spawn_diag_snapshot(
+            &diag_cfg,
+            &abs_config,
+            profile_name,
+            attempt_reason,
+            &mut last_diag_at,
+        );
 
         state.state = TunnelState::Reconnecting;
         state.tunnel_pid = None;
@@ -970,14 +1019,74 @@ pub struct DoctorReport {
     pub profile: String,
     pub ok: bool,
     pub checks: Vec<DoctorCheck>,
+    #[serde(default)]
+    pub suggested_actions: Vec<String>,
 }
 
-/// Run preflight diagnostics (`doctor`) checking config, key/permissions, DNS, TCP ports,
-/// SSH banner, `known_hosts`, `health_url`, and cloud state without making mutating calls.
+/// Derive concise remediation hints from `DoctorCheck` failures/warnings.
+pub fn suggest_actions_from_checks(checks: &[DoctorCheck], profile: &ProfileConfig) -> Vec<String> {
+    let mut actions = Vec::new();
+    let mut push_unique = |msg: String| {
+        if !actions.contains(&msg) {
+            actions.push(msg);
+        }
+    };
+
+    for chk in checks {
+        if chk.status == CheckStatus::Pass {
+            continue;
+        }
+        match chk.name.as_str() {
+            "link" | "dhcp" => push_unique(
+                "Interfaz sin enlace o sin concesión DHCP: verificar cable Ethernet, VLAN o autenticación 802.1X (requiere acceso físico / salvavidas)."
+                    .to_string(),
+            ),
+            "dns_internal" => push_unique(format!(
+                "DNS interno no resuelve '{}': verificar /etc/resolv.conf, VPN/VLAN o usar IP directa con `tetherctl remote set-local-bind` + `reload-config`.",
+                profile.local_bind
+            )),
+            "reverse_target" | "target_tcp" => push_unique(format!(
+                "Destino interno {} no alcanzable por TCP desde este equipo: verificar ruta, VLAN/firewall o si el servicio está caído.",
+                profile.local_bind
+            )),
+            "ssh_tcp" | "vps_ssh_port" | "dns" => push_unique(format!(
+                "Sin acceso al salto SSH {}:{}: revisar firewall del sitio (probar otro puerto en `tunnel_ports` como 8080/443) y `ufw`/Firewall Group del VPS.",
+                profile.ssh_host, profile.ssh_port
+            )),
+            "known_hosts" => {
+                if chk.detail.contains("ALERTA MITM") {
+                    push_unique(format!(
+                        "Host key cambiada en known_hosts: si recreaste el VPS intencionalmente, ejecuta `remote forget-host-key --host {}` o `ssh-keygen -R {}`.",
+                        profile.ssh_host, profile.ssh_host
+                    ));
+                }
+            }
+            "identity_file" => push_unique(
+                "Verificar existencia de la llave privada, ruta absoluta en servicios SYSTEM y permisos estrictos (chmod 600 en Linux / icacls en Windows)."
+                    .to_string(),
+            ),
+            "control_channel" => push_unique(
+                "Canal de control caído: revisar token TETHER_AGENT_TOKEN en systemd/Task Scheduler, `permitlisten=\"127.0.0.1:<control_port>\"` y salida SSH al VPS."
+                    .to_string(),
+            ),
+            "port_conflict" => push_unique(format!(
+                "Bind {} ocupado por otro proceso: liberar puerto o cambiar `local_bind`.",
+                profile.local_bind
+            )),
+            _ => {}
+        }
+    }
+    actions
+}
+
+/// Run preflight diagnostics (`doctor`) checking config, key/permissions, local known_hosts,
+/// and (unless `skip_network` is true) DNS, TCP ports, SSH banner, `known_hosts`, `reverse_target`,
+/// `health_url`, and cloud state without making mutating calls.
 pub async fn run_doctor(
     config_path: &Path,
     cfg: &Config,
     profile_name: &str,
+    skip_network: bool,
 ) -> DoctorReport {
     let mut checks = Vec::new();
     let mut has_fail = false;
@@ -995,6 +1104,10 @@ pub async fn run_doctor(
             profile: profile_name.to_string(),
             ok: false,
             checks,
+            suggested_actions: vec![format!(
+                "Definir [profiles.{profile_name}] en {} o usar `tetherctl init`.",
+                config_path.display()
+            )],
         };
     };
 
@@ -1088,6 +1201,40 @@ pub async fn run_doctor(
     } else {
         profile.ssh_host.clone()
     };
+
+    if skip_network {
+        if let Ok(kh_path) = profile.expanded_known_hosts() {
+            let status = if kh_path.exists() {
+                CheckStatus::Pass
+            } else {
+                CheckStatus::Warn
+            };
+            checks.push(DoctorCheck {
+                name: "known_hosts_local".to_string(),
+                status,
+                detail: if kh_path.exists() {
+                    format!("Archivo known_hosts presente en {}", kh_path.display())
+                } else {
+                    format!(
+                        "{} aún no existe (se creará con accept-new o ssh-keyscan)",
+                        kh_path.display()
+                    )
+                },
+            });
+        }
+        checks.push(DoctorCheck {
+            name: "network_mode".to_string(),
+            status: CheckStatus::Pass,
+            detail: "Modo --skip-network activo (validación offline previa a entrega)".to_string(),
+        });
+        let actions = suggest_actions_from_checks(&checks, profile);
+        return DoctorReport {
+            profile: profile_name.to_string(),
+            ok: !has_fail,
+            checks,
+            suggested_actions: actions,
+        };
+    }
 
     if target_host.is_empty() {
         checks.push(DoctorCheck {
@@ -1215,6 +1362,44 @@ pub async fn run_doctor(
     }
 
     if profile.mode == TunnelMode::Reverse {
+        if let Ok((local_host, local_port)) = parse_host_port(&profile.local_bind)
+            && local_host.parse::<std::net::IpAddr>().is_err()
+        {
+            match tokio::net::lookup_host((local_host.as_str(), local_port)).await {
+                Ok(addrs) => {
+                    let resolved: Vec<String> = addrs.map(|a| a.ip().to_string()).collect();
+                    if resolved.is_empty() {
+                        has_fail = true;
+                        checks.push(DoctorCheck {
+                            name: "dns_internal".to_string(),
+                            status: CheckStatus::Fail,
+                            detail: format!("Hostname interno '{local_host}' sin registros A/AAAA"),
+                        });
+                    } else {
+                        checks.push(DoctorCheck {
+                            name: "dns_internal".to_string(),
+                            status: CheckStatus::Pass,
+                            detail: format!(
+                                "Hostname interno '{local_host}' resuelve a {}",
+                                resolved.join(", ")
+                            ),
+                        });
+                    }
+                }
+                Err(e) => {
+                    has_fail = true;
+                    checks.push(DoctorCheck {
+                        name: "dns_internal".to_string(),
+                        status: CheckStatus::Fail,
+                        detail: format!(
+                            "Error resolviendo hostname interno '{local_host}': {}",
+                            sanitize_text(&e.to_string())
+                        ),
+                    });
+                }
+            }
+        }
+
         match check_tcp_port(&profile.local_bind, Duration::from_secs(3)).await {
             Ok(()) => checks.push(DoctorCheck {
                 name: "reverse_target".to_string(),
@@ -1260,10 +1445,12 @@ pub async fn run_doctor(
         });
     }
 
+    let suggested_actions = suggest_actions_from_checks(&checks, profile);
     DoctorReport {
         profile: profile_name.to_string(),
         ok: !has_fail,
         checks,
+        suggested_actions,
     }
 }
 
@@ -1320,6 +1507,42 @@ fn mark_stopped(store: &StateStore, state: &mut ProfileRuntimeState) {
     state.session_ended_at = Some(Utc::now());
     state.updated_at = Utc::now();
     let _ = store.save_state(state);
+}
+
+fn maybe_spawn_diag_snapshot(
+    diag_cfg: &crate::config::DiagConfig,
+    abs_config: &Path,
+    profile_name: &str,
+    reason: &str,
+    last_diag_at: &mut Option<Instant>,
+) {
+    if !diag_cfg.enabled || !diag_cfg.on_fail {
+        return;
+    }
+    let min_interval = Duration::from_secs(diag_cfg.interval_secs);
+    if let Some(prev) = *last_diag_at
+        && prev.elapsed() < min_interval
+    {
+        return;
+    }
+    *last_diag_at = Some(Instant::now());
+
+    let cfg_path = abs_config.to_path_buf();
+    let profile = profile_name.to_string();
+    let reason_owned = reason.to_string();
+    tokio::spawn(async move {
+        if let Ok(cfg) = Config::load(&cfg_path)
+            && let Err(e) =
+                crate::diag::collect_diag_snapshot(&cfg_path, &cfg, &profile, &reason_owned, None)
+                    .await
+        {
+            warn!(
+                profile = %profile,
+                error = %sanitize_text(&e.to_string()),
+                "No se pudo guardar snapshot diagnóstico"
+            );
+        }
+    });
 }
 
 async fn supervisor_shutdown_signal() {
@@ -1617,13 +1840,7 @@ mod tests {
         let closed_port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        let mut cfg = Config {
-            cloud: None,
-            agent: None,
-            endpoints: Default::default(),
-            remote_endpoints: Default::default(),
-            profiles: Default::default(),
-        };
+        let mut cfg = Config::default();
         cfg.profiles.insert(
             "broken".to_string(),
             ProfileConfig {
@@ -1655,7 +1872,7 @@ mod tests {
             },
         );
 
-        let rep = run_doctor(Path::new("tether.toml"), &cfg, "broken").await;
+        let rep = run_doctor(Path::new("tether.toml"), &cfg, "broken", false).await;
         assert!(!rep.ok);
         assert!(rep
             .checks
@@ -1703,13 +1920,7 @@ mod tests {
         let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target_addr = target_listener.local_addr().unwrap();
 
-        let mut cfg = Config {
-            cloud: None,
-            agent: None,
-            endpoints: Default::default(),
-            remote_endpoints: Default::default(),
-            profiles: Default::default(),
-        };
+        let mut cfg = Config::default();
         cfg.profiles.insert(
             "rev".to_string(),
             ProfileConfig {
@@ -1741,10 +1952,51 @@ mod tests {
             },
         );
 
-        let rep = run_doctor(Path::new("tether.toml"), &cfg, "rev").await;
+        let rep = run_doctor(Path::new("tether.toml"), &cfg, "rev", false).await;
         assert!(rep
             .checks
             .iter()
             .any(|c| c.name == "reverse_target" && c.status == CheckStatus::Pass));
+    }
+
+    #[tokio::test]
+    async fn doctor_skip_network_passes_offline_without_connectivity() {
+        let mut cfg = Config::default();
+        cfg.profiles.insert(
+            "pre".to_string(),
+            ProfileConfig {
+                mode: TunnelMode::Reverse,
+                ssh_host: "nonexistent.invalid".to_string(),
+                ssh_port: 8080,
+                tunnel_port: None,
+                tunnel_ports: vec![],
+                ssh_user: "root".to_string(),
+                identity_file: None,
+                local_bind: "eliseo.defensoria.gov.co:80".to_string(),
+                remote_bind: "127.0.0.1:9000".to_string(),
+                health_url: Some("http://172.31.75.151/visionweb/login.php".to_string()),
+                check_interval_secs: 20,
+                max_failures: 3,
+                backend: SshBackend::Russh,
+                known_hosts_file: None,
+                cloud_ttl_hours: 0,
+                auto_destroy_on_stop: false,
+                label_prefix: "tether".to_string(),
+                cloud_region: None,
+                cloud_plan: None,
+                cloud_os: None,
+                duckdns_domain: None,
+                remote_agent: None,
+                max_cost_usd: None,
+                keepalive_jitter_secs: 0,
+                proxy_command: None,
+            },
+        );
+        let rep = run_doctor(Path::new("tether.toml"), &cfg, "pre", true).await;
+        assert!(rep.ok);
+        assert!(rep
+            .checks
+            .iter()
+            .any(|c| c.name == "network_mode" && c.status == CheckStatus::Pass));
     }
 }

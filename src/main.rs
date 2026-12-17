@@ -2,6 +2,7 @@ mod agent;
 mod cli;
 mod cloud;
 mod config;
+mod diag;
 mod health;
 mod remote;
 mod report;
@@ -11,7 +12,6 @@ mod ssh;
 mod supervisor;
 mod tui;
 
-use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
@@ -24,8 +24,13 @@ use comfy_table::{Cell, ContentArrangement, Table, presets::UTF8_FULL_CONDENSED}
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::writer::MakeWriterExt;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use crate::agent::run_agent;
-use crate::cli::{Cli, CloudCommands, Commands, RemoteCommands, SessionCommands};
+use crate::cli::{
+    Cli, CloudCommands, Commands, DiagCommands, RemoteCommands, RemoteDiagSubcommands,
+    SessionCommands,
+};
 use crate::cloud::{
     BILLING_WARNING, CloudStateStore, Provider, build_vultr_provider, cfg_control_ports_for_profile,
     cloud_adopt_with_provider, cloud_create_with_provider, cloud_destroy_with_provider,
@@ -33,6 +38,10 @@ use crate::cloud::{
     session_start, session_stop,
 };
 use crate::config::{Config, ProfileConfig, SshBackend, TunnelMode};
+use crate::diag::{
+    clear_diag_snapshots, collect_diag_snapshot, export_diag_bundle, import_diag_bundle,
+    load_latest_snapshot,
+};
 use crate::health::check_health;
 use crate::remote::{call_remote_rpc, list_configured_endpoints, resolve_remote_target};
 use crate::report::{build_report, render_markdown, write_reports};
@@ -104,13 +113,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let cfg = if cli.config.exists() {
                 Config::load(&cli.config)?
             } else {
-                Config {
-                    cloud: None,
-                    agent: None,
-                    remote_endpoints: BTreeMap::new(),
-                    endpoints: BTreeMap::new(),
-                    profiles: BTreeMap::new(),
-                }
+                Config::default()
             };
             if let Some(ref p) = profile {
                 let _ = cfg.get_profile(Some(p))?;
@@ -147,10 +150,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
 
-        Commands::Doctor { profile, json } => {
+        Commands::Doctor {
+            profile,
+            skip_network,
+            json,
+        } => {
             let cfg = Config::load(&cli.config)?;
             let (name, _) = cfg.get_profile(profile.as_deref())?;
-            let rep = run_doctor(&cli.config, &cfg, name).await;
+            let rep = run_doctor(&cli.config, &cfg, name, skip_network).await;
             if json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
@@ -162,6 +169,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                         CheckStatus::Fail => "FAIL",
                     };
                     println!("  [{tag}] {:14} {}", chk.name, chk.detail);
+                }
+                if !rep.suggested_actions.is_empty() {
+                    println!("Acciones sugeridas:");
+                    for act in &rep.suggested_actions {
+                        println!("  - {act}");
+                    }
                 }
                 println!(
                     "Resultado general: {}",
@@ -180,6 +193,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             run_agent(&cli.config, cfg).await?;
             Ok(ExitCode::SUCCESS)
         }
+
+        Commands::Diag { action } => handle_diag_command(&cli.config, action).await,
 
         Commands::Remote {
             endpoint,
@@ -540,7 +555,455 @@ async fn handle_remote_command(
             print_remote_value(&res, json)?;
             Ok(ExitCode::SUCCESS)
         }
+        RemoteCommands::Doctor {
+            endpoint,
+            profile,
+            json,
+        } => {
+            let ep = endpoint.or(default_endpoint);
+            let prof = profile.or(default_profile);
+            let target = resolve_remote_target(&cfg, ep.as_deref(), prof.as_deref())?;
+            let res =
+                call_remote_rpc(&target, "doctor", serde_json::json!({"profile": prof})).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else if let Ok(rep) = serde_json::from_value::<crate::supervisor::DoctorReport>(res.clone()) {
+                print_doctor_report(&rep);
+                return Ok(if rep.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+            } else {
+                print_remote_value(&res, true)?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        RemoteCommands::Diag {
+            endpoint,
+            profile,
+            latest,
+            collect,
+            json,
+            sub,
+        } => {
+            if let Some(RemoteDiagSubcommands::Pull {
+                endpoint: sub_ep,
+                profile: sub_prof,
+                out,
+                json: sub_json,
+            }) = sub
+            {
+                let ep = sub_ep.or(endpoint).or(default_endpoint);
+                let prof = sub_prof.or(profile).or(default_profile);
+                let target = resolve_remote_target(&cfg, ep.as_deref(), prof.as_deref())?;
+                let res =
+                    call_remote_rpc(&target, "diag_pull", serde_json::json!({"profile": prof}))
+                        .await?;
+                let b64 = res
+                    .get("archive_b64")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("El agente no devolvió archive_b64"))?;
+                let raw = BASE64.decode(b64)?;
+                std::fs::create_dir_all(&out)?;
+                let bundle_path = out.join("diag-remote.tar.gz");
+                std::fs::write(&bundle_path, &raw)?;
+                let imported = import_diag_bundle(&bundle_path)?;
+                if sub_json || json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "bundle": bundle_path.display().to_string(),
+                            "summary": imported,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Paquete diagnóstico remoto guardado en {} (checksums verificados: {}, errores: {})",
+                        bundle_path.display(),
+                        imported.verified_checksums,
+                        imported.checksum_errors.len()
+                    );
+                    if let Some(last) = imported.snapshots.last() {
+                        print_diag_snapshot(last);
+                    }
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            let ep = endpoint.or(default_endpoint);
+            let prof = profile.or(default_profile);
+            let target = resolve_remote_target(&cfg, ep.as_deref(), prof.as_deref())?;
+            let use_collect = collect || !latest;
+            let res = call_remote_rpc(
+                &target,
+                "diag",
+                serde_json::json!({"profile": prof, "latest": latest, "collect": use_collect}),
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else if let Ok(snap) = serde_json::from_value::<crate::diag::DiagSnapshot>(res.clone()) {
+                print_diag_snapshot(&snap);
+            } else {
+                print_remote_value(&res, true)?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        RemoteCommands::ProbeTarget {
+            endpoint,
+            profile,
+            json,
+        } => {
+            let ep = endpoint.or(default_endpoint);
+            let prof = profile.or(default_profile);
+            let target = resolve_remote_target(&cfg, ep.as_deref(), prof.as_deref())?;
+            let res = call_remote_rpc(
+                &target,
+                "probe_target",
+                serde_json::json!({"profile": prof}),
+            )
+            .await?;
+            print_remote_value(&res, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        RemoteCommands::Network { endpoint, json } => {
+            let ep = endpoint.or(default_endpoint);
+            let target = resolve_remote_target(&cfg, ep.as_deref(), default_profile.as_deref())?;
+            let res = call_remote_rpc(&target, "network", serde_json::json!({})).await?;
+            print_remote_value(&res, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        RemoteCommands::ReloadConfig {
+            endpoint,
+            yes,
+            json,
+        } => {
+            if !yes {
+                confirm_interactive(
+                    "¿Recargar tether.toml y reiniciar workers en el endpoint remoto?",
+                )?;
+            }
+            let ep = endpoint.or(default_endpoint);
+            let target = resolve_remote_target(&cfg, ep.as_deref(), default_profile.as_deref())?;
+            let res = call_remote_rpc(
+                &target,
+                "reload_config",
+                serde_json::json!({"confirmed": true}),
+            )
+            .await?;
+            print_remote_value(&res, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        RemoteCommands::SetLocalBind {
+            endpoint,
+            profile,
+            bind,
+            health_url,
+            yes,
+            json,
+        } => {
+            if !yes {
+                confirm_interactive(&format!(
+                    "¿Cambiar local_bind remoto a '{bind}' y reiniciar el perfil?"
+                ))?;
+            }
+            let ep = endpoint.or(default_endpoint);
+            let prof = profile.or(default_profile);
+            let target = resolve_remote_target(&cfg, ep.as_deref(), prof.as_deref())?;
+            let res = call_remote_rpc(
+                &target,
+                "set_local_bind",
+                serde_json::json!({
+                    "profile": prof,
+                    "bind": bind,
+                    "health_url": health_url,
+                    "confirmed": true
+                }),
+            )
+            .await?;
+            print_remote_value(&res, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        RemoteCommands::SetProfileOption {
+            endpoint,
+            profile,
+            key,
+            value,
+            yes,
+            json,
+        } => {
+            if !yes {
+                confirm_interactive(&format!(
+                    "¿Modificar '{key}' = '{value}' en el endpoint remoto?"
+                ))?;
+            }
+            let ep = endpoint.or(default_endpoint);
+            let prof = profile.or(default_profile);
+            let target = resolve_remote_target(&cfg, ep.as_deref(), prof.as_deref())?;
+            let res = call_remote_rpc(
+                &target,
+                "set_profile_option",
+                serde_json::json!({
+                    "profile": prof,
+                    "key": key,
+                    "value": value,
+                    "confirmed": true
+                }),
+            )
+            .await?;
+            print_remote_value(&res, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        RemoteCommands::RestartProfile {
+            endpoint,
+            profile,
+            yes,
+            json,
+        } => {
+            if !yes {
+                confirm_interactive("¿Reiniciar el perfil remoto?")?;
+            }
+            let ep = endpoint.or(default_endpoint);
+            let prof = profile.or(default_profile);
+            let target = resolve_remote_target(&cfg, ep.as_deref(), prof.as_deref())?;
+            let res = call_remote_rpc(
+                &target,
+                "restart_profile",
+                serde_json::json!({"profile": prof, "confirmed": true}),
+            )
+            .await?;
+            print_remote_value(&res, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        RemoteCommands::RestartAgent {
+            endpoint,
+            yes,
+            json,
+        } => {
+            if !yes {
+                confirm_interactive("¿Reconectar el agente remoto?")?;
+            }
+            let ep = endpoint.or(default_endpoint);
+            let target = resolve_remote_target(&cfg, ep.as_deref(), default_profile.as_deref())?;
+            let res = call_remote_rpc(
+                &target,
+                "restart_agent",
+                serde_json::json!({"confirmed": true}),
+            )
+            .await?;
+            print_remote_value(&res, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        RemoteCommands::InstallService {
+            endpoint,
+            profile,
+            agent,
+            system,
+            yes,
+            json,
+        } => {
+            if !yes {
+                confirm_interactive("¿Instalar servicio persistente en el endpoint remoto?")?;
+            }
+            let ep = endpoint.or(default_endpoint);
+            let prof = profile.or(default_profile);
+            let target = resolve_remote_target(&cfg, ep.as_deref(), prof.as_deref())?;
+            let res = call_remote_rpc(
+                &target,
+                "install_service",
+                serde_json::json!({
+                    "profile": prof,
+                    "agent": agent,
+                    "system": system,
+                    "confirmed": true
+                }),
+            )
+            .await?;
+            print_remote_value(&res, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        RemoteCommands::UninstallService {
+            endpoint,
+            profile,
+            agent,
+            system,
+            yes,
+            json,
+        } => {
+            if !yes {
+                confirm_interactive(
+                    "DOBLE CONFIRMACIÓN: ¿Desinstalar el servicio persistente en el endpoint remoto?",
+                )?;
+            }
+            let ep = endpoint.or(default_endpoint);
+            let prof = profile.or(default_profile);
+            let target = resolve_remote_target(&cfg, ep.as_deref(), prof.as_deref())?;
+            let res = call_remote_rpc(
+                &target,
+                "uninstall_service",
+                serde_json::json!({
+                    "profile": prof,
+                    "agent": agent,
+                    "system": system,
+                    "confirmed": true
+                }),
+            )
+            .await?;
+            print_remote_value(&res, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        RemoteCommands::ForgetHostKey {
+            endpoint,
+            host,
+            yes,
+            json,
+        } => {
+            if !yes {
+                confirm_interactive(&format!(
+                    "¿Eliminar la clave de '{host}' de known_hosts en el endpoint remoto?"
+                ))?;
+            }
+            let ep = endpoint.or(default_endpoint);
+            let target = resolve_remote_target(&cfg, ep.as_deref(), default_profile.as_deref())?;
+            let res = call_remote_rpc(
+                &target,
+                "forget_host_key",
+                serde_json::json!({"host": host, "confirmed": true}),
+            )
+            .await?;
+            print_remote_value(&res, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
+}
+
+async fn handle_diag_command(config_path: &Path, action: DiagCommands) -> Result<ExitCode> {
+    match action {
+        DiagCommands::Collect {
+            profile,
+            reason,
+            out,
+            json,
+        } => {
+            let cfg = Config::load(config_path)?;
+            let (name, _) = cfg.get_profile(profile.as_deref())?;
+            let snap = collect_diag_snapshot(config_path, &cfg, name, &reason, out.as_deref()).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                print_diag_snapshot(&snap);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        DiagCommands::Show {
+            profile,
+            latest: _,
+            json,
+        } => {
+            let snap = load_latest_snapshot(profile.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                print_diag_snapshot(&snap);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        DiagCommands::Export { profile, out, json } => {
+            let summary = export_diag_bundle(profile.as_deref(), &out)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!(
+                    "Paquete diagnóstico exportado ({}, {} archivos, {} bytes)\nRuta: {}\nSHA-256: {}",
+                    summary.format,
+                    summary.files_included,
+                    summary.total_bytes,
+                    summary.out_path,
+                    summary.sha256
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        DiagCommands::Import { in_path, json } => {
+            let summary = import_diag_bundle(&in_path)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!(
+                    "Paquete importado: {} | Checksums OK: {} | Errores: {} | Snapshots: {}",
+                    summary.in_path,
+                    summary.verified_checksums,
+                    summary.checksum_errors.len(),
+                    summary.snapshots.len()
+                );
+                if !summary.checksum_errors.is_empty() {
+                    for err in &summary.checksum_errors {
+                        println!("  [ERR] {err}");
+                    }
+                }
+                if let Some(last) = summary.snapshots.last() {
+                    print_diag_snapshot(last);
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        DiagCommands::Clear { profile, all, yes } => {
+            if !all && profile.is_none() {
+                bail!("Debes especificar --profile <nombre> o --all.");
+            }
+            if !yes {
+                confirm_interactive("¿Eliminar snapshots diagnósticos locales en state/diag/?")?;
+            }
+            let removed = clear_diag_snapshots(profile.as_deref(), all)?;
+            println!("Snapshots eliminados: {}", removed.len());
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn print_doctor_report(rep: &crate::supervisor::DoctorReport) {
+    println!("Diagnóstico preflight para '{}':", rep.profile);
+    for chk in &rep.checks {
+        let tag = match chk.status {
+            CheckStatus::Pass => "PASS",
+            CheckStatus::Warn => "WARN",
+            CheckStatus::Fail => "FAIL",
+        };
+        println!("  [{tag}] {:14} {}", chk.name, chk.detail);
+    }
+    if !rep.suggested_actions.is_empty() {
+        println!("Acciones sugeridas:");
+        for act in &rep.suggested_actions {
+            println!("  - {act}");
+        }
+    }
+    println!(
+        "Resultado general: {}",
+        if rep.ok { "OK" } else { "CON ERRORES" }
+    );
+}
+
+fn print_diag_snapshot(snap: &crate::diag::DiagSnapshot) {
+    println!(
+        "Snapshot '{}' ({} | {} | reason={})",
+        snap.profile, snap.timestamp, snap.host.hostname, snap.reason
+    );
+    println!(
+        "SO: {} ({}) | v{}",
+        snap.host.os, snap.host.kernel, snap.tetherctl_version
+    );
+    for chk in &snap.checks {
+        let tag = match chk.status {
+            CheckStatus::Pass => "PASS",
+            CheckStatus::Warn => "WARN",
+            CheckStatus::Fail => "FAIL",
+        };
+        println!("  [{tag}] {:16} {}", chk.name, chk.detail);
+    }
+    if !snap.suggested_actions.is_empty() {
+        println!("Acciones sugeridas:");
+        for act in &snap.suggested_actions {
+            println!("  - {act}");
+        }
+    }
+    println!("SHA-256 snapshot: {}", snap.snapshot_sha256);
 }
 
 fn print_remote_value(val: &serde_json::Value, _json: bool) -> Result<()> {
@@ -858,13 +1321,7 @@ fn run_init_wizard(out: &Path) -> Result<()> {
         .parse()
         .map_err(|_| anyhow::anyhow!("cloud_ttl_hours debe ser un entero >= 0"))?;
 
-    let mut cfg = Config {
-        cloud: None,
-        agent: None,
-        remote_endpoints: BTreeMap::new(),
-        endpoints: BTreeMap::new(),
-        profiles: BTreeMap::new(),
-    };
+    let mut cfg = Config::default();
     cfg.profiles.insert(
         profile_name.clone(),
         ProfileConfig {

@@ -29,6 +29,8 @@ use throbber_widgets_tui::{CLOCK, Throbber, ThrobberState, WhichUse};
 use tokio::sync::mpsc;
 use tui_popup::Popup;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use crate::agent::{AgentRuntimeState, AgentStateStore};
 use crate::cloud::{
     BILLING_WARNING, CloudInstanceState, CloudStateStore, build_vultr_provider,
@@ -36,13 +38,16 @@ use crate::cloud::{
     cloud_reap_with_provider, cloud_recreate_with_provider, cloud_update_dns, session_start,
 };
 use crate::config::{Config, ProfileConfig, SshBackend, TunnelMode};
+use crate::diag::{
+    DiagSnapshot, collect_diag_snapshot, export_diag_bundle, import_diag_bundle,
+};
 use crate::health::{check_health, sanitize_text};
 use crate::remote::{call_remote_rpc, list_configured_endpoints, resolve_remote_target};
 use crate::report::{build_report, render_markdown, write_reports};
 use crate::supervisor::{
-    CheckStatus, ProfileRuntimeState, StateStore, TunnelState, clean_local_state, format_duration,
-    load_or_default_state, read_recent_log_lines, run_doctor, spawn_detached_supervisor,
-    stop_profile_tunnel,
+    CheckStatus, DoctorReport, ProfileRuntimeState, StateStore, TunnelState, clean_local_state,
+    format_duration, load_or_default_state, read_recent_log_lines, run_doctor,
+    spawn_detached_supervisor, stop_profile_tunnel,
 };
 
 struct TerminalGuard;
@@ -179,6 +184,12 @@ enum ModalKind {
     ConfirmReap {
         prefix: String,
     },
+    ConfirmRemoteAdmin {
+        endpoint: String,
+        method: &'static str,
+        params: Value,
+        summary: String,
+    },
     ProfileEditor {
         profile_name: String,
         field_idx: usize,
@@ -288,7 +299,43 @@ const PALETTE_COMMANDS: &[PaletteCmd] = &[
         id: "doctor",
         label: "Diagnóstico preflight",
         shortcut: "D",
-        desc: "Verifica config, llaves SSH, known_hosts, TCP y cloud",
+        desc: "Verifica config, llaves, DNS, TCP y cloud (Local o Remoto)",
+    },
+    PaletteCmd {
+        id: "diag",
+        label: "Snapshot diagnóstico",
+        shortcut: "g",
+        desc: "Captura/consulta snapshot offline (Local o Remoto)",
+    },
+    PaletteCmd {
+        id: "diag-export",
+        label: "Exportar / Pull diag",
+        shortcut: "-",
+        desc: "Exporta tar.gz local o descarga diag_pull del endpoint remoto",
+    },
+    PaletteCmd {
+        id: "remote-probe",
+        label: "Probar destino remoto",
+        shortcut: "-",
+        desc: "Ejecuta probe_target dentro del endpoint remoto",
+    },
+    PaletteCmd {
+        id: "remote-network",
+        label: "Red del endpoint remoto",
+        shortcut: "-",
+        desc: "Muestra interfaces, rutas, DNS y salto VPS del remoto",
+    },
+    PaletteCmd {
+        id: "remote-reload",
+        label: "Recargar config remota",
+        shortcut: "-",
+        desc: "Envía reload_config al agente remoto (allow_remote_admin)",
+    },
+    PaletteCmd {
+        id: "remote-restart",
+        label: "Reiniciar perfil remoto",
+        shortcut: "-",
+        desc: "Envía restart_profile al agente remoto (allow_remote_admin)",
     },
     PaletteCmd {
         id: "cloud-create",
@@ -926,11 +973,8 @@ fn handle_key(app: &mut AppState, key: KeyEvent) -> bool {
             });
         }
         KeyCode::Char('R') => open_report_viewer_for_selected(app),
-        KeyCode::Char('D') => {
-            if let Some(name) = app.selected_profile_name().map(str::to_string) {
-                spawn_doctor_task(app, name);
-            }
-        }
+        KeyCode::Char('D') => trigger_doctor_action(app),
+        KeyCode::Char('g') => trigger_diag_action(app),
         KeyCode::Char('S') => {
             if let Some(name) = app.selected_profile_name().map(str::to_string) {
                 spawn_session_start_task(app, name);
@@ -1250,6 +1294,25 @@ fn handle_modal_key(app: &mut AppState, key: KeyEvent) -> bool {
             }
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => {}
             _ => app.modal = Some(ModalKind::ConfirmReap { prefix }),
+        },
+        ModalKind::ConfirmRemoteAdmin {
+            endpoint,
+            method,
+            params,
+            summary,
+        } => match code {
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('s') => {
+                spawn_remote_op(app, endpoint, method, params);
+            }
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => {}
+            _ => {
+                app.modal = Some(ModalKind::ConfirmRemoteAdmin {
+                    endpoint,
+                    method,
+                    params,
+                    summary,
+                });
+            }
         },
         ModalKind::ProfileEditor {
             profile_name,
@@ -2079,11 +2142,65 @@ fn execute_palette_command(app: &mut AppState, id: &str) {
                 }
             }
         },
-        "doctor" => {
-            if let Some(name) = app.selected_profile_name().map(str::to_string) {
-                spawn_doctor_task(app, name);
+        "doctor" => trigger_doctor_action(app),
+        "diag" => trigger_diag_action(app),
+        "diag-export" => trigger_diag_export_action(app),
+        "remote-probe" => match app.selected_endpoint() {
+            EndpointSelection::Remote(ep) => {
+                let prof = app.selected_profile_name().map(str::to_string);
+                spawn_remote_op(app, ep, "probe_target", serde_json::json!({"profile": prof}));
             }
-        }
+            EndpointSelection::Local => {
+                app.modal = Some(ModalKind::Error {
+                    title: "Selecciona un endpoint remoto".to_string(),
+                    body: "Muévete al panel Endpoints (Tab) y selecciona un endpoint remoto para probe_target.".to_string(),
+                });
+            }
+        },
+        "remote-network" => match app.selected_endpoint() {
+            EndpointSelection::Remote(ep) => spawn_remote_network_viewer(app, ep),
+            EndpointSelection::Local => {
+                app.modal = Some(ModalKind::Error {
+                    title: "Selecciona un endpoint remoto".to_string(),
+                    body: "Muévete al panel Endpoints (Tab) y selecciona un endpoint remoto para consultar su red.".to_string(),
+                });
+            }
+        },
+        "remote-reload" => match app.selected_endpoint() {
+            EndpointSelection::Remote(ep) => {
+                app.modal = Some(ModalKind::ConfirmRemoteAdmin {
+                    endpoint: ep.clone(),
+                    method: "reload_config",
+                    params: serde_json::json!({"confirmed": true}),
+                    summary: format!(
+                        "Se solicitará a '{ep}' recargar tether.toml y reiniciar sus workers.\nRequiere allow_remote_admin = true."
+                    ),
+                });
+            }
+            EndpointSelection::Local => {
+                app.refresh_data();
+                app.set_toast("Configuración refrescada localmente", Color::Cyan);
+            }
+        },
+        "remote-restart" => match app.selected_endpoint() {
+            EndpointSelection::Remote(ep) => {
+                let prof = app.selected_profile_name().map(str::to_string);
+                app.modal = Some(ModalKind::ConfirmRemoteAdmin {
+                    endpoint: ep.clone(),
+                    method: "restart_profile",
+                    params: serde_json::json!({"profile": prof, "confirmed": true}),
+                    summary: format!(
+                        "Se solicitará a '{ep}' reiniciar el perfil '{}'.\nRequiere allow_remote_admin = true.",
+                        app.selected_profile_name().unwrap_or("(default)")
+                    ),
+                });
+            }
+            EndpointSelection::Local => {
+                if let Some(name) = app.selected_profile_name().map(str::to_string) {
+                    spawn_start_tunnel_task(app, name);
+                }
+            }
+        },
         "cloud-create" => {
             if let Some(view) = app.selected_profile() {
                 if app.cfg.cloud.is_none() {
@@ -2193,8 +2310,8 @@ fn spawn_doctor_task(app: &mut AppState, profile_name: String) {
     let cfg = app.cfg.clone();
     let tx = app.tx.clone();
     tokio::spawn(async move {
-        let rep = run_doctor(&cfg_path, &cfg, &profile_name).await;
-        let mut lines = Vec::with_capacity(rep.checks.len() + 2);
+        let rep = run_doctor(&cfg_path, &cfg, &profile_name, false).await;
+        let mut lines = Vec::with_capacity(rep.checks.len() + rep.suggested_actions.len() + 4);
         lines.push((
             format!(
                 "Resultado general: {}",
@@ -2211,10 +2328,384 @@ fn spawn_doctor_task(app: &mut AppState, profile_name: String) {
             };
             lines.push((format!("[{tag}] {:14} {}", chk.name, chk.detail), col));
         }
+        if !rep.suggested_actions.is_empty() {
+            lines.push((String::new(), Color::Gray));
+            lines.push(("Acciones sugeridas:".to_string(), Color::Cyan));
+            for act in rep.suggested_actions {
+                lines.push((format!("  • {act}"), Color::Yellow));
+            }
+        }
         let _ = tx.send(TuiEvent::ShowDoctor {
             title: format!(" Doctor preflight: {profile_name} "),
             lines,
         });
+    });
+}
+
+fn trigger_doctor_action(app: &mut AppState) {
+    match app.selected_endpoint() {
+        EndpointSelection::Remote(ep) => {
+            let prof = app.selected_profile_name().map(str::to_string);
+            spawn_remote_doctor_task(app, ep, prof);
+        }
+        EndpointSelection::Local => {
+            if let Some(name) = app.selected_profile_name().map(str::to_string) {
+                spawn_doctor_task(app, name);
+            }
+        }
+    }
+}
+
+fn trigger_diag_action(app: &mut AppState) {
+    match app.selected_endpoint() {
+        EndpointSelection::Remote(ep) => {
+            let prof = app.selected_profile_name().map(str::to_string);
+            spawn_remote_diag_task(app, ep, prof);
+        }
+        EndpointSelection::Local => {
+            if let Some(name) = app.selected_profile_name().map(str::to_string) {
+                spawn_local_diag_task(app, name);
+            }
+        }
+    }
+}
+
+fn trigger_diag_export_action(app: &mut AppState) {
+    match app.selected_endpoint() {
+        EndpointSelection::Remote(ep) => {
+            let prof = app.selected_profile_name().map(str::to_string);
+            spawn_remote_diag_pull_task(app, ep, prof);
+        }
+        EndpointSelection::Local => {
+            let prof = app.selected_profile_name().map(str::to_string);
+            let fname = format!("diag-{}.tar.gz", prof.as_deref().unwrap_or("all"));
+            let out_path = PathBuf::from(&fname);
+            match export_diag_bundle(prof.as_deref(), &out_path) {
+                Ok(summary) => {
+                    let msg = format!(
+                        "Paquete guardado: {} ({} bytes)",
+                        summary.out_path, summary.total_bytes
+                    );
+                    app.set_toast(msg.clone(), Color::Green);
+                    app.push_app_log(msg);
+                }
+                Err(e) => {
+                    app.modal = Some(ModalKind::Error {
+                        title: "Error exportando diag".to_string(),
+                        body: sanitize_text(&e.to_string()),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn format_doctor_lines(rep: &DoctorReport) -> Vec<(String, Color)> {
+    let mut lines = Vec::with_capacity(rep.checks.len() + rep.suggested_actions.len() + 4);
+    lines.push((
+        format!(
+            "Resultado general ({}): {}",
+            rep.profile,
+            if rep.ok { "OK (sin fallos)" } else { "CON ERRORES" }
+        ),
+        if rep.ok { Color::Green } else { Color::Red },
+    ));
+    lines.push((String::new(), Color::Gray));
+    for chk in &rep.checks {
+        let (tag, col) = match chk.status {
+            CheckStatus::Pass => ("PASS", Color::Green),
+            CheckStatus::Warn => ("WARN", Color::Yellow),
+            CheckStatus::Fail => ("FAIL", Color::Red),
+        };
+        lines.push((format!("[{tag}] {:14} {}", chk.name, chk.detail), col));
+    }
+    if !rep.suggested_actions.is_empty() {
+        lines.push((String::new(), Color::Gray));
+        lines.push(("Acciones sugeridas:".to_string(), Color::Cyan));
+        for act in &rep.suggested_actions {
+            lines.push((format!("  • {act}"), Color::Yellow));
+        }
+    }
+    lines
+}
+
+fn format_diag_lines(snap: &DiagSnapshot) -> Vec<(String, Color)> {
+    let mut lines = Vec::new();
+    lines.push((
+        format!(
+            "Snapshot '{}' | Host: {} | {} | reason={}",
+            snap.profile, snap.host.hostname, snap.host.os, snap.reason
+        ),
+        Color::Cyan,
+    ));
+    lines.push((format!("Timestamp: {}", snap.timestamp), Color::Gray));
+    lines.push((String::new(), Color::Gray));
+    for chk in &snap.checks {
+        let (tag, col) = match chk.status {
+            CheckStatus::Pass => ("PASS", Color::Green),
+            CheckStatus::Warn => ("WARN", Color::Yellow),
+            CheckStatus::Fail => ("FAIL", Color::Red),
+        };
+        lines.push((format!("[{tag}] {:14} {}", chk.name, chk.detail), col));
+    }
+    if !snap.suggested_actions.is_empty() {
+        lines.push((String::new(), Color::Gray));
+        lines.push(("Acciones sugeridas:".to_string(), Color::Cyan));
+        for act in &snap.suggested_actions {
+            lines.push((format!("  • {act}"), Color::Yellow));
+        }
+    }
+    lines
+}
+
+fn spawn_local_diag_task(app: &mut AppState, profile_name: String) {
+    if app.busy_label.is_some() {
+        return;
+    }
+    app.busy_label = Some(format!("Capturando snapshot diag '{profile_name}'..."));
+    let cfg_path = app.config_path.clone();
+    let cfg = app.cfg.clone();
+    let tx = app.tx.clone();
+    tokio::spawn(async move {
+        match collect_diag_snapshot(&cfg_path, &cfg, &profile_name, "manual", None).await {
+            Ok(snap) => {
+                let lines = format_diag_lines(&snap);
+                let _ = tx.send(TuiEvent::ShowDoctor {
+                    title: format!(" Snapshot Diag Local: {profile_name} "),
+                    lines,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(TuiEvent::OpFinished {
+                    ok_msg: None,
+                    err_msg: Some(format!("{e:#}")),
+                    refresh: false,
+                });
+            }
+        }
+    });
+}
+
+fn spawn_remote_doctor_task(
+    app: &mut AppState,
+    endpoint_name: String,
+    profile_hint: Option<String>,
+) {
+    if app.busy_label.is_some() {
+        return;
+    }
+    let target = match resolve_remote_target(&app.cfg, Some(&endpoint_name), profile_hint.as_deref()) {
+        Ok(t) => t,
+        Err(e) => {
+            app.modal = Some(ModalKind::Error {
+                title: "Endpoint inválido".to_string(),
+                body: sanitize_text(&e.to_string()),
+            });
+            return;
+        }
+    };
+    app.busy_label = Some(format!("Doctor remoto -> '{endpoint_name}'..."));
+    let tx = app.tx.clone();
+    tokio::spawn(async move {
+        match call_remote_rpc(
+            &target,
+            "doctor",
+            serde_json::json!({"profile": profile_hint}),
+        )
+        .await
+        {
+            Ok(val) => match serde_json::from_value::<DoctorReport>(val) {
+                Ok(rep) => {
+                    let lines = format_doctor_lines(&rep);
+                    let _ = tx.send(TuiEvent::ShowDoctor {
+                        title: format!(" Doctor Remoto ({endpoint_name}): {} ", rep.profile),
+                        lines,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(TuiEvent::OpFinished {
+                        ok_msg: None,
+                        err_msg: Some(format!("Respuesta doctor inválida: {e}")),
+                        refresh: false,
+                    });
+                }
+            },
+            Err(e) => {
+                let _ = tx.send(TuiEvent::OpFinished {
+                    ok_msg: None,
+                    err_msg: Some(format!("{e:#}")),
+                    refresh: false,
+                });
+            }
+        }
+    });
+}
+
+fn spawn_remote_diag_task(
+    app: &mut AppState,
+    endpoint_name: String,
+    profile_hint: Option<String>,
+) {
+    if app.busy_label.is_some() {
+        return;
+    }
+    let target = match resolve_remote_target(&app.cfg, Some(&endpoint_name), profile_hint.as_deref()) {
+        Ok(t) => t,
+        Err(e) => {
+            app.modal = Some(ModalKind::Error {
+                title: "Endpoint inválido".to_string(),
+                body: sanitize_text(&e.to_string()),
+            });
+            return;
+        }
+    };
+    app.busy_label = Some(format!("Diag remoto -> '{endpoint_name}'..."));
+    let tx = app.tx.clone();
+    tokio::spawn(async move {
+        match call_remote_rpc(
+            &target,
+            "diag",
+            serde_json::json!({"profile": profile_hint, "latest": true, "collect": false}),
+        )
+        .await
+        {
+            Ok(val) => match serde_json::from_value::<DiagSnapshot>(val) {
+                Ok(snap) => {
+                    let lines = format_diag_lines(&snap);
+                    let _ = tx.send(TuiEvent::ShowDoctor {
+                        title: format!(" Diag Remoto ({endpoint_name}): {} ", snap.profile),
+                        lines,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(TuiEvent::OpFinished {
+                        ok_msg: None,
+                        err_msg: Some(format!("Snapshot remoto inválido: {e}")),
+                        refresh: false,
+                    });
+                }
+            },
+            Err(e) => {
+                let _ = tx.send(TuiEvent::OpFinished {
+                    ok_msg: None,
+                    err_msg: Some(format!("{e:#}")),
+                    refresh: false,
+                });
+            }
+        }
+    });
+}
+
+fn spawn_remote_diag_pull_task(
+    app: &mut AppState,
+    endpoint_name: String,
+    profile_hint: Option<String>,
+) {
+    if app.busy_label.is_some() {
+        return;
+    }
+    let target = match resolve_remote_target(&app.cfg, Some(&endpoint_name), profile_hint.as_deref()) {
+        Ok(t) => t,
+        Err(e) => {
+            app.modal = Some(ModalKind::Error {
+                title: "Endpoint inválido".to_string(),
+                body: sanitize_text(&e.to_string()),
+            });
+            return;
+        }
+    };
+    app.busy_label = Some(format!("Descargando diag_pull de '{endpoint_name}'..."));
+    let tx = app.tx.clone();
+    tokio::spawn(async move {
+        match call_remote_rpc(
+            &target,
+            "diag_pull",
+            serde_json::json!({"profile": profile_hint}),
+        )
+        .await
+        {
+            Ok(res) => {
+                let res_op = (|| -> Result<String> {
+                    let b64 = res
+                        .get("archive_b64")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow::anyhow!("Respuesta sin archive_b64"))?;
+                    let raw = BASE64.decode(b64)?;
+                    let out_dir = PathBuf::from(format!("diag-{endpoint_name}"));
+                    std::fs::create_dir_all(&out_dir)?;
+                    let path = out_dir.join("diag-remote.tar.gz");
+                    std::fs::write(&path, &raw)?;
+                    let imp = import_diag_bundle(&path)?;
+                    Ok(format!(
+                        "Diag remoto guardado en {} (checksums OK: {})",
+                        path.display(),
+                        imp.verified_checksums
+                    ))
+                })();
+                match res_op {
+                    Ok(msg) => {
+                        let _ = tx.send(TuiEvent::OpFinished {
+                            ok_msg: Some(msg),
+                            err_msg: None,
+                            refresh: false,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(TuiEvent::OpFinished {
+                            ok_msg: None,
+                            err_msg: Some(format!("{e:#}")),
+                            refresh: false,
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(TuiEvent::OpFinished {
+                    ok_msg: None,
+                    err_msg: Some(format!("{e:#}")),
+                    refresh: false,
+                });
+            }
+        }
+    });
+}
+
+fn spawn_remote_network_viewer(app: &mut AppState, endpoint_name: String) {
+    if app.busy_label.is_some() {
+        return;
+    }
+    let profile_hint = app.selected_profile_name().map(str::to_string);
+    let target = match resolve_remote_target(&app.cfg, Some(&endpoint_name), profile_hint.as_deref()) {
+        Ok(t) => t,
+        Err(e) => {
+            app.modal = Some(ModalKind::Error {
+                title: "Endpoint inválido".to_string(),
+                body: sanitize_text(&e.to_string()),
+            });
+            return;
+        }
+    };
+    app.busy_label = Some(format!("Consultando red remota '{endpoint_name}'..."));
+    let tx = app.tx.clone();
+    tokio::spawn(async move {
+        match call_remote_rpc(&target, "network", serde_json::json!({})).await {
+            Ok(val) => {
+                let pretty = serde_json::to_string_pretty(&val).unwrap_or_default();
+                let lines = pretty.lines().map(sanitize_text).collect();
+                let _ = tx.send(TuiEvent::ShowViewer {
+                    title: format!(" Red remota: {endpoint_name} "),
+                    profile_name: None,
+                    lines,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(TuiEvent::OpFinished {
+                    ok_msg: None,
+                    err_msg: Some(format!("{e:#}")),
+                    refresh: false,
+                });
+            }
+        }
     });
 }
 
@@ -2941,8 +3432,8 @@ fn draw_bottom_bar(frame: &mut ratatui::Frame, app: &AppState, area: Rect) {
         " Escribiendo búsqueda en logs — [Enter/Esc] Fijar | [Backspace] Borrar".to_string()
     } else {
         let ctx_keys = match app.focus {
-            FocusPanel::Profiles => "[j/k] Nav [Enter] Detalle [n] Nuevo [e] Editar [S] Sesión [D] Doctor",
-            FocusPanel::Endpoints => "[j/k] Nav [s] Start [x] Stop [h] Health [L] Logs remotos [d] Destruir",
+            FocusPanel::Profiles => "[j/k] Nav [Enter] Detalle [n] Nuevo [e] Editar [S] Sesión [D] Doctor [g] Diag",
+            FocusPanel::Endpoints => "[j/k] Nav [s] Start [x] Stop [h] Health [D] Doctor [g] Diag [L] Logs [d] Destruir",
             FocusPanel::Cloud => "[c] Crear/Recrear [d] Destruir [u] DuckDNS [D] Doctor [P] Pánico",
             FocusPanel::Tunnels => "[s] Start [x] Stop [S] Sesión [h] Health [R] Reporte [P] Pánico",
             FocusPanel::Logs => "[j/k/Rueda] Scroll [l] Nivel [/] Buscar [Ctrl+L] Limpiar",
@@ -3159,14 +3650,19 @@ fn draw_modal(frame: &mut ratatui::Frame, app: &AppState) {
                         "↑/↓, j/k, Rueda : Navegar listas o hacer scroll en logs/modales\n",
                         "Enter           : Ver detalle completo del perfil seleccionado\n",
                         "s / x / S / h   : Start / Stop / Sesión completa / Health (Local o Remoto)\n",
-                        "c / d / u / D   : Crear cloud / Destruir / DuckDNS / Doctor preflight\n",
-                        "n / e / R / L   : Nuevo perfil / Editor / Reporte (w=guardar) / Logs remotos\n",
-                        "P / r / l / /   : Botón de Pánico / Refrescar / Nivel logs / Buscar logs\n",
+                        "c / d / u / D   : Crear cloud / Destruir / DuckDNS / Doctor (Local/Remoto)\n",
+                        "g / L / R / P   : Diag snapshot / Logs remotos / Reporte (w=save) / Pánico\n",
+                        "n / e / r / l   : Nuevo perfil / Editor / Refrescar / Nivel logs (/ buscar)\n",
                         "q               : Salir\n\n",
                         "[Esc / Enter] Cerrar"
                     )
                     .to_string(),
                     Style::default().fg(Color::White).bg(Color::DarkGray),
+                ),
+                ModalKind::ConfirmRemoteAdmin { summary, .. } => (
+                    " Confirmar acción administrativa remota ",
+                    format!("{summary}\n\n[Enter / y] Confirmar    [Esc / n] Cancelar"),
+                    Style::default().fg(Color::Black).bg(Color::Yellow),
                 ),
                 ModalKind::ConfirmClean { profile } => (
                     " Limpiar estado y logs locales ",

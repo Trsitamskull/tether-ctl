@@ -1031,6 +1031,15 @@ mod tests {
         assert!(!reverse.contains(&"-i".to_string()));
         assert!(!reverse.contains(&"IdentitiesOnly=yes".to_string()));
         assert!(reverse.contains(&"127.0.0.1:9000:127.0.0.1:8080".to_string()));
+
+        let mut host_rev = sample_profile(TunnelMode::Reverse);
+        host_rev.local_bind = "eliseo.defensoria.gov.co:80".to_string();
+        let host_args = build_openssh_args(&host_rev).unwrap();
+        assert!(host_args.contains(&"127.0.0.1:9000:eliseo.defensoria.gov.co:80".to_string()));
+        assert_eq!(
+            normalize_connect_bind("eliseo.defensoria.gov.co:80").unwrap(),
+            "eliseo.defensoria.gov.co:80"
+        );
     }
 
     #[tokio::test]

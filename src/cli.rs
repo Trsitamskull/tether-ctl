@@ -89,6 +89,10 @@ pub enum Commands {
         #[arg(short, long, env = "TETHER_PROFILE")]
         profile: Option<String>,
 
+        /// Valida configuración, llaves y rutas locales sin probar red ni VPS (pre-entrega)
+        #[arg(long, alias = "offline")]
+        skip_network: bool,
+
         /// Imprime el resultado en JSON
         #[arg(long)]
         json: bool,
@@ -96,6 +100,12 @@ pub enum Commands {
 
     /// Ejecuta el daemon de control JSON-RPC del endpoint y mantiene canal -R al VPS
     Agent,
+
+    /// Captura, consulta, exporta o importa snapshots diagnósticos offline (salvavidas)
+    Diag {
+        #[command(subcommand)]
+        action: DiagCommands,
+    },
 
     /// Controla un endpoint remoto a través del canal SSH del VPS
     Remote {
@@ -312,6 +322,211 @@ pub enum RemoteCommands {
         yes: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Ejecuta diagnóstico preflight doctor DENTRO del endpoint remoto
+    Doctor {
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        #[arg(short, long)]
+        profile: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Consulta/captura snapshots diagnósticos en el endpoint remoto o descarga el paquete (`diag pull`)
+    Diag {
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        #[arg(short, long)]
+        profile: Option<String>,
+        #[arg(long)]
+        latest: bool,
+        #[arg(long)]
+        collect: bool,
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        sub: Option<RemoteDiagSubcommands>,
+    },
+    /// Prueba conectividad TCP/HTTP contra el destino interno configurado en el endpoint remoto
+    ProbeTarget {
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        #[arg(short, long)]
+        profile: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resume red local (enlace, DHCP, rutas, DNS y salto al VPS) del endpoint remoto
+    Network {
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Recarga tether.toml en el endpoint remoto y reinicia sus workers (requiere allow_remote_admin = true)
+    ReloadConfig {
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Actualiza local_bind de un perfil en el endpoint remoto y reinicia su túnel (requiere allow_remote_admin = true)
+    SetLocalBind {
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        #[arg(short, long)]
+        profile: Option<String>,
+        #[arg(long)]
+        bind: String,
+        #[arg(long)]
+        health_url: Option<String>,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Modifica una clave permitida de remote_admin_allowlist en el endpoint remoto (requiere allow_remote_admin = true)
+    SetProfileOption {
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        #[arg(short, long)]
+        profile: Option<String>,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        value: String,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reinicia el worker del perfil en el endpoint remoto (requiere allow_remote_admin = true)
+    RestartProfile {
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        #[arg(short, long)]
+        profile: Option<String>,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Recarga y reconecta el canal de control del agente remoto (requiere allow_remote_admin = true)
+    RestartAgent {
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Instala el servicio persistente en el endpoint remoto (requiere allow_remote_admin = true)
+    InstallService {
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        #[arg(short, long)]
+        profile: Option<String>,
+        #[arg(long)]
+        agent: bool,
+        #[arg(long)]
+        system: bool,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Desinstala el servicio persistente en el endpoint remoto (requiere allow_remote_admin = true)
+    UninstallService {
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        #[arg(short, long)]
+        profile: Option<String>,
+        #[arg(long)]
+        agent: bool,
+        #[arg(long)]
+        system: bool,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Elimina entradas antiguas de known_hosts en el endpoint remoto para un host (requiere allow_remote_admin = true)
+    ForgetHostKey {
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RemoteDiagSubcommands {
+    /// Descarga el paquete tar.gz de diagnóstico remoto y lo extrae en --out
+    Pull {
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        #[arg(short, long)]
+        profile: Option<String>,
+        /// Directorio de salida local
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DiagCommands {
+    /// Captura un snapshot diagnóstico local completo (funciona sin red)
+    Collect {
+        #[arg(short, long, env = "TETHER_PROFILE")]
+        profile: Option<String>,
+        #[arg(long, default_value = "manual")]
+        reason: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Muestra el resumen tipo doctor del último snapshot diagnóstico local
+    Show {
+        #[arg(short, long, env = "TETHER_PROFILE")]
+        profile: Option<String>,
+        #[arg(long)]
+        latest: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Empaqueta snapshots, estado, logs sanitizados, README.txt y SHA256SUMS (.tar.gz o .zip)
+    Export {
+        #[arg(short, long, env = "TETHER_PROFILE")]
+        profile: Option<String>,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Importa y verifica checksums de un paquete exportado (.tar.gz o .zip)
+    Import {
+        #[arg(long = "in")]
+        in_path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Borra snapshots diagnósticos locales en state/diag/
+    Clear {
+        #[arg(short, long, env = "TETHER_PROFILE")]
+        profile: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        yes: bool,
     },
 }
 

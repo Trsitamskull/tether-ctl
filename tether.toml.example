@@ -23,7 +23,19 @@ ssh_user = "root"
 identity_file = "~/.ssh/id_ed25519"
 profiles = ["lab-reverse", "lab-ethernet"]
 allow_remote_destroy = false
+allow_remote_admin = false
+remote_admin_allowlist = ["local_bind", "remote_bind", "health_url", "tunnel_ports", "check_interval_secs", "max_failures", "keepalive_jitter_secs"]
+audit_log = true
 name = "endpoint-c"
+
+# Captura automática de snapshots diagnósticos offline en fallos (`state/diag/`)
+[diag]
+enabled = true
+on_fail = true
+max_snapshots = 5
+interval_secs = 60
+include_system_info = true
+max_snapshot_bytes = 262144
 
 # Registro de endpoints remotos en el equipo controlador (Linux o Windows)
 # Se usa con `tetherctl remote --endpoint endpoint-c <status|start|stop|health|logs|report>`
@@ -129,6 +141,59 @@ max_failures = 3
 # vps_port = 8080
 # vps_user = "root"
 # identity_file = "~/.ssh/id_ed25519"      # o C:\tetherctl\keys\id_ed25519 en Windows
+# control_port = 9010
+# token_env = "TETHER_AGENT_TOKEN"
+#
+# --- C) Sede Remota Ethernet Persistente (Endpoint Linux preconfigurado + Controlador) ---
+# En el Linux entregado (/etc/tetherctl/tether.toml):
+# [agent]
+# listen = "127.0.0.1:9010"
+# control_port = 9010
+# token_env = "TETHER_AGENT_TOKEN"
+# ssh_host = "<VPS_IP>"
+# ssh_port = 8080
+# ssh_user = "root"
+# identity_file = "/etc/tetherctl/keys/id_ed25519"
+# known_hosts_file = "/etc/tetherctl/known_hosts"
+# profiles = ["lab-remote-linux"]
+# allow_remote_destroy = false
+# allow_remote_admin = true
+# remote_admin_allowlist = ["local_bind", "remote_bind", "health_url", "tunnel_ports", "check_interval_secs", "max_failures", "keepalive_jitter_secs"]
+# audit_log = true
+# name = "endpoint-sede-remota"
+#
+# [diag]
+# enabled = true
+# on_fail = true
+# max_snapshots = 5
+# interval_secs = 60
+# include_system_info = true
+# max_snapshot_bytes = 262144
+#
+# [profiles.lab-remote-linux]
+# mode = "reverse"
+# ssh_host = "<VPS_IP>"
+# ssh_port = 8080
+# tunnel_ports = [8080, 443, 22]
+# ssh_user = "root"
+# identity_file = "/etc/tetherctl/keys/id_ed25519"
+# known_hosts_file = "/etc/tetherctl/known_hosts"
+# local_bind = "<INTERNAL_TARGET_IP>:80"   # o "<INTERNAL_HOSTNAME>:80"
+# remote_bind = "127.0.0.1:9000"
+# health_url = "http://<INTERNAL_TARGET_IP>/visionweb/login.php"
+# check_interval_secs = 20
+# max_failures = 3
+# keepalive_jitter_secs = 3
+# cloud_ttl_hours = 0
+# auto_destroy_on_stop = false
+# label_prefix = "tether"
+#
+# En el controlador externo (Fedora/Linux/Windows):
+# [endpoints.sede-remota]
+# vps_host = "<VPS_IP>"
+# vps_port = 8080
+# vps_user = "root"
+# identity_file = "~/.ssh/id_ed25519"
 # control_port = 9010
 # token_env = "TETHER_AGENT_TOKEN"
 #
