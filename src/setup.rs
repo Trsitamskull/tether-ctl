@@ -643,10 +643,10 @@ pub struct EnvPersistOptions<'a> {
 pub fn persist_agent_env_vars(opts: EnvPersistOptions<'_>) -> Result<Vec<String>> {
     let mut actions = Vec::new();
     let abs_cfg = fs::canonicalize(opts.config_path).unwrap_or_else(|_| opts.config_path.to_path_buf());
-    let unit_base = opts.service_name.strip_suffix(".service").unwrap_or(opts.service_name);
 
     #[cfg(target_os = "linux")]
     {
+        let unit_base = opts.service_name.strip_suffix(".service").unwrap_or(opts.service_name);
         let dropin_dir = if opts.system {
             PathBuf::from(format!("/etc/systemd/system/{unit_base}.service.d"))
         } else {
@@ -735,7 +735,7 @@ pub fn persist_agent_env_vars(opts: EnvPersistOptions<'_>) -> Result<Vec<String>
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        let _ = (abs_cfg, unit_base, opts);
+        let _ = (abs_cfg, opts);
     }
 
     Ok(actions)

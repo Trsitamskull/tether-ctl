@@ -545,16 +545,6 @@ pub fn start_service(profile: &str, system_scope: bool, kind: ServiceKind) -> Re
     {
         let _ = system_scope;
         let task_name = resolve_windows_task_name(&service_id, kind, None)?;
-        run_systemctl(&["start", &unit_name], system_scope)
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = system_scope;
-        let task_name = match kind {
-            ServiceKind::Tunnel => format!("TetherCtl-{service_id}"),
-            ServiceKind::Watchdog => format!("TetherCtl-Watchdog-{service_id}"),
-            ServiceKind::Agent => "TetherCtl-Agent".to_string(),
-        };
         let out = std::process::Command::new("schtasks")
             .args(["/Run", "/TN", &task_name])
             .output()

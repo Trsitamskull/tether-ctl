@@ -928,8 +928,7 @@ pub async fn run_supervisor(
         let launched_at = Instant::now();
         let tcp_secs = active_profile
             .check_interval_secs
-            .min(WATCHDOG_TCP_INTERVAL_SECS)
-            .max(1);
+            .clamp(1, WATCHDOG_TCP_INTERVAL_SECS);
         let interval_dur = Duration::from_secs(tcp_secs);
         let http_interval = Duration::from_secs(active_profile.check_interval_secs.max(1));
         let mut watchdog_tick = tokio::time::interval(interval_dur);
