@@ -625,7 +625,7 @@ async fn authorize_remote_admin(
     params: &Value,
     ctx: &AgentContext,
     peer: Option<SocketAddr>,
-) -> std::result::Result<(), RpcResponse> {
+) -> Option<RpcResponse> {
     if !ctx.agent_cfg.allow_remote_admin {
         let err = RpcResponse::err(
             id.clone(),
@@ -635,7 +635,7 @@ async fn authorize_remote_admin(
             ),
         );
         ctx.write_audit(action, params, peer, false, "allow_remote_admin=false");
-        return Err(err);
+        return Some(err);
     }
     if params.get("confirmed") != Some(&Value::Bool(true)) {
         let err = RpcResponse::err(
@@ -646,7 +646,7 @@ async fn authorize_remote_admin(
             ),
         );
         ctx.write_audit(action, params, peer, false, "confirmed!=true");
-        return Err(err);
+        return Some(err);
     }
 
     let mut win = ctx.admin_rate_window.lock().await;
@@ -664,10 +664,10 @@ async fn authorize_remote_admin(
             "Límite de tasa excedido para acciones administrativas remotas (máx 10/min)",
         );
         ctx.write_audit(action, params, peer, false, "rate_limited");
-        return Err(err);
+        return Some(err);
     }
     win.push_back(now);
-    Ok(())
+    None
 }
 
 fn extract_profile_param(params: &Value, ctx: &AgentContext) -> Option<String> {
@@ -1042,7 +1042,7 @@ async fn handle_reload_config(
     ctx: &AgentContext,
     peer: Option<SocketAddr>,
 ) -> RpcResponse {
-    if let Err(err) = authorize_remote_admin(&id, "reload_config", params, ctx, peer).await {
+    if let Some(err) = authorize_remote_admin(&id, "reload_config", params, ctx, peer).await {
         return err;
     }
     let next_cfg = match Config::load(&ctx.config_path) {
@@ -1081,7 +1081,7 @@ async fn handle_set_local_bind(
     ctx: &AgentContext,
     peer: Option<SocketAddr>,
 ) -> RpcResponse {
-    if let Err(err) = authorize_remote_admin(&id, "set_local_bind", params, ctx, peer).await {
+    if let Some(err) = authorize_remote_admin(&id, "set_local_bind", params, ctx, peer).await {
         return err;
     }
     let Some(profile_name) = extract_profile_param(params, ctx) else {
@@ -1140,7 +1140,7 @@ async fn handle_set_profile_option(
     ctx: &AgentContext,
     peer: Option<SocketAddr>,
 ) -> RpcResponse {
-    if let Err(err) = authorize_remote_admin(&id, "set_profile_option", params, ctx, peer).await {
+    if let Some(err) = authorize_remote_admin(&id, "set_profile_option", params, ctx, peer).await {
         return err;
     }
     let Some(profile_name) = extract_profile_param(params, ctx) else {
@@ -1252,7 +1252,7 @@ async fn handle_restart_profile(
     ctx: &AgentContext,
     peer: Option<SocketAddr>,
 ) -> RpcResponse {
-    if let Err(err) = authorize_remote_admin(&id, "restart_profile", params, ctx, peer).await {
+    if let Some(err) = authorize_remote_admin(&id, "restart_profile", params, ctx, peer).await {
         return err;
     }
     let Some(profile_name) = extract_profile_param(params, ctx) else {
@@ -1288,7 +1288,7 @@ async fn handle_restart_agent(
     ctx: &AgentContext,
     peer: Option<SocketAddr>,
 ) -> RpcResponse {
-    if let Err(err) = authorize_remote_admin(&id, "restart_agent", params, ctx, peer).await {
+    if let Some(err) = authorize_remote_admin(&id, "restart_agent", params, ctx, peer).await {
         return err;
     }
     if let Ok(next) = Config::load(&ctx.config_path) {
@@ -1311,7 +1311,7 @@ async fn handle_install_service_rpc(
     ctx: &AgentContext,
     peer: Option<SocketAddr>,
 ) -> RpcResponse {
-    if let Err(err) = authorize_remote_admin(&id, "install_service", params, ctx, peer).await {
+    if let Some(err) = authorize_remote_admin(&id, "install_service", params, ctx, peer).await {
         return err;
     }
     let is_agent = params
@@ -1368,7 +1368,7 @@ async fn handle_uninstall_service_rpc(
     ctx: &AgentContext,
     peer: Option<SocketAddr>,
 ) -> RpcResponse {
-    if let Err(err) = authorize_remote_admin(&id, "uninstall_service", params, ctx, peer).await {
+    if let Some(err) = authorize_remote_admin(&id, "uninstall_service", params, ctx, peer).await {
         return err;
     }
     let is_agent = params
@@ -1406,7 +1406,7 @@ async fn handle_forget_host_key(
     ctx: &AgentContext,
     peer: Option<SocketAddr>,
 ) -> RpcResponse {
-    if let Err(err) = authorize_remote_admin(&id, "forget_host_key", params, ctx, peer).await {
+    if let Some(err) = authorize_remote_admin(&id, "forget_host_key", params, ctx, peer).await {
         return err;
     }
     let Some(host) = params

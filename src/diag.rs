@@ -1160,8 +1160,10 @@ health_url = "http://198.51.100.10/visionweb/login.php"
         // Verify size truncation keeps snapshot under tight max_snapshot_bytes.
         let mut tight_snap = latest.clone();
         tight_snap.logs_tail = (0..300).map(|i| format!("log-line-{i}-payload-padding-0123456789abcdef")).collect();
-        let mut tight_cfg = DiagConfig::default();
-        tight_cfg.max_snapshot_bytes = 4096;
+        let tight_cfg = DiagConfig {
+            max_snapshot_bytes: 4096,
+            ..Default::default()
+        };
         enforce_snapshot_budget(&mut tight_snap, &tight_cfg);
         assert!(tight_snap.logs_tail.len() <= 20);
 
