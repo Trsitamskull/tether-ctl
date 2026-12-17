@@ -48,8 +48,9 @@ use crate::remote::{call_remote_rpc, list_configured_endpoints, resolve_remote_t
 use crate::report::{build_report, render_markdown, write_reports};
 use crate::service::{
     ServiceKind, ServiceSpec, check_install_service_profile_conflict,
-    cleanup_conflicting_agent_profile_services, install_service, render_service_definition,
-    render_service_summary, service_exists, start_service, uninstall_service,
+    cleanup_conflicting_agent_profile_services, install_service, install_service_spec,
+    render_service_definition, render_service_summary, service_exists, start_service,
+    uninstall_service_with_name,
 };
 use crate::setup::{
     PlannedServiceTarget, SetupArgs, SetupControllerArgs, plan_setup_service, run_setup,
@@ -214,6 +215,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             token_file,
             key_from,
             system,
+            standard_paths,
+            service_name,
+            force,
             yes,
             json,
         } => {
@@ -224,6 +228,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 token_file,
                 key_from,
                 system,
+                standard_paths,
+                service_name,
+                force,
                 yes,
                 json,
             })
@@ -451,6 +458,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             system,
             watchdog,
             agent,
+            service_name,
             dry_run,
             force,
             print_xml,
@@ -518,7 +526,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 )
             };
 
-            let spec = ServiceSpec::build(name, &cli.config, system, kind, target_probe.clone())?;
+            let spec = ServiceSpec::build(name, &cli.config, system, kind, target_probe)?
+                .with_service_name(service_name.as_deref())?;
             let summary = render_service_summary(&spec);
             if dry_run {
                 if print_xml {
@@ -544,7 +553,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             if system && !yes && std::io::stdin().is_terminal() {
                 confirm_interactive("¿Continuar con la instalación del servicio del sistema?")?;
             }
-            install_service(name, &cli.config, system, kind, target_probe, false)?;
+            install_service_spec(&spec, false)?;
             Ok(ExitCode::SUCCESS)
         }
 
@@ -553,6 +562,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             system,
             watchdog,
             agent,
+            service_name,
         } => {
             let cfg = Config::load(&cli.config)?;
             let (kind, name) = if agent {
@@ -564,7 +574,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 let (n, _) = cfg.get_profile(profile.as_deref())?;
                 (ServiceKind::Tunnel, n)
             };
-            uninstall_service(name, system, kind)?;
+            uninstall_service_with_name(name, system, kind, service_name.as_deref())?;
             Ok(ExitCode::SUCCESS)
         }
 

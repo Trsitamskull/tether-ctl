@@ -422,7 +422,19 @@ Este runbook cubre el escenario **`PRU-005`**: un equipo Linux preconfigurado **
    sudo chmod 600 /etc/systemd/system/tetherctl-agent.service.d/override.conf
    sudo systemctl daemon-reload && sudo systemctl restart tetherctl-agent.service
    ```
-   *(Confirma `After=network-online.target`, `Wants=network-online.target`, `ExecStartPre` con `nc -z`, `Restart=always`, `RestartSec=5`, `WantedBy=multi-user.target`. En servicio sin `--system` usa `loginctl enable-linger <usuario>`. No hace falta `--watchdog` con `cloud_ttl_hours = 0`.)*
+   *(Confirma `After=network-online.target`, `Wants=network-online.target`, `ExecStartPre=-` multi-puerto no bloqueante, `Restart=always`, `RestartSec=5`, `WantedBy=multi-user.target`. En servicio sin `--system` usa `loginctl enable-linger <usuario>`. No hace falta `--watchdog` con `cloud_ttl_hours = 0`.)*
+
+   **Alternativa recomendada (`v0.5.2` — estándares FHS + `agent.token` + validación automática):** en lugar de usar `/etc/tetherctl` y poner `TETHER_AGENT_TOKEN` inline en `override.conf`, puedes instalar el endpoint directamente con rutas estándar en `/var/lib/<service-name>/`, archivo `agent.token` (`0600` vía `TETHER_AGENT_TOKEN_FILE`) y defaults operativos (`keepalive_jitter_secs = 15`, `check_interval_secs = 60`, `tunnel_ports = [443, 8080, 22]`):
+   ```bash
+   sudo tetherctl --config /tmp/tether.toml setup \
+     --standard-paths --service-name tetherctl-lab1 \
+     --token-file /tmp/agent.token.src \
+     --key-from /tmp/id_ed25519 \
+     --system --yes
+   # Validar los 12 puntos antes de enviar el equipo:
+   sudo scripts/validate_deployment.sh --service-name tetherctl-lab1
+   ```
+   *(Recuerda: `--standard-paths` ordena rutas, permisos y frecuencia HTTP/keepalive manteniendo el watchdog TCP en 20s, pero el protocolo en el cable sigue siendo SSH `russh`; consulta el README para ver qué cubre y qué no cubre.)*
 7. **Checklist de entrega al compañero:**
    - Equipo + cable Ethernet + fuente + etiqueta *"Prueba de conectividad autorizada — NO desconectar ni cambiar configuración"*.
    - **Instrucción única al compañero:** *"Conecta el cable Ethernet, enciende el equipo y espera 2–3 minutos; no necesitas iniciar sesión ni abrir ninguna aplicación; si se reinicia, se recupera solo."*

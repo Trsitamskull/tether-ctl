@@ -18,7 +18,7 @@ use crate::config::{CloudConfig, Config, ProfileConfig, parse_host_port};
 use crate::health::{HealthResult, check_health, check_tcp_port, sanitize_text};
 use crate::ssh::select_reachable_tunnel_port;
 use crate::supervisor::{
-    StateStore, TunnelState, format_duration, resolve_base_data_dir, spawn_detached_supervisor,
+    StateStore, TunnelState, default_state_dir, format_duration, spawn_detached_supervisor,
     stop_profile_tunnel,
 };
 
@@ -118,15 +118,9 @@ pub struct CloudStateStore {
 
 impl CloudStateStore {
     pub fn default_store() -> Self {
-        let base = if std::env::var("TETHER_STATE_DIR")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-        {
-            resolve_base_data_dir()
-        } else {
-            resolve_base_data_dir().join("state")
-        };
-        Self { dir: base }
+        Self {
+            dir: default_state_dir(),
+        }
     }
 
     #[cfg(test)]

@@ -23,8 +23,10 @@ Si prefieres la interfaz visual usa **`tetherctl`** (o **`tetherctl tui`**). Si 
 - **Para qué sirve:** levanta el túnel del perfil (`local` `-L` o `reverse` `-R`) y lo mantiene vivo supervisado con backoff exponencial (±20% jitter) y watchdog anti-zombi cada `check_interval_secs`. Desde `v0.5.0` crea un lockfile exclusivo `state/<perfil>.lock` para impedir supervisores duplicados.
 - **Con `--system`:** instala (si falta) el servicio persistente adecuado (`--agent` si el perfil está en `[agent].profiles`, o el servicio del perfil en caso contrario), arranca la tarea/unidad del sistema y muestra el estado tras 5 segundos.
 
-### `tetherctl setup --config <ruta> [--profile <p>] [--token <T> | --token-file <f>] [--key-from <k>] [--system] [--yes] [--json]`
+### `tetherctl setup --config <ruta> [--profile <p>] [--token <T> | --token-file <f>] [--key-from <k>] [--system] [--standard-paths] [--service-name <nombre>] [--force] [--yes] [--json]`
 - **Para qué sirve:** configura un endpoint completo de forma idempotente en un paso: crea directorios (`keys/`), copia y aplica permisos estrictos (`chmod 600` / `icacls`) a la llave privada, inicializa `known_hosts`, persiste `TETHER_CONFIG` y el token en el sistema (drop-in `systemd` `0600` o variable `Machine` en Windows + exclusión Defender, **nunca** en `tether.toml`), ejecuta `doctor --skip-network` e instala únicamente el servicio correcto (limpiando servicios duplicados si `--agent` ya supervisa el perfil).
+- **Con `--standard-paths` (`v0.5.2`):** sigue convenciones FHS/OS en `/var/lib/<service-name>/` (`0700` Linux) o `C:\ProgramData\<service-name>\` (Windows), guarda el secreto en `agent.token` (`0600` / `SYSTEM:(F)` + `Administrators:(F)`) referenciado por `TETHER_AGENT_TOKEN_FILE` (no en `Environment="TETHER_AGENT_TOKEN=..."`), define `TETHER_DATA_DIR`, aplica defaults operativos (`keepalive_jitter_secs = 15`, `check_interval_secs = 60`, `tunnel_ports = [443, 8080, 22]`) donde el perfil no los sobreescriba y rechaza contenido previo ajeno salvo `--force`.
+- **Con `--service-name <nombre>` (`v0.5.2`):** fija el nombre de la unidad systemd / tarea programada y de la carpeta de datos (default `tetherctl-agent`; válido `[a-zA-Z0-9:_.-]+`, útil para múltiples instalaciones como `tetherctl-lab1`, `tetherctl-lab2`).
 
 ### `tetherctl setup-controller --endpoint <e> --vps <host:port> --identity <ruta> [--token <T> | --token-file <f>] [--local-bind 127.0.0.1:8080] [--remote-bind 127.0.0.1:9000] [--health-url <url>] [--web-only] [--yes] [--json]`
 - **Para qué sirve:** configura este equipo externo en un solo comando creando/actualizando `[endpoints.<e>]` y `[profiles.<e>-local]` en `tether.toml` (sin guardar el token en disco), imprime la línea exacta `permitopen` recomendada para `/root/.ssh/authorized_keys` del VPS, prueba `remote --endpoint <e> status` si dispone de token e imprime el comando `attach --wait` listo para ejecutar.
@@ -59,8 +61,8 @@ Si prefieres la interfaz visual usa **`tetherctl`** (o **`tetherctl tui`**). Si 
 ## 2. Diagnóstico preflight y snapshots offline (`doctor` y `diag`)
 
 ### `tetherctl doctor --profile <nombre> [--skip-network | --offline] [--json]`
-- **Para qué sirve:** revisa en cadena config TOML, permisos/existencia de `identity_file` (o `ssh-agent`), DNS, puerto SSH en `tunnel_ports`, huella `known_hosts` (detecta cambios MITM `KeyChanged`), destino `reverse_target`, `health_url` y presupuesto cloud.
-- **Cuándo usar `--skip-network`:** **antes de entregar un equipo preconfigurado** que todavía no está conectado a la red final; valida archivos, sintaxis, llaves y `known_hosts` sin exigir red.
+- **Para qué sirve:** revisa en cadena config TOML, permisos/existencia de `identity_file` (o `ssh-agent`), archivo de token (`agent_token_file` si existe `TETHER_AGENT_TOKEN_FILE` o `agent.token` junto a `tether.toml`, validando `0600` / ACL y que no esté vacío sin imprimirlo), `known_hosts` (detecta cambios MITM `KeyChanged` en modo con red o presencia local en `--skip-network`), DNS, puerto SSH en `tunnel_ports`, destino `reverse_target`, `health_url` y presupuesto cloud.
+- **Cuándo usar `--skip-network`:** **antes de entregar un equipo preconfigurado** que todavía no está conectado a la red final; valida archivos, sintaxis, llaves, `agent.token` y `known_hosts` sin exigir red.
 - **En la TUI:** pulsa `D`.
 
 ### `tetherctl diag collect --profile <nombre> [--reason boot|fail|manual] [--out <dir>] [--json]`
@@ -119,15 +121,15 @@ Si omites `--endpoint`, usa automáticamente el `remote_agent` del perfil (o el 
 
 > **Regla importante si usas `[agent]`:** `tetherctl agent` arranca y supervisa automáticamente todos los perfiles incluidos en `[agent].profiles`. Por eso, instala **solo** `install-service --agent` y **no** instales también `install-service --profile <p>` para esos mismos perfiles: desde `v0.5.0`, intentar `install-service --profile <p>` cuando `<p>` está en `[agent].profiles` falla explícitamente con código `-32002` y sugerencia `install-service --agent --system` (salvo `--force`), además de existir `lockfile` exclusivo en `run_supervisor`.
 
-### `tetherctl install-service [--profile <p> | --agent] [--watchdog] [--system] [--dry-run] [--print-xml] [--force] [--yes] [--json]`
-- **Linux (`systemd`):** crea unidad en `/etc/systemd/system/` (con `--system`) o `~/.config/systemd/user/` con `After=network-online.target`, `ExecStartPre=-` probando todos los `tunnel_ports` (no bloqueante ni dependiente de `nc` para garantizar fallback y captura `diag` offline desde `v0.5.1`), `Restart=always`, `RestartSec=5`, recarga `daemon-reload` y habilita al arranque.
+### `tetherctl install-service [--profile <p> | --agent] [--watchdog] [--service-name <nombre>] [--system] [--dry-run] [--print-xml] [--force] [--yes] [--json]`
+- **Linux (`systemd`):** crea unidad en `/etc/systemd/system/` (con `--system`) o `~/.config/systemd/user/` con `After=network-online.target`, `ExecStartPre=-` probando todos los `tunnel_ports` (no bloqueante ni dependiente de `nc` para garantizar fallback y captura `diag` offline desde `v0.5.1`), `Restart=always`, `RestartSec=5`, recarga `daemon-reload` y habilita al arranque. Con `--service-name` personaliza el nombre de la unidad (`<nombre>.service`).
 - **Windows (`Task Scheduler`):** registra tarea XML con `<BootTrigger>` y `<LogonType>S4U</LogonType>` (con `--system`, corre tras reiniciar aunque nadie haya iniciado sesión) o `<LogonTrigger>`.
 - **`--dry-run`:** muestra un resumen legible en una línea de la tarea/unidad a crear sin modificar el sistema. Añade **`--print-xml`** para ver el archivo XML / `systemd` completo.
 - **`--force`:** fuerza la instalación por perfil (o limpia tareas de perfil redundantes al instalar `--agent`).
 - **En la TUI:** pulsa `I` (`service-manager`).
 
-### `tetherctl uninstall-service [--profile <p> | --agent] [--watchdog] [--system]`
-- Detiene, deshabilita y elimina el servicio o tarea programada asociada.
+### `tetherctl uninstall-service [--profile <p> | --agent] [--watchdog] [--service-name <nombre>] [--system]`
+- Detiene, deshabilita y elimina el servicio o tarea programada asociada (incluyendo drop-in `override.conf` si existe).
 
 ---
 

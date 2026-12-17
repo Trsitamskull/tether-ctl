@@ -22,6 +22,7 @@ use crate::ssh::{
 };
 
 const BACKOFF_STEPS_SECS: [u64; 5] = [3, 5, 10, 20, 30];
+const WATCHDOG_TCP_INTERVAL_SECS: u64 = 20;
 const MAX_RECENT_ERRORS: usize = 20;
 const MAX_LATENCY_HISTORY: usize = 60;
 const HEALTHY_RESET_SECS: u64 = 60;
@@ -197,8 +198,13 @@ impl ProfileRuntimeState {
     }
 }
 
-/// Resolve base local data directory (`TETHER_STATE_DIR` override or OS local data dir).
+/// Resolve base local data directory (`TETHER_DATA_DIR`, legacy `TETHER_STATE_DIR`, or OS local data dir).
 pub fn resolve_base_data_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("TETHER_DATA_DIR")
+        && !custom.trim().is_empty()
+    {
+        return PathBuf::from(custom);
+    }
     if let Ok(custom) = std::env::var("TETHER_STATE_DIR")
         && !custom.trim().is_empty()
     {
@@ -211,15 +217,27 @@ pub fn resolve_base_data_dir() -> PathBuf {
 
 /// Active directory for runtime state JSONs, `audit.log`, and `diag/` snapshots.
 pub fn default_state_dir() -> PathBuf {
-    let base = resolve_base_data_dir();
-    if std::env::var("TETHER_STATE_DIR")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty())
+    if let Ok(custom) = std::env::var("TETHER_DATA_DIR")
+        && !custom.trim().is_empty()
     {
-        base
-    } else {
-        base.join("state")
+        return PathBuf::from(custom).join("state");
     }
+    if let Ok(custom) = std::env::var("TETHER_STATE_DIR")
+        && !custom.trim().is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    resolve_base_data_dir().join("state")
+}
+
+/// Path to the active rotating log file read by the TUI and long-running daemons.
+pub fn log_file_path() -> PathBuf {
+    if let Ok(custom) = std::env::var("TETHER_LOG_DIR")
+        && !custom.trim().is_empty()
+    {
+        return PathBuf::from(custom).join("tetherctl.log");
+    }
+    resolve_base_data_dir().join("logs").join("tetherctl.log")
 }
 
 /// Sanitize a profile name so it is safe to embed in filenames across Linux and Windows.
@@ -234,11 +252,6 @@ pub fn sanitize_profile_filename(profile: &str) -> String {
             }
         })
         .collect()
-}
-
-/// Path to the active rotating log file read by the TUI and long-running daemons.
-pub fn log_file_path() -> PathBuf {
-    resolve_base_data_dir().join("logs").join("tetherctl.log")
 }
 
 /// Size-rotating file writer (5 MiB per file, up to 3 rotations) for months-long operation.
@@ -377,15 +390,9 @@ pub struct StateStore {
 
 impl StateStore {
     pub fn default_store() -> Self {
-        let base = if std::env::var("TETHER_STATE_DIR")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-        {
-            resolve_base_data_dir()
-        } else {
-            resolve_base_data_dir().join("state")
-        };
-        Self { dir: base }
+        Self {
+            dir: default_state_dir(),
+        }
     }
 
     #[cfg(test)]
@@ -919,7 +926,12 @@ pub async fn run_supervisor(
         );
 
         let launched_at = Instant::now();
-        let interval_dur = Duration::from_secs(active_profile.check_interval_secs);
+        let tcp_secs = active_profile
+            .check_interval_secs
+            .min(WATCHDOG_TCP_INTERVAL_SECS)
+            .max(1);
+        let interval_dur = Duration::from_secs(tcp_secs);
+        let http_interval = Duration::from_secs(active_profile.check_interval_secs.max(1));
         let mut watchdog_tick = tokio::time::interval(interval_dur);
         watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         watchdog_tick.tick().await;
@@ -928,6 +940,7 @@ pub async fn run_supervisor(
         let mut did_warmup = false;
         let mut last_wall = SystemTime::now();
         let mut backoff_reset = false;
+        let mut last_http_health_at: Option<Instant> = None;
         let mut stderr_ring: VecDeque<String> = VecDeque::new();
 
         let restart_reason: Option<String> = loop {
@@ -958,7 +971,8 @@ pub async fn run_supervisor(
                 }
                 _ = &mut warmup_sleep, if !did_warmup => {
                     did_warmup = true;
-                    run_probe_cycle(&active_profile, &mut state).await;
+                    run_probe_cycle(&active_profile, &mut state, true).await;
+                    last_http_health_at = Some(Instant::now());
                     state.control_channel_connected = current_agent_control_connected();
                     state.updated_at = Utc::now();
                     let _ = store.save_state(&state);
@@ -992,7 +1006,11 @@ pub async fn run_supervisor(
                         backoff_reset = true;
                     }
 
-                    run_probe_cycle(&active_profile, &mut state).await;
+                    let run_http = last_http_health_at.is_none_or(|t| t.elapsed() >= http_interval);
+                    run_probe_cycle(&active_profile, &mut state, run_http).await;
+                    if run_http {
+                        last_http_health_at = Some(Instant::now());
+                    }
                     state.control_channel_connected = current_agent_control_connected();
                     state.updated_at = Utc::now();
                     let _ = store.save_state(&state);
@@ -1060,7 +1078,11 @@ pub async fn run_supervisor(
     }
 }
 
-async fn run_probe_cycle(profile: &ProfileConfig, state: &mut ProfileRuntimeState) {
+async fn run_probe_cycle(
+    profile: &ProfileConfig,
+    state: &mut ProfileRuntimeState,
+    run_http_health: bool,
+) {
     let tcp_res = check_tcp_port(&profile.local_bind, Duration::from_secs(5)).await;
     let mut probe_failed = tcp_res.is_err();
     if let Err(err) = &tcp_res {
@@ -1068,7 +1090,7 @@ async fn run_probe_cycle(profile: &ProfileConfig, state: &mut ProfileRuntimeStat
         state.push_error(err.clone());
     }
 
-    if let Some(url) = &profile.health_url {
+    if run_http_health && let Some(url) = &profile.health_url {
         let health = check_health(url, Duration::from_secs(5)).await;
         if profile.mode == TunnelMode::Local && !health.reachable {
             probe_failed = true;
@@ -1243,6 +1265,10 @@ pub fn suggest_actions_from_checks(checks: &[DoctorCheck], profile: &ProfileConf
                 "Verificar existencia de la llave privada, ruta absoluta en servicios SYSTEM y permisos estrictos (chmod 600 en Linux / icacls en Windows)."
                     .to_string(),
             ),
+            "agent_token_file" => push_unique(
+                "Archivo agent.token ausente, vacío o con permisos laxos: aplicar `chmod 600` (Linux) o `icacls` restringido a SYSTEM/Administrators (Windows)."
+                    .to_string(),
+            ),
             "control_channel" => push_unique(
                 "Canal de control caído: revisar token TETHER_AGENT_TOKEN en systemd/Task Scheduler, `permitlisten=\"127.0.0.1:<control_port>\"` y salida SSH al VPS."
                     .to_string(),
@@ -1370,6 +1396,63 @@ pub async fn run_doctor(
         }
     }
 
+    let token_env = cfg
+        .agent
+        .as_ref()
+        .map(|a| a.token_env.as_str())
+        .unwrap_or("TETHER_AGENT_TOKEN");
+    let env_token_file = std::env::var(format!("{token_env}_FILE"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var(crate::rpc::AGENT_TOKEN_FILE_ENV)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let sibling_token = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("agent.token");
+    let token_file_candidate = if let Some(raw_path) = env_token_file {
+        Some(crate::config::expand_tilde(&raw_path).map_err(|e| sanitize_text(&e.to_string())))
+    } else if sibling_token.exists() {
+        Some(Ok(sibling_token))
+    } else {
+        None
+    };
+
+    if let Some(tok_res) = token_file_candidate {
+        match tok_res {
+            Ok(tok_path) => match crate::rpc::check_token_file_security(&tok_path) {
+                Ok(()) => checks.push(DoctorCheck {
+                    name: "agent_token_file".to_string(),
+                    status: CheckStatus::Pass,
+                    detail: format!(
+                        "Archivo de token {} válido (permisos estrictos)",
+                        tok_path.display()
+                    ),
+                }),
+                Err(msg) => {
+                    has_fail = true;
+                    checks.push(DoctorCheck {
+                        name: "agent_token_file".to_string(),
+                        status: CheckStatus::Fail,
+                        detail: sanitize_text(&msg),
+                    });
+                }
+            },
+            Err(err) => {
+                has_fail = true;
+                checks.push(DoctorCheck {
+                    name: "agent_token_file".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: err,
+                });
+            }
+        }
+    }
+
     let cloud_state = CloudStateStore::default_store().load_state(profile_name);
     let target_host = if profile.ssh_host.trim().eq_ignore_ascii_case("auto") {
         cloud_state
@@ -1388,7 +1471,7 @@ pub async fn run_doctor(
                 CheckStatus::Warn
             };
             checks.push(DoctorCheck {
-                name: "known_hosts_local".to_string(),
+                name: "known_hosts".to_string(),
                 status,
                 detail: if kh_path.exists() {
                     format!("Archivo known_hosts presente en {}", kh_path.display())
@@ -1794,16 +1877,27 @@ pub fn clean_local_state_in_dir(
     all: bool,
 ) -> Result<Vec<PathBuf>> {
     let mut removed = Vec::new();
-    let custom_override = std::env::var("TETHER_STATE_DIR")
+    let custom_data_dir = std::env::var("TETHER_DATA_DIR")
         .ok()
-        .is_some_and(|v| !v.trim().is_empty())
+        .is_some_and(|v| !v.trim().is_empty());
+    let custom_override = !custom_data_dir
+        && std::env::var("TETHER_STATE_DIR")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
         && base_dir == resolve_base_data_dir();
     let state_dir = if custom_override {
         base_dir.to_path_buf()
     } else {
         base_dir.join("state")
     };
-    let logs_dir = base_dir.join("logs");
+    let logs_dir = if base_dir == resolve_base_data_dir()
+        && let Ok(log_override) = std::env::var("TETHER_LOG_DIR")
+        && !log_override.trim().is_empty()
+    {
+        PathBuf::from(log_override)
+    } else {
+        base_dir.join("logs")
+    };
 
     if all {
         for dir in [&state_dir, &logs_dir] {
@@ -2323,5 +2417,94 @@ mod tests {
             &runtime,
             Some(&agent_connected)
         ));
+    }
+
+    #[tokio::test]
+    async fn doctor_skip_network_detects_insecure_agent_token_permissions() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tetherctl-doctor-tok-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let keys_dir = tmp.join("keys");
+        fs::create_dir_all(&keys_dir).unwrap();
+
+        let key_path = keys_dir.join("id_ed25519");
+        fs::write(&key_path, "-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n").unwrap();
+        let kh_path = tmp.join("known_hosts");
+        fs::write(&kh_path, "203.0.113.10 ssh-ed25519 AAAA\n").unwrap();
+        let token_path = tmp.join("agent.token");
+        let secret = "mi-secreto-no-filtrar-en-doctor";
+        fs::write(&token_path, format!("{secret}\n")).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&token_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let mut cfg = Config::default();
+        cfg.profiles.insert(
+            "lab-check".to_string(),
+            ProfileConfig {
+                mode: TunnelMode::Reverse,
+                ssh_host: "203.0.113.10".to_string(),
+                ssh_port: 443,
+                tunnel_port: None,
+                tunnel_ports: vec![443, 8080, 22],
+                ssh_user: "root".to_string(),
+                identity_file: Some(key_path.display().to_string()),
+                local_bind: "198.51.100.20:80".to_string(),
+                remote_bind: "127.0.0.1:9000".to_string(),
+                health_url: None,
+                check_interval_secs: 60,
+                max_failures: 3,
+                backend: SshBackend::Russh,
+                known_hosts_file: Some(kh_path.display().to_string()),
+                cloud_ttl_hours: 0,
+                auto_destroy_on_stop: false,
+                label_prefix: "tether".to_string(),
+                cloud_region: None,
+                cloud_plan: None,
+                cloud_os: None,
+                duckdns_domain: None,
+                remote_agent: None,
+                max_cost_usd: None,
+                keepalive_jitter_secs: 15,
+                proxy_command: None,
+            },
+        );
+        let cfg_path = tmp.join("tether.toml");
+        cfg.save(&cfg_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            let rep_bad = run_doctor(&cfg_path, &cfg, "lab-check", true).await;
+            assert!(!rep_bad.ok);
+            let tok_chk = rep_bad
+                .checks
+                .iter()
+                .find(|c| c.name == "agent_token_file")
+                .expect("Debe existir check agent_token_file");
+            assert_eq!(tok_chk.status, CheckStatus::Fail);
+            assert!(!tok_chk.detail.contains(secret));
+
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let rep_ok = run_doctor(&cfg_path, &cfg, "lab-check", true).await;
+        assert!(rep_ok.ok);
+        let tok_chk_ok = rep_ok
+            .checks
+            .iter()
+            .find(|c| c.name == "agent_token_file")
+            .expect("Debe existir check agent_token_file");
+        assert_eq!(tok_chk_ok.status, CheckStatus::Pass);
+        assert!(!tok_chk_ok.detail.contains(secret));
+        assert!(rep_ok.checks.iter().any(|c| c.name == "known_hosts"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

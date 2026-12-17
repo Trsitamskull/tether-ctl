@@ -8,6 +8,9 @@ use serde::Serialize;
 use crate::config::Config;
 use crate::rpc::ERR_FORBIDDEN;
 
+/// Default service/data directory name used when `--standard-paths` is active without `--service-name`.
+pub const DEFAULT_STANDARD_SERVICE_NAME: &str = "tetherctl-agent";
+
 /// Type of OS service to install (`Tunnel`, `Watchdog`, or `Agent` control daemon).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceKind {
@@ -21,6 +24,7 @@ pub enum ServiceKind {
 pub struct ServiceSpec {
     pub profile: String,
     pub service_id: String,
+    pub custom_service_name: Option<String>,
     pub kind: ServiceKind,
     pub exe_path: PathBuf,
     pub config_path: PathBuf,
@@ -28,6 +32,32 @@ pub struct ServiceSpec {
     pub working_dir: PathBuf,
     pub ssh_host: Option<String>,
     pub ssh_ports: Vec<u16>,
+}
+
+/// Validate that `--service-name` complies with systemd unit naming rules (`[a-zA-Z0-9:_.-]+`,
+/// no spaces, no path separators, no `..`, not starting with `.` or `-`).
+pub fn validate_service_name(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("El nombre de servicio (--service-name) no puede estar vacío".to_string());
+    }
+    if trimmed.len() > 128 {
+        return Err("El nombre de servicio (--service-name) excede 128 caracteres".to_string());
+    }
+    if trimmed.starts_with('.') || trimmed.starts_with('-') || trimmed.contains("..") {
+        return Err(format!(
+            "Nombre de servicio inválido '{trimmed}': no puede comenzar con '.'/'-' ni contener '..'"
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '.' | '-'))
+    {
+        return Err(format!(
+            "Nombre de servicio inválido '{trimmed}': solo se permiten [a-zA-Z0-9:_.-], sin espacios ni '/'"
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 impl ServiceSpec {
@@ -73,6 +103,7 @@ impl ServiceSpec {
         Ok(Self {
             profile: profile.to_string(),
             service_id,
+            custom_service_name: None,
             kind,
             exe_path,
             config_path: abs_config,
@@ -83,8 +114,22 @@ impl ServiceSpec {
         })
     }
 
+    pub fn with_service_name(mut self, service_name: Option<&str>) -> Result<Self> {
+        if let Some(raw) = service_name {
+            let valid = validate_service_name(raw).map_err(|e| anyhow::anyhow!(e))?;
+            self.custom_service_name = Some(valid);
+        }
+        Ok(self)
+    }
+
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub fn systemd_unit_name(&self) -> String {
+        if let Some(custom) = &self.custom_service_name {
+            if custom.ends_with(".service") {
+                return custom.clone();
+            }
+            return format!("{custom}.service");
+        }
         match self.kind {
             ServiceKind::Tunnel => format!("tetherctl-{}.service", self.service_id),
             ServiceKind::Watchdog => format!("tetherctl-watchdog-{}.service", self.service_id),
@@ -94,6 +139,12 @@ impl ServiceSpec {
 
     #[allow(dead_code)]
     pub fn windows_task_name(&self) -> String {
+        if let Some(custom) = &self.custom_service_name {
+            return custom
+                .strip_suffix(".service")
+                .unwrap_or(custom)
+                .to_string();
+        }
         match self.kind {
             ServiceKind::Tunnel => format!("TetherCtl-{}", self.service_id),
             ServiceKind::Watchdog => format!("TetherCtl-Watchdog-{}", self.service_id),
@@ -391,8 +442,56 @@ pub fn check_install_service_profile_conflict(
     Ok(())
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn resolve_systemd_unit_name(
+    service_id: &str,
+    kind: ServiceKind,
+    service_name: Option<&str>,
+) -> Result<String> {
+    if let Some(raw) = service_name {
+        let valid = validate_service_name(raw).map_err(|e| anyhow::anyhow!(e))?;
+        return Ok(if valid.ends_with(".service") {
+            valid
+        } else {
+            format!("{valid}.service")
+        });
+    }
+    Ok(match kind {
+        ServiceKind::Tunnel => format!("tetherctl-{service_id}.service"),
+        ServiceKind::Watchdog => format!("tetherctl-watchdog-{service_id}.service"),
+        ServiceKind::Agent => "tetherctl-agent.service".to_string(),
+    })
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn resolve_windows_task_name(
+    service_id: &str,
+    kind: ServiceKind,
+    service_name: Option<&str>,
+) -> Result<String> {
+    if let Some(raw) = service_name {
+        let valid = validate_service_name(raw).map_err(|e| anyhow::anyhow!(e))?;
+        return Ok(valid.strip_suffix(".service").unwrap_or(&valid).to_string());
+    }
+    Ok(match kind {
+        ServiceKind::Tunnel => format!("TetherCtl-{service_id}"),
+        ServiceKind::Watchdog => format!("TetherCtl-Watchdog-{service_id}"),
+        ServiceKind::Agent => "TetherCtl-Agent".to_string(),
+    })
+}
+
 /// Check whether an OS service / Windows Scheduled Task already exists.
 pub fn service_exists(profile: &str, system_scope: bool, kind: ServiceKind) -> bool {
+    service_exists_with_name(profile, system_scope, kind, None)
+}
+
+/// Check whether an OS service / Windows Scheduled Task (with optional custom `--service-name`) exists.
+pub fn service_exists_with_name(
+    profile: &str,
+    system_scope: bool,
+    kind: ServiceKind,
+    service_name: Option<&str>,
+) -> bool {
     let Ok(service_id) = (if kind == ServiceKind::Agent {
         Ok("agent".to_string())
     } else {
@@ -403,10 +502,8 @@ pub fn service_exists(profile: &str, system_scope: bool, kind: ServiceKind) -> b
 
     #[cfg(target_os = "linux")]
     {
-        let unit_name = match kind {
-            ServiceKind::Tunnel => format!("tetherctl-{service_id}.service"),
-            ServiceKind::Watchdog => format!("tetherctl-watchdog-{service_id}.service"),
-            ServiceKind::Agent => "tetherctl-agent.service".to_string(),
+        let Ok(unit_name) = resolve_systemd_unit_name(&service_id, kind, service_name) else {
+            return false;
         };
         systemd_unit_path(&unit_name, system_scope)
             .map(|p| p.exists())
@@ -415,10 +512,8 @@ pub fn service_exists(profile: &str, system_scope: bool, kind: ServiceKind) -> b
     #[cfg(target_os = "windows")]
     {
         let _ = system_scope;
-        let task_name = match kind {
-            ServiceKind::Tunnel => format!("TetherCtl-{service_id}"),
-            ServiceKind::Watchdog => format!("TetherCtl-Watchdog-{service_id}"),
-            ServiceKind::Agent => "TetherCtl-Agent".to_string(),
+        let Ok(task_name) = resolve_windows_task_name(&service_id, kind, service_name) else {
+            return false;
         };
         std::process::Command::new("schtasks")
             .args(["/Query", "/TN", &task_name])
@@ -428,7 +523,7 @@ pub fn service_exists(profile: &str, system_scope: bool, kind: ServiceKind) -> b
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        let _ = (service_id, system_scope);
+        let _ = (service_id, system_scope, service_name);
         false
     }
 }
@@ -443,11 +538,13 @@ pub fn start_service(profile: &str, system_scope: bool, kind: ServiceKind) -> Re
 
     #[cfg(target_os = "linux")]
     {
-        let unit_name = match kind {
-            ServiceKind::Tunnel => format!("tetherctl-{service_id}.service"),
-            ServiceKind::Watchdog => format!("tetherctl-watchdog-{service_id}.service"),
-            ServiceKind::Agent => "tetherctl-agent.service".to_string(),
-        };
+        let unit_name = resolve_systemd_unit_name(&service_id, kind, None)?;
+        run_systemctl(&["start", &unit_name], system_scope)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = system_scope;
+        let task_name = resolve_windows_task_name(&service_id, kind, None)?;
         run_systemctl(&["start", &unit_name], system_scope)
     }
     #[cfg(target_os = "windows")]
@@ -510,19 +607,23 @@ pub fn install_service(
     dry_run: bool,
 ) -> Result<()> {
     let spec = ServiceSpec::build(profile, config_path, system_scope, kind, target_probe)?;
+    install_service_spec(&spec, dry_run)
+}
 
+/// Install an OS service from a pre-built `ServiceSpec` (including optional `--service-name`).
+pub fn install_service_spec(spec: &ServiceSpec, dry_run: bool) -> Result<()> {
     if dry_run {
-        println!("{}", render_service_definition(&spec));
+        println!("{}", render_service_definition(spec));
         return Ok(());
     }
 
     #[cfg(target_os = "linux")]
     {
-        install_systemd_service(&spec)
+        install_systemd_service(spec)
     }
     #[cfg(target_os = "windows")]
     {
-        install_windows_task(&spec)
+        install_windows_task(spec)
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
@@ -533,6 +634,16 @@ pub fn install_service(
 
 /// Stop and remove the installed OS service for `profile` (or `agent`).
 pub fn uninstall_service(profile: &str, system_scope: bool, kind: ServiceKind) -> Result<()> {
+    uninstall_service_with_name(profile, system_scope, kind, None)
+}
+
+/// Stop and remove an installed OS service, resolving optional custom `--service-name`.
+pub fn uninstall_service_with_name(
+    profile: &str,
+    system_scope: bool,
+    kind: ServiceKind,
+    service_name: Option<&str>,
+) -> Result<()> {
     let service_id = if kind == ServiceKind::Agent {
         "agent".to_string()
     } else {
@@ -541,16 +652,18 @@ pub fn uninstall_service(profile: &str, system_scope: bool, kind: ServiceKind) -
 
     #[cfg(target_os = "linux")]
     {
-        uninstall_systemd_service(&service_id, system_scope, kind)
+        let unit_name = resolve_systemd_unit_name(&service_id, kind, service_name)?;
+        uninstall_systemd_unit(&unit_name, system_scope)
     }
     #[cfg(target_os = "windows")]
     {
         let _ = system_scope;
-        uninstall_windows_task(&service_id, kind)
+        let task_name = resolve_windows_task_name(&service_id, kind, service_name)?;
+        uninstall_windows_task_by_name(&task_name)
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        let _ = (service_id, system_scope, kind);
+        let _ = (service_id, system_scope, kind, service_name);
         bail!("uninstall-service solo está soportado en Linux (systemd) y Windows (Task Scheduler)");
     }
 }
@@ -618,18 +731,19 @@ fn install_systemd_service(spec: &ServiceSpec) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn uninstall_systemd_service(service_id: &str, system_scope: bool, kind: ServiceKind) -> Result<()> {
-    let unit_name = match kind {
-        ServiceKind::Tunnel => format!("tetherctl-{service_id}.service"),
-        ServiceKind::Watchdog => format!("tetherctl-watchdog-{service_id}.service"),
-        ServiceKind::Agent => "tetherctl-agent.service".to_string(),
-    };
-    let unit_path = systemd_unit_path(&unit_name, system_scope)?;
+fn uninstall_systemd_unit(unit_name: &str, system_scope: bool) -> Result<()> {
+    let unit_path = systemd_unit_path(unit_name, system_scope)?;
 
-    let _ = run_systemctl(&["disable", "--now", &unit_name], system_scope);
+    let _ = run_systemctl(&["disable", "--now", unit_name], system_scope);
     if unit_path.exists() {
         fs::remove_file(&unit_path)
             .with_context(|| format!("No se pudo eliminar {}", unit_path.display()))?;
+    }
+    let dropin_dir = PathBuf::from(format!("{}.d", unit_path.display()));
+    let override_path = dropin_dir.join("override.conf");
+    if override_path.exists() {
+        let _ = fs::remove_file(&override_path);
+        let _ = fs::remove_dir(&dropin_dir);
     }
     run_systemctl(&["daemon-reload"], system_scope)?;
     println!("Servicio systemd eliminado: {unit_name}");
@@ -680,18 +794,13 @@ fn install_windows_task(spec: &ServiceSpec) -> Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-fn uninstall_windows_task(service_id: &str, kind: ServiceKind) -> Result<()> {
-    let task_name = match kind {
-        ServiceKind::Tunnel => format!("TetherCtl-{service_id}"),
-        ServiceKind::Watchdog => format!("TetherCtl-Watchdog-{service_id}"),
-        ServiceKind::Agent => "TetherCtl-Agent".to_string(),
-    };
+fn uninstall_windows_task_by_name(task_name: &str) -> Result<()> {
     let _ = std::process::Command::new("schtasks")
-        .args(["/End", "/TN", &task_name])
+        .args(["/End", "/TN", task_name])
         .output();
 
     let out = std::process::Command::new("schtasks")
-        .args(["/Delete", "/TN", &task_name, "/F"])
+        .args(["/Delete", "/TN", task_name, "/F"])
         .output()
         .context("No se pudo ejecutar schtasks /Delete")?;
     if !out.status.success() {
@@ -714,6 +823,7 @@ mod tests {
             } else {
                 "lab-http".to_string()
             },
+            custom_service_name: None,
             kind,
             exe_path: PathBuf::from("/usr/local/bin/tetherctl"),
             config_path: PathBuf::from("/etc/tetherctl/tether.toml"),
@@ -795,5 +905,25 @@ mod tests {
         let summary = render_service_summary(&test_spec(true, ServiceKind::Agent));
         assert!(summary.contains("agent"));
         assert!(summary.contains("->"));
+    }
+
+    #[test]
+    fn validate_service_name_accepts_valid_and_rejects_invalid() {
+        assert_eq!(validate_service_name("tetherctl-agent").unwrap(), "tetherctl-agent");
+        assert_eq!(validate_service_name("tetherctl-lab1").unwrap(), "tetherctl-lab1");
+        assert_eq!(validate_service_name("my.svc_01:a").unwrap(), "my.svc_01:a");
+
+        for bad in ["", "   ", "bad name", "../etc", "a/b", r"a\b", "-bad", ".bad"] {
+            assert!(
+                validate_service_name(bad).is_err(),
+                "Debía rechazar '{bad}'"
+            );
+        }
+
+        let custom = test_spec(true, ServiceKind::Agent)
+            .with_service_name(Some("tetherctl-lab1"))
+            .unwrap();
+        assert_eq!(custom.systemd_unit_name(), "tetherctl-lab1.service");
+        assert_eq!(custom.windows_task_name(), "tetherctl-lab1");
     }
 }

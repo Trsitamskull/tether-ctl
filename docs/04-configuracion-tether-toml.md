@@ -108,11 +108,16 @@ Define cómo llegar desde tu laptop externa hasta el canal de control de cada eq
 | `TETHER_CONFIG` | Ruta por defecto a `tether.toml` cuando no pasas `--config` |
 | `TETHER_PROFILE` | Perfil por defecto cuando no pasas `--profile` |
 | `TETHER_LOG` | Detalle de logs: `error`, `warn`, `info` (defecto), `debug`, `trace` |
-| `TETHER_AGENT_TOKEN` | Secreto compartido para autenticar `agent` y `remote` |
+| `TETHER_AGENT_TOKEN` | Secreto compartido para autenticar `agent` y `remote` (prioridad 1 sobre archivo y keyring) |
+| `TETHER_AGENT_TOKEN_FILE` | Ruta a archivo con ACL estricta (`0600` Unix o `SYSTEM`/`Administrators` en Windows) conteniendo el token del agente (prioridad 2 si `TETHER_AGENT_TOKEN` no está definida; evita exponerlo en `systemctl cat`) |
 | `TETHER_VULTR_API_KEY` | Token de Vultr API v2 (solo si usas comandos `cloud` / `session`) |
 | `TETHER_OWNER` / `TETHER_PURPOSE` | Etiquetas opcionales enviadas al crear instancias Vultr (`owner:<v>`, `purpose:<v>`) |
 | `TETHER_DUCKDNS_TOKEN` | Token para actualizar subdominios DuckDNS automáticamente |
-| `TETHER_STATE_DIR` | Carpeta alternativa donde guardar estados `state/`, snapshots `diag/` y `audit.log` |
+| `TETHER_DATA_DIR` | Directorio raíz alternativo estándar para `state/` y `logs/` (usado por `setup --standard-paths`, p. ej. `/var/lib/<service-name>`) |
+| `TETHER_LOG_DIR` | Carpeta alternativa explícita para `tetherctl.log` |
+| `TETHER_STATE_DIR` | Carpeta legacy alternativa directa para estados `state/`, snapshots `diag/` y `audit.log` |
+
+> **Nota sobre `setup --standard-paths` (`v0.5.2`):** cuando instalas con `--standard-paths` y el perfil no define explícitamente estos campos, `setup` aplica como defaults operativos `keepalive_jitter_secs = 15`, `check_interval_secs = 60` (la detección de caída HTTP tarda hasta 60s, pero el **watchdog TCP anti-zombi sigue corriendo cada 20s**) y `tunnel_ports = [443, 8080, 22]`. Si el perfil ya fijó alguno de esos campos en el `tether.toml` origen, se respeta tu valor.
 
 ---
 

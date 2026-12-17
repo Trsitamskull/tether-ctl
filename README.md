@@ -1,6 +1,6 @@
 # `tetherctl` (`tether-ctl`)
 
-> **Utilidad CLI/TUI multiplataforma en Rust (`v0.5.1`) para administrar túneles SSH locales (`-L`) e inversos (`-R`) en infraestructura autorizada — con consola visual interactiva completa, setup ergonómico en pocos comandos, modo `1 Interno -> N Externos` con aislamiento `--web-only`, fallback multi-puerto en `[agent]`, instaladores verificados, control remoto vía VPS y diagnóstico offline `diag`.**
+> **Utilidad CLI/TUI multiplataforma en Rust (`v0.5.2`) para administrar túneles SSH locales (`-L`) e inversos (`-R`) en infraestructura autorizada — con consola visual interactiva completa, instalación estándar FHS/hardening (`setup --standard-paths --service-name`), modo `1 Interno -> N Externos` con aislamiento `--web-only`, fallback multi-puerto en `[agent]`, instaladores verificados, control remoto vía VPS y diagnóstico offline `diag`.**
 
 Funciona igual en **Linux (`x86_64`)** y **Windows (`x86_64`)** como **un único binario estático** sin Python, Node, Git Bash ni `ssh.exe` (lleva `russh` embebido).
 
@@ -36,8 +36,12 @@ También hay paquetes nativos **`.deb`** (Ubuntu/Debian) y **`.rpm`** (Fedora/RH
   ```
 *(Para instalación global Administrador en `C:\tetherctl\` con `-System`, método manual CMD, instalación offline USB o compilación, ver [Capítulo 2 — Instalación](docs/02-instalacion.md)).*
 
-### Setup ergonómico rápido (`v0.5.0`: endpoint y controlador en pocos comandos)
-- **Endpoint interno (Windows PowerShell Admin o Linux `sudo`):** una vez tengas tu `tether.toml` y tu llave privada, un solo comando crea directorios, copia/asegura la llave (`icacls` / `chmod 600`), guarda variables de entorno del sistema, ejecuta `doctor --skip-network` e instala únicamente el servicio correcto (detectando `[agent].profiles` sin duplicar supervisores):
+### Setup ergonómico rápido (`v0.5.2`: endpoint estándar y controlador en pocos comandos)
+- **Endpoint interno estándar FHS/ACL (Linux `sudo` o Windows PowerShell Admin):** instala siguiendo convenciones estándar (`/var/lib/<service-name>/` en Linux `0700`/`0600`, `C:\ProgramData\<service-name>\` en Windows), token en `agent.token` vía `TETHER_AGENT_TOKEN_FILE`, defaults operativos (`keepalive_jitter_secs=15`, `check_interval_secs=60`, `tunnel_ports=[443, 8080, 22]`) y nombre de unidad configurable:
+  ```bash
+  sudo tetherctl --config /tmp/tether.toml setup --standard-paths --service-name tetherctl-lab1 --token-file /tmp/token.txt --key-from ~/.ssh/id_ed25519 --system --yes
+  ```
+- **Endpoint interno clásico (`/etc/tetherctl` o `C:\tetherctl`):** si prefieres la disposición anterior sin `--standard-paths`:
   ```bash
   tetherctl --config /etc/tetherctl/tether.toml setup --token-file /tmp/token.txt --key-from ~/.ssh/id_ed25519 --system --yes
   ```
@@ -51,6 +55,45 @@ También hay paquetes nativos **`.deb`** (Ubuntu/Debian) y **`.rpm`** (Fedora/RH
   tetherctl setup-controller --endpoint sede-a --vps <VPS_IP>:8080 --identity ~/.ssh/id_guest --web-only
   tetherctl attach --profile sede-a-local --wait
   ```
+
+---
+
+## Estándares de instalación y hardening (`setup --standard-paths`)
+
+Cuando un laboratorio autorizado exige seguir convenciones estándar del sistema operativo (FHS en Linux, `ProgramData` en Windows, credenciales en archivos con ACL estricta en lugar de variables de entorno globales y menor frecuencia de sondas HTTP), usa `setup --standard-paths`:
+
+```bash
+sudo tetherctl --config ./tether.toml setup \
+  --standard-paths \
+  --service-name tetherctl-lab1 \
+  --token-file /tmp/agent.token.src \
+  --key-from ~/.ssh/id_ed25519 \
+  --system --yes
+```
+
+- **Rutas Linux (`--system`):**
+  - Servicio systemd configurable en `/etc/systemd/system/<service-name>.service` (default: `tetherctl-agent.service`; las instalaciones de paquete `.deb`/`.rpm` emplean `/usr/lib/systemd/system/`). Puedes distinguir varios despliegues usando `--service-name tetherctl-lab1`, `tetherctl-lab2`, etc. (`[a-zA-Z0-9:_.-]+`, sin espacios ni `/`).
+  - Directorio de datos en `/var/lib/<service-name>/` (`0700`): `tether.toml` (`0600`), `keys/id_ed25519` (`0600`), `known_hosts` (`0644`), `agent.token` (`0600`), `state/` (`0700`) y `logs/` (`0700`).
+  - El drop-in `override.conf` (`0600`) define `TETHER_CONFIG`, `TETHER_DATA_DIR` y **`TETHER_AGENT_TOKEN_FILE=/var/lib/<service-name>/agent.token`** (el secreto nunca aparece en `systemctl cat` ni en `tether.toml`).
+- **Rutas Windows (`--system`):** directorio `C:\ProgramData\<service-name>\` con `agent.token` y `tether.toml` protegidos por ACL (`SYSTEM:(F)`, `Administrators:(F)`), variables de ámbito `Machine` (`TETHER_CONFIG`, `TETHER_DATA_DIR`, `TETHER_AGENT_TOKEN_FILE`) y tarea programada `<service-name>`.
+- **Protección contra sobrescritura e idempotencia:** reejecutar `setup --standard-paths` sobre una instalación propia es idempotente; si la carpeta destino contiene archivos previos ajenos sin marcador de gestión, `setup` rechaza sobrescribirlos salvo que añadas `--force`.
+- **Defaults operativos aplicados solo si el perfil no los sobreescribe:**
+  - `keepalive_jitter_secs = 15`: varía el intervalo `ServerAliveInterval` evitando un patrón constante de paquetes.
+  - `check_interval_secs = 60`: reduce en ~66% el volumen de sondas HTTP respecto a 20s (nota: la detección de caída del portal web tarda hasta 60s, mientras que el **watchdog TCP anti-zombi sigue ejecutándose cada 20s** independientemente).
+  - `tunnel_ports = [443, 8080, 22]`: prioriza el puerto `443` outbound por compatibilidad habitual en firewalls corporativos manteniendo fallback a `8080` y `22`.
+- **Validación pre-despliegue en Linux:** ejecuta `sudo scripts/validate_deployment.sh --service-name tetherctl-lab1` (soporta `--json`) para comprobar los 12 puntos del checklist antes de enviar el equipo.
+
+### Qué cambia y qué NO cambia (limitaciones honestas)
+
+| Aspecto | ¿Cambia con `--standard-paths`? | Explicación técnica honesta |
+| --- | --- | --- |
+| Rutas FHS, ACLs `0600` y nombre de unidad/tarea | **Sí** | Separa datos, llaves, estado y logs bajo `/var/lib/<service-name>/` (o `C:\ProgramData\<service-name>\`), evitando mezclar archivos en `$HOME` o `/etc/tetherctl/`. |
+| Exposición del token en `systemctl cat` / entorno | **Sí** | Pasa `TETHER_AGENT_TOKEN_FILE` apuntando a un archivo `0600`; precedencia en runtime: `TETHER_AGENT_TOKEN` > `TETHER_AGENT_TOKEN_FILE` > keyring. `doctor` valida los permisos de `agent.token`. |
+| Frecuencia HTTP y jitter de keepalive | **Sí** | Baja ruido HTTP (`60s`) y añade jitter (`15s`) si no estaban fijados; el watchdog TCP permanece en `20s`. |
+| **Protocolo en el cable (SSH `russh`)** | **NO** | **El tráfico sigue siendo SSH.** Cualquier firewall o DPI con inspección de aplicación clasifica el flujo como SSH aunque use el puerto `443`. `--standard-paths` es higiene/convención de instalación, **no ofuscación de protocolo**. |
+| **Inventario, NAC/802.1X, EDR y cuenta web** | **NO** | Un equipo nuevo en la red sigue requiriendo puerto habilitado/802.1X/NAC según la política de TI, el EDR registra procesos y las credenciales del portal objetivo deben ser legítimas y autorizadas. |
+
+> **Advertencia y trabajo futuro:** `--standard-paths` ordena y endurece la instalación conforme a estándares del SO; no convierte al endpoint en invisible ni elude controles corporativos. Capacidades fuera de alcance en `v0.5.2`: capa de transporte TLS/WebSocket (`stunnel`/`wstunnel`, denominada opcionalmente *"Nivel 2 — TLS wrapping"*), renombrado del binario compilado en `Cargo.toml`, y `auto_disconnect_minutes`.
 
 ---
 
@@ -113,15 +156,16 @@ tether-ctl/
 ├── .github/workflows/release.yml   # CI (Ubuntu/Windows, Clippy, tests, .deb/.rpm/.tar.gz/.zip + pruebas de instaladores)
 ├── scripts/
 │   ├── install.sh                  # Instalador verificado SHA-256 para Linux x86_64
-│   └── install.ps1                 # Instalador verificado SHA-256 para Windows x86_64 (PowerShell)
+│   ├── install.ps1                 # Instalador verificado SHA-256 para Windows x86_64 (PowerShell)
+│   └── validate_deployment.sh      # Checklist pre-despliegue de 12 puntos (--standard-paths, Linux)
 ├── docs/                           # Manual por capítulos (01–09) para humanos y agentes de IA
 ├── src/                            # Código fuente Rust (cli, config, ssh, supervisor, agent, remote, rpc, diag, setup, cloud, health, report, service, tui)
-├── tether.toml.example             # Plantilla comentada v0.5.1 ([cloud], [agent], [diag], [endpoints], [profiles])
+├── tether.toml.example             # Plantilla comentada v0.5.2 ([cloud], [agent], [diag], [endpoints], [profiles])
 ├── AGENTS.md                       # Instrucciones y checklist obligatorio para agentes de IA
 ├── MEMORY.md                       # Memoria persistente de arquitectura, decisiones y pitfalls CI
-├── CHANGELOG.md                    # Historial de versiones (v0.1.0 – v0.5.1)
+├── CHANGELOG.md                    # Historial de versiones (v0.1.0 – v0.5.2)
 ├── LICENSE                         # Licencia MIT
-└── Cargo.toml                      # Crate binario tetherctl v0.5.1 (edición Rust 2024)
+└── Cargo.toml                      # Crate binario tetherctl v0.5.2 (edición Rust 2024)
 ```
 
 Distribuido bajo licencia **[MIT](LICENSE)**.

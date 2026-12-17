@@ -2,6 +2,32 @@
 
 Todos los cambios relevantes del proyecto se documentan en este archivo.
 
+## [0.5.2] - 2026-12-17 — Estándares de instalación y hardening
+
+### Añadido y mejorado
+- **`tetherctl setup --standard-paths [--service-name <nombre>] [--force]` (`src/cli.rs`, `src/setup.rs`, `src/service.rs`, `src/main.rs`):**
+  - Instala siguiendo convenciones FHS (`/var/lib/<service-name>/` con `0700`/`0600` en Linux) y `C:\ProgramData\<service-name>\` con ACL `SYSTEM:(F)` + `Administrators:(F)` en Windows.
+  - Nuevo flag `--service-name` en `setup`, `install-service` y `uninstall-service` validado según reglas systemd (`[a-zA-Z0-9:_.-]+`), permitiendo múltiples instalaciones aisladas por entorno (`tetherctl-lab1`, `tetherctl-lab2`).
+  - Rechaza sobrescribir contenido ajeno existente salvo `--force` y es idempotente sobre instalaciones propias.
+- **Credencial en archivo con ACL (`TETHER_AGENT_TOKEN_FILE`) y `TETHER_DATA_DIR` (`src/rpc.rs`, `src/supervisor.rs`, `src/agent.rs`, `src/cloud.rs`):**
+  - Orden de resolución del token: `TETHER_AGENT_TOKEN` > `TETHER_AGENT_TOKEN_FILE` > keyring del SO. En `--standard-paths`, el drop-in `systemd` usa `Environment="TETHER_AGENT_TOKEN_FILE=..."` sin exponer el token en `systemctl cat`.
+  - `doctor` (incluido `--skip-network`) añade el check `agent_token_file` validando existencia, no vacío y permisos estrictos (`0600`/`0400` Unix o ACL restringida en Windows) y normaliza el nombre del check `known_hosts`.
+- **Defaults operativos en `--standard-paths` y watchdog desacoplado (`src/setup.rs`, `src/supervisor.rs`):**
+  - Cuando el perfil no los sobreescribe, `--standard-paths` fija `keepalive_jitter_secs = 15`, `check_interval_secs = 60` y `tunnel_ports = [443, 8080, 22]`.
+  - El watchdog TCP anti-zombi se mantiene fijo a `20s` independientemente de `check_interval_secs` (HTTP health cada `60s`).
+- **Script de validación pre-despliegue (`scripts/validate_deployment.sh`):**
+  - Verifica 12 puntos (systemd enabled/state, permisos `0600`/`0644`, ausencia de rutas legacy, `doctor --skip-network --json`, `sleep/suspend/hibernate/hybrid-sleep` masked, defaults TOML, `diag collect --reason manual`, limpieza de `$HOME`) con salida legible o `--json` y códigos `0`/`1`.
+
+### Qué cambia y qué NO cambia en `v0.5.2`
+
+| Aspecto | Cambia | No cambia |
+| --- | --- | --- |
+| Instalación OS y credenciales | Rutas FHS/`ProgramData`, `--service-name`, `agent.token` con `TETHER_AGENT_TOKEN_FILE` y `0600`/ACL | Nunca se guardan secretos en `tether.toml`, logs, errores ni reportes |
+| Tráfico y cadencia de sondas | Jitter `15s`, health HTTP `60s`, prioridad puerto `443` (watchdog TCP sigue a `20s`) | El tráfico en el cable sigue siendo SSH (`russh`); no incluye TLS/WebSocket wrapping |
+| Alcance del entorno | Validación pre-despliegue automatizada de 12 checks (`validate_deployment.sh`) | Inventario/NAC/802.1X/EDR y cuentas legítimas quedan fuera del alcance |
+
+---
+
 ## [0.5.1] - 2026-12-17 — Despliegue a ciegas multi-puerto y aislamiento `1 Interno -> N Externos`
 
 ### Añadido y corregido

@@ -193,9 +193,15 @@ tetherctl --version
 #### Permisos de llaves SSH en Linux
 ```bash
 chmod 700 ~/.ssh && chmod 600 ~/.ssh/id_ed25519
-# Si instalas servicios --system:
+# Si instalas servicios --system (modo clásico):
 sudo mkdir -p /etc/tetherctl/keys && sudo chmod 700 /etc/tetherctl/keys
 sudo chmod 600 /etc/tetherctl/keys/id_ed25519
+
+# O modo estándar FHS + hardening (`v0.5.2`):
+sudo tetherctl --config ./tether.toml setup \
+  --standard-paths --service-name tetherctl-lab1 \
+  --token-file /tmp/agent.token.src --key-from ~/.ssh/id_ed25519 --system --yes
+sudo scripts/validate_deployment.sh --service-name tetherctl-lab1
 ```
 
 ---

@@ -98,6 +98,20 @@ pub enum Commands {
         #[arg(long)]
         system: bool,
 
+        /// Instala siguiendo convenciones FHS (/var/lib/<service-name>/) o ProgramData en Windows,
+        /// archivo agent.token con ACL estricta (TETHER_AGENT_TOKEN_FILE) y defaults operativos (60s/15s/443)
+        #[arg(long)]
+        standard_paths: bool,
+
+        /// Nombre personalizado del servicio systemd / tarea programada y directorio de datos
+        /// (default con --standard-paths: tetherctl-agent; reglas [a-zA-Z0-9:_.-]+)
+        #[arg(long, value_parser = crate::service::validate_service_name)]
+        service_name: Option<String>,
+
+        /// Permite sobrescribir configuración o archivos previos en la ruta destino de --standard-paths
+        #[arg(long)]
+        force: bool,
+
         /// Confirma acciones sin preguntar
         #[arg(long)]
         yes: bool,
@@ -294,6 +308,10 @@ pub enum Commands {
         #[arg(long, conflicts_with = "watchdog")]
         agent: bool,
 
+        /// Nombre personalizado del servicio systemd o tarea programada Windows (`[a-zA-Z0-9:_.-]+`)
+        #[arg(long, value_parser = crate::service::validate_service_name)]
+        service_name: Option<String>,
+
         /// Muestra un resumen de la definición generada sin instalarla (usa --print-xml para ver el archivo completo)
         #[arg(long)]
         dry_run: bool,
@@ -332,6 +350,10 @@ pub enum Commands {
         /// Desinstala el servicio del agente de control (`tetherctl agent`)
         #[arg(long, conflicts_with = "watchdog")]
         agent: bool,
+
+        /// Nombre personalizado del servicio systemd o tarea programada Windows a desinstalar
+        #[arg(long, value_parser = crate::service::validate_service_name)]
+        service_name: Option<String>,
     },
 
     /// Gestión automática del ciclo de vida de instancias cloud (Vultr API v2)

@@ -36,7 +36,8 @@ tetherctl cloud destroy --profile <perfil> --yes --force
    restrict,port-forwarding,permitlisten="127.0.0.1:<puerto>"
    ```
    cubriendo los puertos configurados en `tunnel_ports`, el puerto de `remote_bind` y el `control_port` (`9010`). Es decir: esa llave **solo** puede hacer forwarding a esos puertos loopback y tiene prohibido abrir shell interactiva (`pty`), agente o X11.
-3. **Sin contraseñas en `tether.toml`:** `#[serde(deny_unknown_fields)]` prohíbe campos no declarados. Los secretos viven solo en variables de entorno (`TETHER_AGENT_TOKEN`, `TETHER_VULTR_API_KEY`) o keyring del SO.
+3. **Sin contraseñas en `tether.toml`:** `#[serde(deny_unknown_fields)]` prohíbe campos no declarados. Los secretos viven únicamente en variables de entorno (`TETHER_AGENT_TOKEN`, `TETHER_VULTR_API_KEY`), en un archivo protegido con `0600`/ACL (`TETHER_AGENT_TOKEN_FILE` / `agent.token` creado por `setup --standard-paths`) o en el keyring del SO. **Orden de resolución:** `TETHER_AGENT_TOKEN` > `TETHER_AGENT_TOKEN_FILE` > keyring.
+   - **Límites honestos de `--standard-paths` (`v0.5.2`):** aunque el modo `--standard-paths` ordena las rutas en `/var/lib/<service-name>/` (`C:\ProgramData\<service-name>\` en Windows), configura `TETHER_AGENT_TOKEN_FILE` y ajusta jitter (`15s`) y sondas HTTP (`60s`), **el protocolo SSH en el cable no cambia** (DPI clasifica el flujo como SSH) ni reemplaza autorizaciones institucionales de inventario, NAC/802.1X, EDR o cuentas legítimas.
 4. **Canal de control con token en tiempo constante y `allow_remote_admin`:**
    - Toda conexión al puerto JSON-RPC exige primero `hello` con `protocol_version = "1.0"` y el token comparado en tiempo constante (si falla devuelve `-32001` y cierra).
    - Las acciones administrativas remotas (`reload-config`, `set-local-bind`, `set-profile-option`, `restart-*`, `install/uninstall-service`, `forget-host-key`) vienen **desactivadas por defecto** (`allow_remote_admin = false`).

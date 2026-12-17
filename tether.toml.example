@@ -1,7 +1,12 @@
-# Configuración de ejemplo para tetherctl v0.5.1 (tether.toml)
+# Configuración de ejemplo para tetherctl v0.5.2 (tether.toml)
 # Todas las rutas con ~ se expanden al directorio HOME en Linux y Windows.
 # En servicios SYSTEM de Windows usa rutas absolutas (ej. C:\tetherctl\keys\id_ed25519).
-# NUNCA guardes contraseñas, tokens ni API keys aquí. Usa variables TETHER_* o el keyring del SO.
+# Con `tetherctl setup --standard-paths --service-name <nombre>`, el instalador reescribe
+# estas rutas a `/var/lib/<nombre>/` (Linux) o `C:\ProgramData\<nombre>\` (Windows),
+# lee el token vía `TETHER_AGENT_TOKEN_FILE` (`agent.token` con permisos 0600/ACL estricta)
+# y aplica defaults si el perfil no los sobreescribe: `keepalive_jitter_secs = 15`,
+# `check_interval_secs = 60` (watchdog TCP anti-zombi sigue a 20s) y `tunnel_ports = [443, 8080, 22]`.
+# NUNCA guardes contraseñas, tokens ni API keys aquí. Usa variables TETHER_* / TETHER_AGENT_TOKEN_FILE o el keyring del SO.
 
 [cloud]
 provider = "vultr"
@@ -60,9 +65,9 @@ identity_file = "~/.ssh/id_ed25519"
 local_bind = "127.0.0.1:8080"
 remote_bind = "127.0.0.1:9000"
 health_url = "http://127.0.0.1:8080/login.php"
-check_interval_secs = 20
+check_interval_secs = 20        # Sonda HTTP (con `setup --standard-paths` sube a 60s por defecto; el watchdog TCP sigue cada 20s)
 max_failures = 3
-keepalive_jitter_secs = 3
+keepalive_jitter_secs = 3         # Jitter ServerAliveInterval (con `setup --standard-paths` sube a 15s por defecto)
 # Solo para entornos con proxy HTTP CONNECT obligatorio:
 # proxy_command = "nc -X connect -x proxy.corp:3128 %h %p"
 cloud_ttl_hours = 48
@@ -99,9 +104,9 @@ health_url = "http://198.51.100.20/login.php"
 # health_url = "http://127.0.0.1:8080/login.php"
 # cloud_ttl_hours = 0
 # auto_destroy_on_stop = false
-check_interval_secs = 20
+check_interval_secs = 20        # Sonda HTTP (con `setup --standard-paths` sube a 60s por defecto; el watchdog TCP sigue cada 20s)
 max_failures = 3
-keepalive_jitter_secs = 3
+keepalive_jitter_secs = 3         # Jitter ServerAliveInterval (con `setup --standard-paths` sube a 15s por defecto)
 cloud_ttl_hours = 0
 auto_destroy_on_stop = false
 label_prefix = "tether"

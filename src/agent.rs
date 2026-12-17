@@ -37,7 +37,7 @@ use crate::service::{
 use crate::ssh::{run_control_reverse_tunnel, select_reachable_tunnel_port};
 use crate::supervisor::{
     BackoffSchedule, StateStore, default_state_dir, effective_control_channel_connected,
-    is_pid_alive, load_or_default_state, read_recent_log_lines, resolve_base_data_dir,
+    is_pid_alive, load_or_default_state, read_recent_log_lines,
     run_doctor, spawn_detached_supervisor, stop_profile_tunnel,
 };
 
@@ -64,15 +64,9 @@ pub struct AgentStateStore {
 
 impl AgentStateStore {
     pub fn default_store() -> Self {
-        let base = if std::env::var("TETHER_STATE_DIR")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-        {
-            resolve_base_data_dir()
-        } else {
-            resolve_base_data_dir().join("state")
-        };
-        Self { dir: base }
+        Self {
+            dir: default_state_dir(),
+        }
     }
 
     fn path(&self) -> PathBuf {

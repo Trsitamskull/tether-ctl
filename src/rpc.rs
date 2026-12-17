@@ -4,6 +4,7 @@ use serde_json::Value;
 
 pub const PROTOCOL_VERSION: &str = "1.0";
 pub const MAX_RPC_LINE_BYTES: usize = 4 * 1024 * 1024;
+pub const AGENT_TOKEN_FILE_ENV: &str = "TETHER_AGENT_TOKEN_FILE";
 
 pub const ERR_PARSE: i64 = -32700;
 pub const ERR_INVALID_REQUEST: i64 = -32600;
@@ -178,17 +179,58 @@ pub fn constant_time_token_eq(expected: &str, candidate: &str) -> bool {
     diff == 0
 }
 
-/// Resolve the control agent shared token strictly from environment variable or OS keyring.
-/// Never reads from `tether.toml` and never logs the secret.
+/// Resolve the control agent shared token strictly from explicit env var, token file env var,
+/// or OS keyring. Never reads from `tether.toml` and never logs the secret.
 pub fn resolve_agent_token(env_name: &str) -> Result<String> {
-    if let Ok(val) = std::env::var(env_name) {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
-        }
+    let env_val = std::env::var(env_name).ok();
+    let specific_file_env = format!("{env_name}_FILE");
+    let file_env_val = std::env::var(&specific_file_env)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var(AGENT_TOKEN_FILE_ENV).ok());
+
+    resolve_agent_token_from_sources(
+        env_val.as_deref(),
+        file_env_val.as_deref(),
+        env_name,
+        true,
+    )
+}
+
+/// Pure helper to resolve the agent token in precedence order:
+/// 1) direct `env_val` (`TETHER_AGENT_TOKEN`),
+/// 2) file referenced by `file_env_val` (`TETHER_AGENT_TOKEN_FILE`),
+/// 3) OS keyring (`allow_keyring = true`).
+pub fn resolve_agent_token_from_sources(
+    env_val: Option<&str>,
+    file_env_val: Option<&str>,
+    env_name: &str,
+    allow_keyring: bool,
+) -> Result<String> {
+    if let Some(val) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(val.to_string());
     }
 
-    if let Ok(entry) = keyring::Entry::new("tetherctl", env_name)
+    if let Some(raw_path) = file_env_val.map(str::trim).filter(|s| !s.is_empty()) {
+        let expanded = crate::config::expand_tilde(raw_path)?;
+        let content = std::fs::read_to_string(&expanded).with_context(|| {
+            format!(
+                "No se pudo leer el archivo de token indicado en {AGENT_TOKEN_FILE_ENV} ({})",
+                expanded.display()
+            )
+        })?;
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            bail!(
+                "El archivo de token {} está vacío",
+                expanded.display()
+            );
+        }
+        return Ok(trimmed.to_string());
+    }
+
+    if allow_keyring
+        && let Ok(entry) = keyring::Entry::new("tetherctl", env_name)
         && let Ok(secret) = entry.get_password()
     {
         let trimmed = secret.trim();
@@ -198,8 +240,79 @@ pub fn resolve_agent_token(env_name: &str) -> Result<String> {
     }
 
     bail!(
-        "No se encontró el token del agente en la variable de entorno '{env_name}' ni en el keyring del SO (servicio 'tetherctl', cuenta '{env_name}')."
+        "No se encontró el token del agente en '{env_name}', en '{AGENT_TOKEN_FILE_ENV}' ni en el keyring del SO (servicio 'tetherctl', cuenta '{env_name}')."
     );
+}
+
+/// Validate that a token file exists, is a regular non-empty file, and has strict ACL/permissions
+/// (`0600`/`0400` on Unix; no broad user/Everyone ACEs on Windows). Never leaks token contents.
+pub fn check_token_file_security(path: &std::path::Path) -> std::result::Result<(), String> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) => {
+            return Err(format!(
+                "No se pudo acceder al archivo de token {}: {e}",
+                path.display()
+            ));
+        }
+    };
+    if !meta.is_file() {
+        return Err(format!(
+            "La ruta de token {} no es un archivo regular",
+            path.display()
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o600 && mode != 0o400 {
+            return Err(format!(
+                "Permisos inseguros en {}: {:03o} (se requiere 0600)",
+                path.display(),
+                mode
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("icacls")
+            .arg(path)
+            .output()
+            .map_err(|e| format!("No se pudo verificar ACL con icacls en {}: {e}", path.display()))?;
+        if !out.status.success() {
+            return Err(format!(
+                "icacls falló al inspeccionar {}",
+                path.display()
+            ));
+        }
+        let report = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for forbidden in ["Everyone", "BUILTIN\\Users", "\\Users:", "Authenticated Users"] {
+            if report.contains(forbidden) {
+                return Err(format!(
+                    "ACL permisiva en {} (contiene entrada '{forbidden}'; restringir a SYSTEM y Administrators)",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    let content = std::fs::read_to_string(path).map_err(|e| {
+        format!(
+            "No se pudo leer el archivo de token {}: {e}",
+            path.display()
+        )
+    })?;
+    if content.trim().is_empty() {
+        return Err(format!("El archivo de token {} está vacío", path.display()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -241,5 +354,65 @@ mod tests {
         assert!(constant_time_token_eq("secret-token-abc", "secret-token-abc"));
         assert!(!constant_time_token_eq("secret-token-abc", "secret-token-abd"));
         assert!(!constant_time_token_eq("secret-token-abc", "short"));
+    }
+
+    #[test]
+    fn resolve_agent_token_reads_token_file_and_prefers_env_var() {
+        let tmp = std::env::temp_dir().join(format!("tetherctl-tok-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let tok_file = tmp.join("agent.token");
+        let file_secret = "token-desde-archivo-super-secreto";
+        std::fs::write(&tok_file, format!("{file_secret}\n")).unwrap();
+
+        // Reads from file when env var is absent.
+        let tok_path_str = tok_file.to_string_lossy().to_string();
+        let resolved_file = resolve_agent_token_from_sources(
+            None,
+            Some(&tok_path_str),
+            "TETHER_AGENT_TOKEN",
+            false,
+        )
+        .unwrap();
+        assert_eq!(resolved_file, file_secret);
+
+        // Env var wins when both are set.
+        let resolved_env = resolve_agent_token_from_sources(
+            Some("token-desde-env"),
+            Some(&tok_path_str),
+            "TETHER_AGENT_TOKEN",
+            false,
+        )
+        .unwrap();
+        assert_eq!(resolved_env, "token-desde-env");
+
+        // Empty file returns error without leaking any secret.
+        let empty_file = tmp.join("empty.token");
+        std::fs::write(&empty_file, "   \n").unwrap();
+        let empty_err = resolve_agent_token_from_sources(
+            None,
+            Some(&empty_file.to_string_lossy()),
+            "TETHER_AGENT_TOKEN",
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(empty_err.contains("vacío"));
+        assert!(!empty_err.contains(file_secret));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tok_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let bad_perm = check_token_file_security(&tok_file).unwrap_err();
+            assert!(bad_perm.contains("0600"));
+            assert!(!bad_perm.contains(file_secret));
+
+            std::fs::set_permissions(&tok_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(check_token_file_security(&tok_file).is_ok());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
