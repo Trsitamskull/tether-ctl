@@ -1,6 +1,6 @@
 # `tetherctl` (`tether-ctl`)
 
-> **Utilidad CLI/TUI multiplataforma en Rust (`v0.3.1`) para administrar túneles SSH locales (`-L`) e inversos (`-R`), con consola interactiva tipo k9s / Claude Code / Antigravity, control y remediación remota de endpoints vía canal de control independiente (`audit.log`), captura automática de diagnóstico offline (`diag`), aprovisionamiento automático en Vultr API v2, watchdog anti-zombi/anti-TTL/anti-sobrecosto, `doctor`, `attach` y reportes técnicos auditables.**
+> **Utilidad CLI/TUI multiplataforma en Rust (`v0.3.2`) para administrar túneles SSH locales (`-L`) e inversos (`-R`), con consola interactiva tipo k9s / Claude Code / Antigravity, control y remediación remota de endpoints vía canal de control independiente (`audit.log`), captura automática de diagnóstico offline (`diag`), aprovisionamiento automático en Vultr API v2, watchdog anti-zombi/anti-TTL/anti-sobrecosto, `doctor`, `attach` y reportes técnicos auditables.**
 
 Diseñada para **diagnóstico de conectividad y auditoría de infraestructura autorizada** en **Linux x86_64** y **Windows x86_64** (consola nativa, Windows Terminal, PowerShell o Git Bash), compilada como **un único binario estático** sin Python, Node ni runtimes externos (motor SSH `russh` embebido: no depende de `ssh.exe`).
 
@@ -46,7 +46,7 @@ Al ejecutar `tetherctl` sin subcomandos (o `tetherctl tui`) se abre la **interfa
 
 ```text
 ╭──────────────────────────────────────────────────────────────────╮╭────────────────────────────────────╮
-│ tetherctl v0.3.1 Perfil: lab-http | 2026-12-16 22:15:08 UTC      ││ ⠋ Creando instancia cloud...       │
+│ tetherctl v0.3.2 Perfil: lab-http | 2026-12-16 22:15:08 UTC      ││ ⠋ Creando instancia cloud...       │
 │                  Costo: $0.0140 | TTL: 46h 00m | Salud: OK 200   ││ (o Toast / Canal ctrl: OK | 2s)    │
 ╰──────────────────────────────────────────────────────────────────╯╰────────────────────────────────────╯
 ╭─ ▶ Perfiles ───────────────╮╭─ Instancia Cloud / Costo y TTL ──────────────────────────────────────────╮
@@ -1187,7 +1187,7 @@ Cuando el endpoint falla al arrancar (`boot`/`start`), supera `max_failures` en 
   "profile": "lab-remote-linux",
   "mode": "reverse",
   "reason": "fail",
-  "tetherctl_version": "0.3.1",
+  "tetherctl_version": "0.3.2",
   "config_sha256": "...",
   "host": {"hostname": "sede-01", "os": "linux", "kernel": "...", "uptime_secs": 123},
   "checks": [
@@ -1734,10 +1734,10 @@ tetherctl remote --endpoint sede-remota reload-config|restart-profile|restart-ag
 ```text
 tether-ctl/
 ├── .github/workflows/release.yml   # CI (Ubuntu/Windows) y publicación de releases estáticos
-├── CHANGELOG.md                    # Historial de cambios (v0.1.0 – v0.3.1)
-├── tether.toml.example             # Plantilla v0.3.1 ([cloud], [agent], [endpoints], [profiles] y combos)
+├── CHANGELOG.md                    # Historial de cambios (v0.1.0 – v0.3.2)
+├── tether.toml.example             # Plantilla v0.3.2 ([cloud], [agent], [diag], [endpoints], [profiles])
 ├── LICENSE                         # MIT
-├── Cargo.toml                      # Crate binario tetherctl v0.3.1 (edición 2024)
+├── Cargo.toml                      # Crate binario tetherctl v0.3.2 (edición 2024)
 ├── README.md                       # Manual técnico completo (TUI, Win/Linux 2x2 y CLI)
 └── src/
     ├── main.rs                     # Entrypoint, onboarding zero-config, logger rotativo y despacho CLI
