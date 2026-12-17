@@ -175,6 +175,15 @@ pub enum Commands {
         #[arg(long)]
         web_only: bool,
 
+        /// Instala y arranca de inmediato el servicio persistente del perfil local (-L)
+        /// (sobrevive a cerrar terminal, suspensión y reinicios sin usar tmux)
+        #[arg(long)]
+        install_service: bool,
+
+        /// Instala el servicio de --install-service a nivel de sistema (--system) en lugar de por usuario
+        #[arg(long)]
+        system: bool,
+
         /// Sobrescribe entradas existentes sin confirmación interactiva
         #[arg(long)]
         yes: bool,

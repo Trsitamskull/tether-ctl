@@ -15,6 +15,9 @@ Todos los cambios relevantes del proyecto se documentan en este archivo.
 - **Defaults operativos en `--standard-paths` y watchdog desacoplado (`src/setup.rs`, `src/supervisor.rs`):**
   - Cuando el perfil no los sobreescribe, `--standard-paths` fija `keepalive_jitter_secs = 15`, `check_interval_secs = 60` y `tunnel_ports = [443, 8080, 22]`.
   - El watchdog TCP anti-zombi se mantiene fijo a `20s` independientemente de `check_interval_secs` (HTTP health cada `60s`).
+- **Persistencia nativa del controlador externo (`setup-controller --install-service`, auto-linger en `src/service.rs`):**
+  - `setup-controller` añade `--install-service` (y `--system`) para instalar y arrancar en el mismo paso el servicio persistente del perfil local `-L` (`systemd --user` / `system` en Linux, Task Scheduler en Windows), evitando depender de `tmux` o `nohup` ante cierres de terminal, suspensiones y reinicios.
+  - En Linux, `install-service` sin `--system` intenta activar automáticamente `loginctl enable-linger $USER` (sin fallar si requiere `sudo`).
 - **Script de validación pre-despliegue (`scripts/validate_deployment.sh`):**
   - Verifica 12 puntos (systemd enabled/state, permisos `0600`/`0644`, ausencia de rutas legacy, `doctor --skip-network --json`, `sleep/suspend/hibernate/hybrid-sleep` masked, defaults TOML, `diag collect --reason manual`, limpieza de `$HOME`) con salida legible o `--json` y códigos `0`/`1`.
 

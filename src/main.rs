@@ -251,6 +251,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             health_url,
             remote_agent,
             web_only,
+            install_service,
+            system,
             yes,
             json,
         } => {
@@ -269,6 +271,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 health_url,
                 remote_agent,
                 web_only,
+                install_service,
+                system,
                 yes,
                 json,
             })

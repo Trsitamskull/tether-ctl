@@ -45,15 +45,18 @@ También hay paquetes nativos **`.deb`** (Ubuntu/Debian) y **`.rpm`** (Fedora/RH
   ```bash
   tetherctl --config /etc/tetherctl/tether.toml setup --token-file /tmp/token.txt --key-from ~/.ssh/id_ed25519 --system --yes
   ```
-- **Controlador externo Admin (Fedora / Ubuntu / Windows):** genera `[endpoints.<e>]` + `[profiles.<e>-local]`, valida `remote status` y conecta:
+- **Controlador externo Admin (Fedora / Ubuntu / Windows):** genera `[endpoints.<e>]` + `[profiles.<e>-local]`, valida `remote status` y conecta. Añade `--install-service` si quieres dejar el salto local `-L` corriendo en segundo plano de forma persistente (sobrevive a cerrar terminal, suspensión y reinicio, sin necesidad de `tmux`):
   ```bash
+  # Uso en primer plano (se cierra al cerrar la terminal):
   tetherctl setup-controller --endpoint sede-a --vps <VPS_IP>:8080 --identity ~/.ssh/id_ed25519 --remote-bind 127.0.0.1:9000
   tetherctl attach --profile sede-a-local --wait
+
+  # O persistente en un paso (sobrevive a cerrar terminal, suspensión y reinicio):
+  tetherctl setup-controller --endpoint sede-a --vps <VPS_IP>:8080 --identity ~/.ssh/id_ed25519 --remote-bind 127.0.0.1:9000 --install-service
   ```
-- **Múltiples invitados externos solo-web (Windows / Linux sin control remoto):** un único endpoint interno soporta conexiones concurrentes desde varios PCs externos. Añade `--web-only` para no entregar `TETHER_AGENT_TOKEN` y restringir su llave en el VPS a `permitopen="127.0.0.1:9000"`:
+- **Múltiples invitados externos solo-web (Windows / Linux sin control remoto):** un único endpoint interno soporta conexiones concurrentes desde varios PCs externos. Añade `--web-only` para no entregar `TETHER_AGENT_TOKEN` y restringir su llave en el VPS a `permitopen="127.0.0.1:9000"` (también puedes combinar `--web-only --install-service`):
   ```bash
-  tetherctl setup-controller --endpoint sede-a --vps <VPS_IP>:8080 --identity ~/.ssh/id_guest --web-only
-  tetherctl attach --profile sede-a-local --wait
+  tetherctl setup-controller --endpoint sede-a --vps <VPS_IP>:8080 --identity ~/.ssh/id_guest --web-only --install-service
   ```
 
 ---

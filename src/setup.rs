@@ -52,6 +52,8 @@ pub struct SetupControllerArgs {
     pub health_url: Option<String>,
     pub remote_agent: Option<String>,
     pub web_only: bool,
+    pub install_service: bool,
+    pub system: bool,
     pub yes: bool,
     pub json: bool,
 }
@@ -630,6 +632,7 @@ pub fn prepare_standard_paths_layout(opts: StandardPathsOptions<'_>) -> Result<S
 /// Options for `persist_agent_env_vars`.
 pub struct EnvPersistOptions<'a> {
     pub config_path: &'a Path,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub service_name: &'a str,
     pub data_dir: Option<&'a Path>,
     pub token_file_path: Option<&'a Path>,
@@ -1172,10 +1175,32 @@ pub async fn run_setup_controller(args: SetupControllerArgs) -> Result<ExitCode>
         &args.identity,
     );
 
+    let mut service_installed = false;
+    if args.install_service
+        && let Some(prof) = cfg.profiles.get(&profile_name)
+    {
+        let spec = ServiceSpec::build(
+            &profile_name,
+            &expanded_cfg,
+            args.system,
+            ServiceKind::Tunnel,
+            Some((prof.ssh_host.clone(), prof.effective_tunnel_ports())),
+        )?;
+        install_service_spec(&spec, false)?;
+        service_installed = true;
+    }
+
     let next_cmd = format!(
         "tetherctl --config {} attach --profile {} --wait",
         expanded_cfg.display(),
         profile_name
+    );
+    let sys_flag = if args.system { " --system" } else { "" };
+    let persistent_cmd = format!(
+        "tetherctl --config {} install-service --profile {}{}",
+        expanded_cfg.display(),
+        profile_name,
+        sys_flag
     );
 
     if args.json {
@@ -1187,10 +1212,12 @@ pub async fn run_setup_controller(args: SetupControllerArgs) -> Result<ExitCode>
                 "endpoint": args.endpoint,
                 "profile": profile_name,
                 "web_only": args.web_only,
+                "service_installed": service_installed,
                 "vps_authorized_keys_line": vps_auth_line,
                 "remote_status": remote_status,
                 "remote_error": remote_error,
                 "next_command": next_cmd,
+                "persistent_service_command": persistent_cmd,
             }))?
         );
     } else {
@@ -1203,6 +1230,9 @@ pub async fn run_setup_controller(args: SetupControllerArgs) -> Result<ExitCode>
         println!("  Rol: {role_label}");
         println!("  Endpoint: {}", args.endpoint);
         println!("  Perfil local (-L): {profile_name} ({} -> {})", args.local_bind, args.remote_bind);
+        if service_installed {
+            println!("  [OK] Servicio persistente instalado y habilitado para '{profile_name}' (sobrevive a cerrar terminal, suspensión y reinicio).");
+        }
         if !args.web_only {
             if let Some(st) = remote_status {
                 println!("  [OK] Canal remoto respondió:\n{}", serde_json::to_string_pretty(&st)?);
@@ -1214,7 +1244,12 @@ pub async fn run_setup_controller(args: SetupControllerArgs) -> Result<ExitCode>
         }
         println!("\nLínea endurecida sugerida para `/root/.ssh/authorized_keys` en el VPS:");
         println!("  {vps_auth_line}");
-        println!("\nSiguiente comando:\n  {next_cmd}");
+        if service_installed {
+            println!("\nPrueba directa:\n  curl -I {}", args.health_url.as_deref().unwrap_or("http://127.0.0.1:8080/"));
+        } else {
+            println!("\nUso rápido en primer plano:\n  {next_cmd}");
+            println!("\nPara dejarlo persistente (sobrevive a cerrar terminal, suspensión y reinicio, sin tmux):\n  {persistent_cmd}");
+        }
     }
 
     Ok(ExitCode::SUCCESS)
@@ -1323,6 +1358,8 @@ mod tests {
             health_url: Some("http://127.0.0.1:8080/login.php".to_string()),
             remote_agent: None,
             web_only: false,
+            install_service: false,
+            system: false,
             yes: true,
             json: false,
         };
@@ -1370,6 +1407,8 @@ mod tests {
             health_url: Some("http://127.0.0.1:8080/visionweb/login.php".to_string()),
             remote_agent: None,
             web_only: true,
+            install_service: false,
+            system: false,
             yes: true,
             json: false,
         };

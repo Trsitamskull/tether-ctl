@@ -175,7 +175,7 @@ Desde **`v0.3.1+`**, `cloud create` configura `cloud-init` automáticamente desh
    ```
 2. Exporta `TETHER_AGENT_TOKEN` y opera desde la **TUI** o por **CLI**:
    - **Desde la TUI:** ejecuta `tetherctl --config tether.toml` → `Tab` a `Endpoints` → elige `endpoint-linux` → **`D`** (doctor remoto) → **`s`** (start) → `Tab` a `Perfiles` → elige `salto-local` → **`a`** (`attach`) → **`h`** (health) → **`R`** (`w` guardar reporte).
-   - **Por CLI:**
+   - **Por CLI (uso puntual en primer plano):**
      ```bash
      export TETHER_AGENT_TOKEN="<TOKEN>"
      tetherctl doctor --profile salto-local
@@ -184,6 +184,20 @@ Desde **`v0.3.1+`**, `cloud create` configura `cloud-init` automáticamente desh
      curl -i "http://127.0.0.1:<LOCAL_BIND_PORT>/visionweb/login.php"
      tetherctl report --profile salto-local --pru-id PRU-001 --out report.md --json out.json
      ```
+
+   > **Persistencia del salto local (`-L`) en el controlador (cierre de terminal, suspensión y reinicio):**
+   > Recuerda que hay **dos procesos separados**: (1) en el equipo interno corre `TetherCtl-Agent` / `tetherctl-agent.service` (nunca depende de ninguna terminal), y (2) en tu equipo externo el comando `attach` corre en primer plano dentro de tu terminal: si cierras la terminal en tu PC, se cierra `127.0.0.1:<LOCAL_BIND_PORT>` aunque el `-R` del interno siga vivo en el VPS.
+   > Para olvidarte de `tmux`/`nohup` y lograr que el salto `-L` en tu controlador **sobreviva a cerrar cualquier terminal, reconecte automáticamente tras suspender/despertar el equipo** (vía watchdog TCP cada 20s + detección de salto de reloj + backoff exponencial) **y vuelva solo tras reiniciar**:
+   > ```bash
+   > # Opción A: al configurar el controlador por primera vez:
+   > tetherctl --config ~/ctrl/tether.toml setup-controller --endpoint endpoint-linux --vps <VPS_IP>:<SSH_PORT> --identity ~/.ssh/id_ed25519 --install-service
+   >
+   > # Opción B: sobre un tether.toml ya creado (Linux systemd --user con auto-linger, o Task Scheduler en Windows):
+   > tetherctl --config ~/ctrl/tether.toml install-service --profile salto-local --yes
+   > # Verificar en Linux / Windows:
+   > systemctl --user is-active tetherctl-salto-local.service
+   > ```
+   > Para desmontarlo al terminar la prueba: `tetherctl --config ~/ctrl/tether.toml uninstall-service --profile salto-local`.
 
 ---
 

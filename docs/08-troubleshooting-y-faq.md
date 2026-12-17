@@ -34,8 +34,8 @@ Usa este capítulo como guía rápida cuando veas un error rojo en la TUI, en `d
 ## 2. Preguntas frecuentes de quien empieza (FAQ)
 
 ### ¿Si cierro la TUI (`q`) o cierro la terminal se caen mis túneles?
-- Los túneles que ya estaban corriendo como servicios del sistema (`install-service`) o en segundo plano **NO se detienen** al salir de la TUI (salvo el caso específico en Linux si instalaste sin `--system` y sin `loginctl enable-linger`).
-- Si usaste `tetherctl up --profile ...` directamente en una terminal sin servicio y cierras esa ventana, el proceso sí se cerrará. Para dejarlo fijo, usa `install-service` o la tecla `I` en la TUI.
+- Los túneles configurados como servicio del sistema (`install-service`, tecla `I` o `setup-controller --install-service`) **NO se detienen** al salir de la TUI ni al cerrar cualquier terminal, y se recuperan solos tras suspender o reiniciar el equipo (`systemd --user` habilita `loginctl enable-linger $USER` automáticamente en `v0.5.2`).
+- Si en tu controlador externo ejecutaste `tetherctl attach --profile ...` o `tetherctl up --profile ...` directamente en una terminal sin servicio y cierras esa ventana, se cerrará tu puerto local `-L` (aunque el túnel `-R` del equipo interno en el VPS seguirá vivo). Para que tu controlador sea permanente sin usar `tmux`, ejecuta `tetherctl --config <ruta> install-service --profile <perfil-local> --yes`.
 
 ### ¿Puedo usar `tetherctl` sin tener cuenta de Vultr ni usar `[cloud]`?
 **Sí.** La sección `[cloud]` es totalmente opcional. Si ya tienes cualquier VPS Linux con acceso SSH, simplemente omites `[cloud]` y pones la IP/puerto del VPS en `[agent]`, `[endpoints.<nombre>]` y `[profiles.<nombre>]`.

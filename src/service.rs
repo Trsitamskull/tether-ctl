@@ -713,9 +713,27 @@ fn install_systemd_service(spec: &ServiceSpec) -> Result<()> {
 
     println!("Servicio systemd instalado y habilitado: {}", unit_path.display());
     if !spec.system_scope {
-        println!(
-            "Nota: para que servicios de usuario inicien sin sesión activa tras reiniciar, ejecuta: loginctl enable-linger $USER"
-        );
+        let user_opt = std::env::var("USER")
+            .ok()
+            .filter(|u| !u.trim().is_empty())
+            .or_else(|| std::env::var("LOGNAME").ok().filter(|u| !u.trim().is_empty()));
+        let linger_ok = if let Some(user) = user_opt {
+            std::process::Command::new("loginctl")
+                .args(["enable-linger", user.trim()])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        } else {
+            false
+        };
+        if linger_ok {
+            println!(
+                "Linger habilitado automáticamente para el usuario actual: el servicio arrancará incluso antes del login gráfico tras reiniciar."
+            );
+        } else {
+            println!(
+                "Nota: para que servicios de usuario inicien sin sesión activa tras reiniciar, ejecuta: loginctl enable-linger $USER"
+            );
+        }
     }
     Ok(())
 }
