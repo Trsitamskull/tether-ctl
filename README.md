@@ -1,6 +1,6 @@
 # `tetherctl` (`tether-ctl`)
 
-> **Utilidad CLI/TUI multiplataforma en Rust (`v0.4.0`) para administrar túneles SSH locales (`-L`) e inversos (`-R`) en infraestructura autorizada — con consola visual interactiva completa, instaladores verificados, control y remediación remota vía VPS, diagnóstico offline `diag` y ciclo de vida cloud automático.**
+> **Utilidad CLI/TUI multiplataforma en Rust (`v0.5.0`) para administrar túneles SSH locales (`-L`) e inversos (`-R`) en infraestructura autorizada — con consola visual interactiva completa, setup ergonómico en pocos comandos, instaladores verificados, control y remediación remota vía VPS, diagnóstico offline `diag` y ciclo de vida cloud automático.**
 
 Funciona igual en **Linux (`x86_64`)** y **Windows (`x86_64`)** como **un único binario estático** sin Python, Node, Git Bash ni `ssh.exe` (lleva `russh` embebido).
 
@@ -36,6 +36,17 @@ También hay paquetes nativos **`.deb`** (Ubuntu/Debian) y **`.rpm`** (Fedora/RH
   ```
 *(Para instalación global Administrador en `C:\tetherctl\` con `-System`, método manual CMD, instalación offline USB o compilación, ver [Capítulo 2 — Instalación](docs/02-instalacion.md)).*
 
+### Setup ergonómico rápido (`v0.5.0`: endpoint y controlador en pocos comandos)
+- **Endpoint interno (Windows PowerShell Admin o Linux `sudo`):** una vez tengas tu `tether.toml` y tu llave privada, un solo comando crea directorios, copia/asegura la llave (`icacls` / `chmod 600`), guarda variables de entorno del sistema, ejecuta `doctor --skip-network` e instala únicamente el servicio correcto (detectando `[agent].profiles` sin duplicar supervisores):
+  ```bash
+  tetherctl --config /etc/tetherctl/tether.toml setup --token-file /tmp/token.txt --key-from ~/.ssh/id_ed25519 --system --yes
+  ```
+- **Controlador externo (Fedora / Ubuntu / Windows):** genera `[endpoints.<e>]` + `[profiles.<e>-local]`, valida `remote status` y conecta:
+  ```bash
+  tetherctl setup-controller --endpoint sede-a --vps <VPS_IP>:8080 --identity ~/.ssh/id_ed25519 --remote-bind 127.0.0.1:9000
+  tetherctl attach --profile sede-a-local --wait
+  ```
+
 ---
 
 ## Así se ve la TUI (`tetherctl`)
@@ -44,7 +55,7 @@ Ejecuta `tetherctl` sin argumentos. Si todavía no existe `tether.toml`, abre au
 
 ```text
 ╭──────────────────────────────────────────────────────────────────╮╭────────────────────────────────────╮
-│ tetherctl v0.4.0 Perfil: lab-http | 2026-12-16 22:15:08 UTC      ││ ⠋ Conectando attach...             │
+│ tetherctl v0.5.0 Perfil: lab-http | 2026-12-17 22:15:08 UTC      ││ ⠋ Conectando attach...             │
 │                  Costo: $0.0140 | TTL: 46h 00m | Salud: OK 200   ││ (o Toast / Canal ctrl: OK | 2s)    │
 ╰──────────────────────────────────────────────────────────────────╯╰────────────────────────────────────╯
 ╭─ ▶ Perfiles ───────────────╮╭─ Instancia Cloud / Costo y TTL ──────────────────────────────────────────╮
@@ -99,13 +110,13 @@ tether-ctl/
 │   ├── install.sh                  # Instalador verificado SHA-256 para Linux x86_64
 │   └── install.ps1                 # Instalador verificado SHA-256 para Windows x86_64 (PowerShell)
 ├── docs/                           # Manual por capítulos (01–09) para humanos y agentes de IA
-├── src/                            # Código fuente Rust (cli, config, ssh, supervisor, agent, remote, rpc, diag, cloud, health, report, service, tui)
-├── tether.toml.example             # Plantilla comentada v0.4.0 ([cloud], [agent], [diag], [endpoints], [profiles])
+├── src/                            # Código fuente Rust (cli, config, ssh, supervisor, agent, remote, rpc, diag, setup, cloud, health, report, service, tui)
+├── tether.toml.example             # Plantilla comentada v0.5.0 ([cloud], [agent], [diag], [endpoints], [profiles])
 ├── AGENTS.md                       # Instrucciones y checklist obligatorio para agentes de IA
 ├── MEMORY.md                       # Memoria persistente de arquitectura, decisiones y pitfalls CI
-├── CHANGELOG.md                    # Historial de versiones (v0.1.0 – v0.4.0)
+├── CHANGELOG.md                    # Historial de versiones (v0.1.0 – v0.5.0)
 ├── LICENSE                         # Licencia MIT
-└── Cargo.toml                      # Crate binario tetherctl v0.4.0 (edición Rust 2024)
+└── Cargo.toml                      # Crate binario tetherctl v0.5.0 (edición Rust 2024)
 ```
 
 Distribuido bajo licencia **[MIT](LICENSE)**.

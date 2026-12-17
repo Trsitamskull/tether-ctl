@@ -3,6 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
+
+use crate::config::Config;
+use crate::rpc::ERR_FORBIDDEN;
 
 /// Type of OS service to install (`Tunnel`, `Watchdog`, or `Agent` control daemon).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,6 +306,185 @@ pub fn render_service_definition(spec: &ServiceSpec) -> String {
     }
 }
 
+/// Concise human-readable summary of a service definition (shown by default on `--dry-run`).
+pub fn render_service_summary(spec: &ServiceSpec) -> String {
+    let exe = spec.exe_path.display();
+    let cfg = spec.config_path.display();
+    let sub = spec.subcommand_args_plain();
+    #[cfg(target_os = "windows")]
+    {
+        let task_name = spec.windows_task_name();
+        let trigger = if spec.system_scope {
+            "S4U, BootTrigger"
+        } else {
+            "InteractiveToken, LogonTrigger"
+        };
+        format!(
+            "Tarea {task_name} (Scheduled Task, {trigger}) -> {exe} --config \"{cfg}\" {sub}"
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let unit_name = spec.systemd_unit_name();
+        let scope = if spec.system_scope {
+            "systemd system, multi-user.target"
+        } else {
+            "systemd user, default.target"
+        };
+        format!(
+            "Servicio {unit_name} ({scope}, Restart=always) -> {exe} --config {cfg} {sub}"
+        )
+    }
+}
+
+/// Structured conflict error returned when installing a duplicate profile service already managed by `[agent]`.
+#[derive(Debug, Clone, Serialize)]
+pub struct InstallServiceConflict {
+    pub code: i64,
+    pub message: String,
+    pub hint: String,
+}
+
+impl std::fmt::Display for InstallServiceConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (sugerencia: {})", self.message, self.hint)
+    }
+}
+
+impl std::error::Error for InstallServiceConflict {}
+
+/// Prevent installing a standalone `install-service --profile <p>` when `<p>` is already supervised
+/// by `[agent].profiles`, unless `force` is explicitly set.
+pub fn check_install_service_profile_conflict(
+    cfg: &Config,
+    profile: &str,
+    force: bool,
+) -> std::result::Result<(), InstallServiceConflict> {
+    if !force
+        && cfg
+            .agent
+            .as_ref()
+            .is_some_and(|a| a.profiles.iter().any(|p| p == profile))
+    {
+        return Err(InstallServiceConflict {
+            code: ERR_FORBIDDEN,
+            message: format!(
+                "El perfil '{profile}' ya está en [agent].profiles; solo instala --agent --system"
+            ),
+            hint: "install-service --agent --system".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Check whether an OS service / Windows Scheduled Task already exists.
+pub fn service_exists(profile: &str, system_scope: bool, kind: ServiceKind) -> bool {
+    let Ok(service_id) = (if kind == ServiceKind::Agent {
+        Ok("agent".to_string())
+    } else {
+        sanitize_service_id(profile)
+    }) else {
+        return false;
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        let unit_name = match kind {
+            ServiceKind::Tunnel => format!("tetherctl-{service_id}.service"),
+            ServiceKind::Watchdog => format!("tetherctl-watchdog-{service_id}.service"),
+            ServiceKind::Agent => "tetherctl-agent.service".to_string(),
+        };
+        systemd_unit_path(&unit_name, system_scope)
+            .map(|p| p.exists())
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = system_scope;
+        let task_name = match kind {
+            ServiceKind::Tunnel => format!("TetherCtl-{service_id}"),
+            ServiceKind::Watchdog => format!("TetherCtl-Watchdog-{service_id}"),
+            ServiceKind::Agent => "TetherCtl-Agent".to_string(),
+        };
+        std::process::Command::new("schtasks")
+            .args(["/Query", "/TN", &task_name])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (service_id, system_scope);
+        false
+    }
+}
+
+/// Start an already-installed OS service / Windows Scheduled Task.
+pub fn start_service(profile: &str, system_scope: bool, kind: ServiceKind) -> Result<()> {
+    let service_id = if kind == ServiceKind::Agent {
+        "agent".to_string()
+    } else {
+        sanitize_service_id(profile)?
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        let unit_name = match kind {
+            ServiceKind::Tunnel => format!("tetherctl-{service_id}.service"),
+            ServiceKind::Watchdog => format!("tetherctl-watchdog-{service_id}.service"),
+            ServiceKind::Agent => "tetherctl-agent.service".to_string(),
+        };
+        run_systemctl(&["start", &unit_name], system_scope)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = system_scope;
+        let task_name = match kind {
+            ServiceKind::Tunnel => format!("TetherCtl-{service_id}"),
+            ServiceKind::Watchdog => format!("TetherCtl-Watchdog-{service_id}"),
+            ServiceKind::Agent => "TetherCtl-Agent".to_string(),
+        };
+        let out = std::process::Command::new("schtasks")
+            .args(["/Run", "/TN", &task_name])
+            .output()
+            .context("No se pudo ejecutar schtasks /Run")?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            bail!(
+                "schtasks /Run falló para '{task_name}': {} {}",
+                stderr.trim(),
+                stdout.trim()
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (service_id, system_scope);
+        bail!("start_service solo está soportado en Linux (systemd) y Windows (Task Scheduler)");
+    }
+}
+
+/// Remove redundant per-profile tunnel services for profiles already listed in `[agent].profiles`.
+pub fn cleanup_conflicting_agent_profile_services(
+    cfg: &Config,
+    system_scope: bool,
+) -> Vec<String> {
+    let mut removed = Vec::new();
+    let Some(agent) = cfg.agent.as_ref() else {
+        return removed;
+    };
+    for prof in &agent.profiles {
+        if service_exists(prof, system_scope, ServiceKind::Tunnel)
+            && uninstall_service(prof, system_scope, ServiceKind::Tunnel).is_ok()
+        {
+            removed.push(prof.clone());
+        }
+    }
+    removed
+}
+
 /// Install an OS service (systemd on Linux, Scheduled Task on Windows) or print the generated
 /// configuration when `dry_run` is true.
 pub fn install_service(
@@ -572,5 +755,30 @@ mod tests {
         assert_eq!(sanitize_service_id("lab.http/01").unwrap(), "lab-http-01");
         assert!(sanitize_service_id("   ").is_err());
         assert_eq!(xml_escape("a&b<c>\"d'"), "a&amp;b&lt;c&gt;&quot;d&apos;");
+    }
+
+    #[test]
+    fn install_service_profile_in_agent_profiles_returns_forbidden_with_hint() {
+        let cfg = Config {
+            agent: Some(crate::config::AgentConfig {
+                profiles: vec!["visionweb-rev".to_string()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let err = check_install_service_profile_conflict(&cfg, "visionweb-rev", false)
+            .expect_err("Debe bloquear perfil duplicado bajo [agent].profiles");
+        assert_eq!(err.code, ERR_FORBIDDEN);
+        assert_eq!(err.hint, "install-service --agent --system");
+        assert!(err.message.contains("visionweb-rev"));
+
+        // With --force, override is allowed cleanly.
+        assert!(check_install_service_profile_conflict(&cfg, "visionweb-rev", true).is_ok());
+
+        // Concise summary stays readable and single-line.
+        let summary = render_service_summary(&test_spec(true, ServiceKind::Agent));
+        assert!(summary.contains("agent"));
+        assert!(summary.contains("->"));
     }
 }

@@ -76,6 +76,24 @@ impl RpcResponse {
             }),
         }
     }
+
+    pub fn err_with_data(
+        id: Value,
+        code: i64,
+        message: impl Into<String>,
+        data: Value,
+    ) -> Self {
+        Self {
+            jsonrpc: "2.0".to_string(),
+            id,
+            result: None,
+            error: Some(RpcError {
+                code,
+                message: message.into(),
+                data: Some(data),
+            }),
+        }
+    }
 }
 
 /// Parameters required by the mandatory initial `hello` handshake.

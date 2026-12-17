@@ -108,9 +108,9 @@ Al ejecutar **`tetherctl`** sin argumentos (o **`tetherctl tui`**), entras en la
 
 ### C. Dejar el servicio permanente configurado visualmente (`I`)
 1. Selecciona el perfil (o pasa a `Endpoints` para hacerlo en el remoto).
-2. Pulsa **`I`** (`service-manager`).
+2. Pulsa **`I`** (`service-manager`). Si el perfil ya figura dentro de `[agent].profiles`, el asistente selecciona automáticamente el tipo **`Agente`** y bloquea instalaciones redundantes de perfil suelto para no crear supervisores duplicados.
 3. Usa **`t`** para alternar entre `Túnel (up)` / `Agente (agent)` / `Cloud Watchdog` y **`m`** para elegir `Sistema (--system)` o `Usuario`.
-4. Lee la vista previa exacta del archivo `systemd` o tarea de Windows que aparecerá en pantalla y pulsa **`i`** (o **`u`** para desinstalar).
+4. Lee el resumen superior y la vista previa exacta del archivo `systemd` o tarea de Windows que aparecerá en pantalla y pulsa **`i`** (o **`u`** para desinstalar).
 
 ---
 

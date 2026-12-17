@@ -8,19 +8,22 @@ INSTALL_DIR=""
 SYSTEM_SCOPE=0
 FROM_DIR=""
 UNINSTALL=0
+AV_NOTE_MODE="auto"
 
 usage() {
     cat <<'EOF'
 Uso: install.sh [opciones]
 
 Opciones:
-  --version <tag>     Versión a instalar (ej. v0.4.0 o latest). Default: latest
-  --dir <ruta>        Directorio destino del binario (default: ~/.local/bin o /usr/local/bin con --system)
-  --system            Instala en /usr/local/bin (usa sudo si no eres root)
-  --from-dir <ruta>   Instala desde un directorio local con tetherctl-linux-x86_64.tar.gz y SHA256SUMS.txt
-  --uninstall         Desinstala el binario tetherctl del directorio destino
-  --yes               Modo no interactivo
-  -h, --help          Muestra esta ayuda
+  --version <tag>          Versión a instalar (ej. v0.5.0 o latest). Default: latest
+  --dir <ruta>             Directorio destino del binario (default: ~/.local/bin o /usr/local/bin con --system)
+  --system                 Instala en /usr/local/bin (usa sudo si no eres root)
+  --from-dir <ruta>        Instala desde un directorio local con tetherctl-linux-x86_64.tar.gz y SHA256SUMS.txt
+  --include-av-exclusion   Muestra recomendaciones SELinux/AppArmor al instalar (activo por defecto con --system)
+  --no-av-exclusion        Omite recomendaciones SELinux/AppArmor
+  --uninstall              Desinstala el binario tetherctl del directorio destino
+  --yes                    Modo no interactivo
+  -h, --help               Muestra esta ayuda
 EOF
 }
 
@@ -41,6 +44,14 @@ while [ "$#" -gt 0 ]; do
         --from-dir)
             FROM_DIR="${2:?Falta argumento para --from-dir}"
             shift 2
+            ;;
+        --include-av-exclusion)
+            AV_NOTE_MODE="on"
+            shift
+            ;;
+        --no-av-exclusion)
+            AV_NOTE_MODE="off"
+            shift
             ;;
         --uninstall)
             UNINSTALL=1
@@ -208,12 +219,22 @@ fi
 echo "Instalado en: ${INSTALL_DIR}/tetherctl"
 "${INSTALL_DIR}/tetherctl" --version
 
+if [ "$AV_NOTE_MODE" = "on" ] || { [ "$AV_NOTE_MODE" = "auto" ] && [ "$SYSTEM_SCOPE" -eq 1 ]; }; then
+    if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce 2>/dev/null || true)" = "Enforcing" ]; then
+        echo "Nota SELinux (Enforcing): si systemd bloquea el binario, ejecuta: sudo restorecon -v ${INSTALL_DIR}/tetherctl"
+    fi
+    if [ -d "/sys/kernel/security/apparmor" ]; then
+        echo "Nota AppArmor: verifica en /etc/apparmor.d/ si tu perfil restringe servicios systemd personalizados."
+    fi
+fi
+
 case ":${PATH}:" in
     *":${INSTALL_DIR}:"*) ;;
     *)
         echo ""
         echo "Aviso: '${INSTALL_DIR}' no está en tu PATH actual."
-        echo "Añade esta línea a ~/.bashrc o ~/.zshrc:"
+        echo "Para usarlo en esta sesión sin abrir otra terminal, copia y pega:"
         echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+        echo "Para hacerlo permanente en futuras sesiones, añádelo a ~/.bashrc o ~/.zshrc."
         ;;
 esac

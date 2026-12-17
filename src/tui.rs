@@ -45,7 +45,8 @@ use crate::health::{check_health, sanitize_text};
 use crate::remote::{call_remote_rpc, list_configured_endpoints, resolve_remote_target};
 use crate::report::{build_report, render_markdown, write_reports};
 use crate::service::{
-    ServiceKind, ServiceSpec, install_service, render_service_definition, uninstall_service,
+    ServiceKind, ServiceSpec, check_install_service_profile_conflict, install_service,
+    render_service_definition, render_service_summary, uninstall_service,
 };
 use crate::supervisor::{
     CheckStatus, DoctorReport, ProfileRuntimeState, StateStore, TunnelState, clean_local_state,
@@ -3420,10 +3421,11 @@ fn render_service_preview(
         ServiceKind::Watchdog => None,
     };
     match ServiceSpec::build(profile, cfg_path, system_scope, kind, target_probe) {
-        Ok(spec) => render_service_definition(&spec)
-            .lines()
-            .map(ToString::to_string)
-            .collect(),
+        Ok(spec) => {
+            let mut lines = vec![format!("Resumen: {}", render_service_summary(&spec)), String::new()];
+            lines.extend(render_service_definition(&spec).lines().map(ToString::to_string));
+            lines
+        }
         Err(e) => vec![format!("Error generando vista previa: {e}")],
     }
 }
@@ -3437,7 +3439,16 @@ fn open_service_wizard(app: &mut AppState) {
         EndpointSelection::Local => None,
         EndpointSelection::Remote(ep) => Some(ep),
     };
-    let kind = ServiceKind::Tunnel;
+    let kind = if app
+        .cfg
+        .agent
+        .as_ref()
+        .is_some_and(|a| a.profiles.iter().any(|p| p == &profile))
+    {
+        ServiceKind::Agent
+    } else {
+        ServiceKind::Tunnel
+    };
     let system_scope = true;
     let preview_lines =
         render_service_preview(&app.cfg, &app.config_path, &profile, kind, system_scope);
@@ -3458,6 +3469,19 @@ fn spawn_local_service_op(
     system_scope: bool,
     install: bool,
 ) {
+    if install
+        && kind == ServiceKind::Tunnel
+        && let Err(conflict) = check_install_service_profile_conflict(&app.cfg, &profile, false)
+    {
+        app.modal = Some(ModalKind::Error {
+            title: "Perfil supervisado por el agente".to_string(),
+            body: format!(
+                "{}\nSugerencia: pulsa 't' para cambiar Tipo a Agente (`{}`).",
+                conflict.message, conflict.hint
+            ),
+        });
+        return;
+    }
     let cfg_path = app.config_path.clone();
     let probe = match kind {
         ServiceKind::Agent => app.cfg.agent.as_ref().map(|a| (a.ssh_host.clone(), a.ssh_port)),
@@ -4829,7 +4853,7 @@ fn draw_modal(frame: &mut ratatui::Frame, app: &AppState) {
                         "D / g / E / I   : Doctor / Diag pestañas / Remediar remoto / Servicios\n",
                         "L / R / P       : Logs remotos / Reporte (w=save) / Pánico\n",
                         "n / e / r / l   : Nuevo perfil / Editor / Refrescar / Nivel logs (/ buscar)\n",
-                        "q               : Salir\n\n",
+                        "q               : Salir  (Tip: `--agent` ya supervisa [agent].profiles)\n\n",
                         "[Esc / Enter] Cerrar"
                     )
                     .to_string(),

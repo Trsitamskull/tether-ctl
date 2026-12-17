@@ -55,16 +55,23 @@ systemctl disable --now ssh.socket || true
 systemctl enable --now ssh.service
 
 sshd -t
+sshd -T | grep -iE 'clientalive|tcpkeepalive|allowtcpforwarding'
 ufw allow <SSH_PORT>/tcp
 ufw reload
 systemctl restart ssh || systemctl restart sshd
 ss -tlnp | grep sshd
 ```
 
+> **CRÍTICO (cambios Ethernet ↔ Wi-Fi / cortes sin cierre limpio):** `ClientAliveInterval 15` y `ClientAliveCountMax 3` son **obligatorios** en el VPS. Si el VPS queda con `clientaliveinterval 0` (valor por defecto en muchas imágenes Linux), cuando el endpoint pasa de Ethernet a Wi-Fi la sesión SSH vieja queda colgada (*zombi*) reteniendo `127.0.0.1:<REMOTE_BIND_PORT>` y `127.0.0.1:<CONTROL_PORT>`, y bloquea las reconexiones nuevas aunque el equipo vuelva a tener red. Con `ClientAliveInterval 15` + `ClientAliveCountMax 3`, `sshd` libera la sesión muerta en **≤45 segundos** automáticamente.
+
 > **Si el VPS fue creado a mano en el panel web:** `tetherctl cloud` no conoce instancias creadas fuera de su flujo. Al finalizar puedes **(a)** destruirlo desde el panel web del proveedor o **(b)** adoptarlo por CLI con `tetherctl cloud adopt --profile <perfil> --instance-id <INSTANCE_ID>` y luego destruirlo con `tetherctl cloud destroy --profile <perfil> --yes --force`.
 
 #### Opción 2: VPS aprovisionado automáticamente con `tetherctl cloud create`
 Desde **`v0.3.1+`**, `cloud create` configura `cloud-init` automáticamente deshabilitando `ssh.socket`, abriendo `tunnel_ports` en `sshd`/`ufw`, y restringiendo `/root/.ssh/authorized_keys` con `restrict,port-forwarding,permitlisten="127.0.0.1:<p>"` para **`tunnel_ports`**, **`remote_bind`** y **`control_port`** (ej. `9010`).
+
+---
+
+> **Vía rápida (`v0.5.0`, 3 comandos en interno + 2 en externo):** si ya tienes `tether.toml` y tu llave privada, puedes sustituir los pasos manuales de carpetas, `icacls`/`chmod`, `Add-MpPreference`, variables de entorno, `doctor --skip-network` e `install-service` por un solo comando `tetherctl --config <RUTA> setup --token-file <ARCHIVO> --key-from <LLAVE> --system --yes` seguido de `tetherctl up --profile <PERFIL> --system --yes`, y en el equipo externo usar `tetherctl setup-controller --endpoint <NOMBRE> --vps <VPS_IP>:<SSH_PORT> --identity <LLAVE>` + `tetherctl attach --profile <NOMBRE>-local --wait`. Abajo se detalla también el procedimiento paso a paso completo.
 
 ---
 
@@ -117,12 +124,19 @@ Desde **`v0.3.1+`**, `cloud create` configura `cloud-init` automáticamente desh
    cloud_ttl_hours = 0
    auto_destroy_on_stop = false
    ```
-4. Exporta el token, valida con `doctor` e instala **ambos servicios** (o hazlo visualmente en la TUI pulsando **`I`**):
+4. Exporta el token, valida con `doctor` e instala **solo el servicio del agente** (`--agent`) —o deja que **`setup`** haga pasos 2–4 en un comando— porque `tetherctl agent` ya arranca y supervisa automáticamente todos los perfiles listados en `[agent].profiles` (también desde la TUI con **`I`**):
    ```bash
+   # Vía ergonómica en un paso (v0.5.0):
+   printf '%s' '<TOKEN>' > /tmp/tether_tok.txt && chmod 600 /tmp/tether_tok.txt
+   sudo tetherctl --config /etc/tetherctl/tether.toml setup --token-file /tmp/tether_tok.txt --system --yes
+   rm -f /tmp/tether_tok.txt
+
+   # O paso a paso:
    export TETHER_AGENT_TOKEN="<TOKEN>"
    sudo tetherctl --config /etc/tetherctl/tether.toml doctor --profile target-rev
-   sudo tetherctl --config /etc/tetherctl/tether.toml install-service --agent --system
-   sudo tetherctl --config /etc/tetherctl/tether.toml install-service --profile target-rev --system
+   sudo tetherctl --config /etc/tetherctl/tether.toml install-service --agent --system --yes
+   # Nota: NO ejecutes también `install-service --profile target-rev` mientras `target-rev`
+   # esté en `[agent].profiles` (evita doble supervisor compitiendo por el mismo puerto).
 
    sudo systemctl edit tetherctl-agent.service
    # [Service]
@@ -190,16 +204,22 @@ Desde **`v0.3.1+`**, `cloud create` configura `cloud-init` automáticamente desh
    # Copia C:\tetherctl\keys\id_ed25519.pub a /root/.ssh/authorized_keys del VPS.
    ```
 3. Crea `C:\tetherctl\tether.toml` usando rutas absolutas (`C:\\tetherctl\\keys\\id_ed25519` y `C:\\tetherctl\\known_hosts`) idéntico en lógica al Runbook 1.
-4. Fija variables de máquina e instala las tareas programadas `S4U` (también previsualizables en la TUI con **`I`**):
+4. Fija variables de máquina e instala **solo la tarea programada `S4U` del agente** (con **`setup`** en 1 comando o paso a paso; también previsualizable en la TUI con **`I`**):
    ```powershell
+   # Vía ergonómica en un paso (v0.5.0: crea dirs, copia llave con icacls, persiste env Machine, Defender, doctor e install-service --agent):
+   C:\tetherctl\tetherctl.exe --config C:\tetherctl\tether.toml setup --token "<TOKEN>" --key-from "$env:USERPROFILE\Downloads\id_ed25519" --system --yes
+   C:\tetherctl\tetherctl.exe up --profile target-rev --system --yes
+
+   # O paso a paso:
    setx /M TETHER_AGENT_TOKEN "<TOKEN>"
    setx /M TETHER_CONFIG "C:\tetherctl\tether.toml"
    $env:TETHER_AGENT_TOKEN = "<TOKEN>"
    $env:TETHER_CONFIG = "C:\tetherctl\tether.toml"
 
    C:\tetherctl\tetherctl.exe doctor --profile target-rev
-   C:\tetherctl\tetherctl.exe install-service --agent --system
-   C:\tetherctl\tetherctl.exe install-service --profile target-rev --system
+   C:\tetherctl\tetherctl.exe install-service --agent --system --yes
+   # Usa `install-service --profile target-rev --system` únicamente si NO usas `--agent`
+   # o si quitaste `target-rev` de `[agent].profiles`.
    ```
 
 #### Paso 2 (Externo Linux)
@@ -354,11 +374,13 @@ Este runbook cubre el escenario **`PRU-005`**: un equipo Linux preconfigurado **
    sudo tetherctl --config /etc/tetherctl/tether.toml doctor --profile lab-remote-linux --skip-network
    sudo tetherctl --config /etc/tetherctl/tether.toml diag collect --profile lab-remote-linux --reason manual
    ```
-6. **Instalación de servicios `systemd` persistentes (CLI o tecla `I` en TUI):**
+6. **Instalación del servicio `systemd` persistente (CLI o tecla `I` en TUI):**
    ```bash
    sudo tetherctl --config /etc/tetherctl/tether.toml install-service --agent --system --dry-run
    sudo tetherctl --config /etc/tetherctl/tether.toml install-service --agent --system
-   sudo tetherctl --config /etc/tetherctl/tether.toml install-service --profile lab-remote-linux --system
+   # Como `lab-remote-linux` ya está dentro de `[agent].profiles`, `tetherctl-agent` lo inicia
+   # y supervisa automáticamente. No instales `install-service --profile lab-remote-linux`
+   # a la vez salvo que quites el perfil de `[agent].profiles`.
 
    sudo systemctl edit tetherctl-agent.service
    # Añade:
@@ -468,8 +490,9 @@ El JSON y Markdown incluyen `session_started_at`, `session_ended_at`, `effective
 1. **Remoto:** `tetherctl remote --endpoint sede-remota stop --profile lab-remote-linux` (y opcionalmente `uninstall-service ... --yes` si `allow_remote_admin = true`). En el externo detén `attach`.
 2. **Linux entregado (presencial):**
    ```bash
-   sudo tetherctl --config /etc/tetherctl/tether.toml uninstall-service --profile lab-remote-linux --system
    sudo tetherctl --config /etc/tetherctl/tether.toml uninstall-service --agent --system
+   # Si además habías instalado un servicio de perfil suelto (sin [agent].profiles):
+   # sudo tetherctl --config /etc/tetherctl/tether.toml uninstall-service --profile lab-remote-linux --system
    sudo tetherctl clean --all --yes
    sudo tetherctl diag clear --all --yes
    ```

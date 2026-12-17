@@ -188,7 +188,21 @@ pub async fn call_remote_rpc(
     method: &str,
     params: Value,
 ) -> Result<Value> {
-    let token = resolve_agent_token(&target.token_env)?;
+    call_remote_rpc_with_token(target, method, params, None).await
+}
+
+/// Variant of `call_remote_rpc` that accepts an optional explicit in-memory token without
+/// mutating process environment variables.
+pub async fn call_remote_rpc_with_token(
+    target: &RemoteTarget,
+    method: &str,
+    params: Value,
+    token_override: Option<&str>,
+) -> Result<Value> {
+    let token = match token_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => t.to_string(),
+        None => resolve_agent_token(&target.token_env)?,
+    };
 
     let (handle, _disconnect_rx) = connect_russh_session(
         &target.ssh_host,
@@ -235,7 +249,12 @@ pub async fn call_remote_rpc(
     let mut hello_line = String::new();
     let read_res = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut hello_line))
         .await
-        .context("Timeout esperando handshake del agente remoto")??;
+        .with_context(|| {
+            format!(
+                "Timeout esperando handshake del agente remoto en 127.0.0.1:{} del VPS (posible sesión sshd zombi en el VPS tras cambio Wi-Fi/Ethernet si ClientAliveInterval=0; verifica 'sshd -T | grep clientalive' y 'ss -tlnp' en el VPS)",
+                target.control_port
+            )
+        })??;
     if read_res == 0 {
         bail!("El agente remoto cerró la conexión durante handshake");
     }
@@ -268,11 +287,19 @@ pub async fn call_remote_rpc(
         .await;
 
     if let Some(err) = resp.error {
+        let hint_suffix = err
+            .data
+            .as_ref()
+            .and_then(|d| d.get("hint"))
+            .and_then(Value::as_str)
+            .map(|h| format!(" (sugerencia: {})", sanitize_text(h)))
+            .unwrap_or_default();
         bail!(
-            "Error remoto ({}) en '{}': {}",
+            "Error remoto ({}) en '{}': {}{}",
             err.code,
             method,
-            sanitize_text(&err.message)
+            sanitize_text(&err.message),
+            hint_suffix
         );
     }
 

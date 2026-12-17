@@ -36,7 +36,10 @@
    - Remoto (`agent` con `allow_remote_admin = true`): `reload-config`, `set-local-bind`, `set-profile-option`, `restart-profile`, `restart-agent`, `install-service`, `uninstall-service`, `forget-host-key` exigen **`--yes`** (`confirmed: true`); si se omite, el agente responde JSON-RPC `-32002` (`ERR_FORBIDDEN`).
 4. **Inspecciona con `--dry-run` antes de `install-service`** en hosts nuevos para validar la definición `systemd` o XML `schtasks` antes de tocar servicios del sistema.
 5. **Usa `doctor --profile <p> --skip-network --json`** cuando valides un equipo preconfigurado antes de enviarlo a su red definitiva (valida sintaxis TOML, existencia/permisos de `identity_file` y `known_hosts` sin requerir salida al VPS ni al objetivo interno).
-6. **Usa marcadores en cualquier archivo versionado (`<VPS_IP>`, `<INTERNAL_TARGET_IP>`, `<TOKEN>`):** no escribas secretos, contraseñas ni API keys en `tether.toml`, CLI flags ni archivos temporales; léelos únicamente de variables `TETHER_*` o del keyring del SO.
+6. **No dupliques servicios `--agent` y `--profile <p>`:** cuando `<p>` figura en `[agent].profiles`, `tetherctl agent` ya arranca y supervisa su túnel automáticamente. Instala únicamente `install-service --agent` (desde `v0.5.0`, `install-service --profile <p>` falla con código `-32002` + `hint: "install-service --agent --system"`, y `run_supervisor` usa `state/<p>.lock` para salir limpio si hay otro supervisor activo).
+7. **Prefiere el flujo ergonómico `setup` / `setup-controller` (`v0.5.0`)** sobre secuencias manuales largas de `icacls`/`setx`/`mkdir`/`install-service` cuando exista un `tether.toml` base o configures un controlador nuevo.
+8. **Verifica keepalives del VPS en despliegues manuales (`ClientAliveInterval 15`):** siempre que el relay VPS NO haya sido creado con `tetherctl cloud create`, confirma con `sshd -T | grep -i clientalive` que `clientaliveinterval` sea `15` (y `clientalivecountmax 3`, **nunca `0`**). Si queda en `0`, un cambio Ethernet ↔ Wi-Fi o corte ISP deja sesiones `sshd-session` zombis reteniendo `:9000`/`:9010` y bloqueando la reconexión automática del endpoint.
+9. **Usa marcadores en cualquier archivo versionado (`<VPS_IP>`, `<INTERNAL_TARGET_IP>`, `<TOKEN>`):** no escribas secretos, contraseñas ni API keys en `tether.toml`, CLI flags ni archivos temporales persistentes; léelos únicamente de variables `TETHER_*`, `--token-file` o del keyring del SO.
 
 ### 1.2 Códigos de salida (`ExitCode`)
 
@@ -290,14 +293,16 @@ Todo bloque en [`src/config.rs`](../src/config.rs) usa `#[serde(deny_unknown_fie
 | --- | --- | --- |
 | `tetherctl tui` | Lanza TUI interactiva completa | Uso humano interactivo. En scripts **nunca** invocar |
 | `tetherctl init [--out tether.toml]` | Wizard interactivo CLI que valida y escribe `tether.toml` | Crear config guiada sin TTY |
-| `tetherctl up -p <p>` | Supervisa túnel `-L`/`-R` (`-N`), backoff `3..30s` ±20% jitter, watchdog `20s×3`, dispara `diag` en fallo | Uso directo o como `ExecStart` de servicio OS |
+| `tetherctl setup [-p <p>] [--token T \| --token-file f] [--key-from k] [--system] [--yes] [--json]` | Crea dirs (`keys/`), copia/asegura llave (`chmod 600`/`icacls`), inicializa `known_hosts`, persiste env (`override.conf`/`Machine`+Defender), corre `doctor --skip-network` e instala idempotente `--agent` o `--profile` | Despliegue completo en 1 comando en endpoint Linux/Windows |
+| `tetherctl setup-controller --endpoint E --vps H:P --identity K [--token T \| --token-file f] [--local-bind 127.0.0.1:8080] [--remote-bind 127.0.0.1:9000] [--health-url U] [--yes] [--json]` | Crea/actualiza `[endpoints.E]` + `[profiles.E-local]` (sin escribir token en TOML) y prueba `remote status` | Configurar controlador externo en 1 comando |
+| `tetherctl up -p <p> [--system] [--yes]` | Supervisa túnel `-L`/`-R` (`-N`) con `state/<p>.lock`, backoff `3..30s` ±20% jitter, watchdog `20s×3`, captura `stderr_tail` y dispara `diag`. Con `--system` instala si falta, inicia servicio OS y muestra tabla tras 5s | Uso directo, arranque en `--system` o `ExecStart` |
 | `tetherctl attach -p <p> [--wait] [--timeout 120]` | Verifica vía `direct-tcpip` que `<vps>:<remote_bind>` escucha antes de levantar `-L` | Controlador externo (`mode="local"`). Ej: `tetherctl attach -p lab-http --wait --timeout 120` |
-| `tetherctl status [-p <p>] [--json] [--tui] [--refresh-secs 2]` | Estado, modo, binds, `active_tunnel_port`, PID, uptime, `restart_count`, último health | Monitoreo periódico: `tetherctl status --json` |
+| `tetherctl status [-p <p>] [--json] [--tui] [--refresh-secs 2]` | JSON prioriza `profile`, `state`, `control_channel_connected` (con fallback a `state/agent.json`), `http_status`, `tunnel_pid`, `recent_errors` (incluyendo `stderr_tail`) y `restart_count` | Monitoreo periódico: `tetherctl status --json` |
 | `tetherctl health -p <p> [--json]` | `GET` a `health_url` capturando solo status HTTP, latencia ms y cabeceras `Server`/`X-Powered-By`/`Content-Type` | Verificación rápida (exit `0` ok / `2` fallo): `tetherctl health -p lab-http --json` |
 | `tetherctl doctor -p <p> [--skip-network\|--offline] [--json]` | Checks: `config`, `identity_file`, `known_hosts`, `dns`, `ssh_tcp` (`tunnel_ports`), `reverse_target`, `health_url`, `cloud_ttl`, `cloud_budget` | Preflight online o pre-entrega offline (`--skip-network --json`) |
 | `tetherctl report -p <p> [--out file.md] [--json file.json] [--no-probe] [--pru-id ID]` | Genera reporte MD/JSON con `session_started_at`, `session_ended_at`, `effective_uptime`, `reconnect_count`, `tunnel_port_active`, `sanitized_payload_sha256` y `registro_pruebas_row` | Evidencia final: `tetherctl report -p lab-http --pru-id PRU-005 --out r.md --json r.json` |
 | `tetherctl clean [-p <p>] [--all] [--yes]` | Borra `state/<p>.json`, `state/cloud-<p>.json` y logs antiguos (nunca toca VPS) | Limpieza final en ambos equipos: `tetherctl clean --all --yes` |
-| `tetherctl install-service [-p <p>\|--agent] [--watchdog] [--system] [--dry-run]` | Genera e instala unidad `systemd` (con `ExecStartPre nc -z`) o Task Scheduler XML (`BootTrigger` + `S4U` con `--system`) | Persistencia multi-semana: primero `--dry-run`, luego `--system` |
+| `tetherctl install-service [-p <p>\|--agent] [--watchdog] [--system] [--dry-run] [--print-xml] [--force] [--yes] [--json]` | `--dry-run` muestra resumen en 1 línea (`--print-xml` imprime XML/unidad). Rechaza `-p <p>` si `<p>` está en `[agent].profiles` con `-32002` + `hint: "install-service --agent --system"` salvo `--force` | Persistencia multi-semana: primero `--dry-run`, luego `--system --yes` |
 | `tetherctl uninstall-service [-p <p>\|--agent] [--watchdog] [--system]` | Para, deshabilita y borra servicio `systemd` o tarea programada | Desmontaje del servicio persistente |
 
 ### 4.2 Diagnóstico offline (`tetherctl diag ...`)
@@ -335,7 +340,7 @@ Si omites `-e/--endpoint` en `remote`, resuelve automáticamente `profile.remote
 | **Admin (`+ --yes`)** | `remote reload-config [-e E] --yes [--json]` | Valida estrictamente nuevo `tether.toml` remoto y reinicia workers atómicamente |
 | **Admin (`+ --yes`)** | `remote restart-profile [-e E] [-p P] --yes [--json]` | Reinicia worker del perfil remoto |
 | **Admin (`+ --yes`)** | `remote restart-agent [-e E] --yes [--json]` | Recarga config y fuerza reconexión del canal `-R` del agente |
-| **Admin (`+ --yes`)** | `remote install-service / uninstall-service [-e E] [-p P] [--agent] [--system] --yes [--json]` | Instala o desinstala servicio `systemd`/Task Scheduler en el remoto |
+| **Admin (`+ --yes`)** | `remote install-service / uninstall-service [-e E] [-p P] [--agent] [--system] [--force] --yes [--json]` | Instala (con guardia `-32002` + `hint` salvo `--force`) o desinstala servicio en el remoto |
 | **Admin (`+ --yes`)** | `remote forget-host-key [-e E] --host <VPS_IP> --yes [--json]` | Elimina entradas antiguas de `known_hosts` del remoto tras reconstruir VPS |
 | **Cloud (`allow_remote_destroy`)** | `remote destroy-cloud [-e E] [-p P] --yes [--json]` | Ordena al remoto destruir su instancia cloud |
 
@@ -354,7 +359,7 @@ Si omites `-e/--endpoint` en `remote`, resuelve automáticamente `profile.remote
 
 ---
 
-## 5. Referencia completa de la TUI (`v0.4.0`) — Paneles, 27 comandos de Paleta y Modales
+## 5. Referencia completa de la TUI (`v0.5.0`) — Paneles, 27 comandos de Paleta y Modales
 
 Cuando un agente asista a un operador humano en consola (`tetherctl` o `tetherctl tui`), esta es la especificación exacta de [`src/tui.rs`](../src/tui.rs):
 
@@ -421,6 +426,7 @@ EOF
 systemctl disable --now ssh.socket || true
 systemctl enable --now ssh.service
 sshd -t
+sshd -T | grep -iE 'clientalive|allowtcpforwarding'   # obligatorio: clientaliveinterval 15 (nunca 0)
 ufw allow <SSH_PORT>/tcp && ufw reload
 systemctl restart ssh || systemctl restart sshd
 ss -tlnp | grep sshd
@@ -502,10 +508,10 @@ remote_agent = "endpoint-interno"
 
 #### Pasos específicos por combinación
 - **Caso 1 (Linux → Linux):**
-  - Interno: `install.sh --system --yes` → llaves en `/etc/tetherctl/keys/` → `doctor --profile target-rev` → `install-service --agent --system` + `--profile target-rev --system` → drop-in `Environment="TETHER_AGENT_TOKEN=<TOKEN>"` en `tetherctl-agent.service.d/override.conf` (`0600`).
+  - Interno: `install.sh --system --yes` → llaves en `/etc/tetherctl/keys/` → `doctor --profile target-rev` → `install-service --agent --system` (solo `--agent`; ya supervisa `target-rev` por `[agent].profiles`) → drop-in `Environment="TETHER_AGENT_TOKEN=<TOKEN>"` en `tetherctl-agent.service.d/override.conf` (`0600`).
   - Externo: `export TETHER_AGENT_TOKEN="<TOKEN>"` → `remote --endpoint endpoint-interno status --json` → `attach -p salto-local --wait --timeout 120` → `curl -i http://127.0.0.1:<LOCAL_BIND_PORT>/...` → `report -p salto-local --pru-id PRU-001`.
 - **Caso 2 (Windows → Linux):**
-  - Interno Windows (PowerShell Admin): `install.ps1 -System` → `Unblock-File` + `Add-MpPreference` → `icacls` sobre llave `C:\tetherctl\keys\id_ed25519` (`SYSTEM:(R)` + usuario) → `setx /M TETHER_AGENT_TOKEN` y `setx /M TETHER_CONFIG` → `C:\tetherctl\tetherctl.exe doctor -p target-rev` → `install-service --agent --system` + `--profile target-rev --system` (Scheduled Tasks `BootTrigger` + `S4U`, sin sesión abierta).
+  - Interno Windows (PowerShell Admin): `install.ps1 -System` → `Unblock-File` + `Add-MpPreference` → `icacls` sobre llave `C:\tetherctl\keys\id_ed25519` (`SYSTEM:(R)` + usuario) → `setx /M TETHER_AGENT_TOKEN` y `setx /M TETHER_CONFIG` → `C:\tetherctl\tetherctl.exe doctor -p target-rev` → `install-service --agent --system` (Scheduled Task `BootTrigger` + `S4U` sin sesión abierta; **no** duplicar `--profile target-rev` si ya está en `[agent].profiles`).
   - Externo Linux: idéntico al Caso 1.
 - **Caso 3 (Windows → Windows):**
   - Interno Windows: idéntico al Caso 2.
@@ -544,7 +550,7 @@ sudo tetherctl --config /etc/tetherctl/tether.toml diag collect --profile lab-re
 
 sudo tetherctl --config /etc/tetherctl/tether.toml install-service --agent --system --dry-run
 sudo tetherctl --config /etc/tetherctl/tether.toml install-service --agent --system
-sudo tetherctl --config /etc/tetherctl/tether.toml install-service --profile lab-remote-linux --system
+# No duplicar `--profile lab-remote-linux` si ya figura en `[agent].profiles`.
 
 sudo mkdir -p /etc/systemd/system/tetherctl-agent.service.d
 printf '[Service]\nEnvironment="TETHER_AGENT_TOKEN=<TOKEN>"\n' | sudo tee /etc/systemd/system/tetherctl-agent.service.d/override.conf >/dev/null
@@ -597,8 +603,9 @@ sudo systemctl daemon-reload && sudo systemctl restart tetherctl-agent.service
 1. **Desde externo:** `tetherctl remote --endpoint sede-remota stop --profile lab-remote-linux` (y opcionalmente `uninstall-service --yes` si `allow_remote_admin = true`); detener `attach` local.
 2. **En endpoint entregado:**
    ```bash
-   sudo tetherctl --config /etc/tetherctl/tether.toml uninstall-service --profile lab-remote-linux --system
    sudo tetherctl --config /etc/tetherctl/tether.toml uninstall-service --agent --system
+   # Si además existía un servicio suelto de perfil:
+   # sudo tetherctl --config /etc/tetherctl/tether.toml uninstall-service --profile lab-remote-linux --system
    sudo tetherctl clean --all --yes
    sudo tetherctl diag clear --all --yes
    ```
@@ -618,6 +625,7 @@ sudo systemctl daemon-reload && sudo systemctl restart tetherctl-agent.service
 | `KeyChanged` en `known_hosts` | VPS recreado con misma IP | Verificar huella y `remote forget-host-key --host <VPS_IP> --yes` |
 | `Permission denied` o `~` en `SYSTEM`/`S4U` | Permisos abiertos o expansión `~` en perfil sistema | Usar rutas absolutas (`/etc/tetherctl/...` o `C:\tetherctl\...`), `chmod 600` / `icacls` |
 | `ExecStartPre` falla en `systemd` | Falta binario `nc` | Instalar `netcat-openbsd` / `nmap-ncat` |
+| `Timeout esperando handshake del agente` / `tcpip-forward rechazado` tras cambio Ethernet ↔ Wi-Fi | `ClientAliveInterval 0` en VPS mantuvo sesiones `sshd-session` zombis reteniendo `:9000`/`:9010` | En el VPS: añadir `ClientAliveInterval 15`, `ClientAliveCountMax 3` y `TCPKeepAlive yes`, validar `sshd -t && systemctl reload ssh`, y terminar solo los `sshd-session` zombis que retenían `ss -tlnp \| grep -E ':(9000\|9010)'` |
 
 ---
 

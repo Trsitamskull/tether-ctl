@@ -30,12 +30,15 @@ use crate::rpc::{
     HelloParams, MAX_RPC_LINE_BYTES, PROTOCOL_VERSION, RpcRequest, RpcResponse,
     constant_time_token_eq, decode_request, encode_frame, resolve_agent_token,
 };
-use crate::service::{ServiceKind, install_service, uninstall_service};
+use crate::service::{
+    ServiceKind, check_install_service_profile_conflict,
+    cleanup_conflicting_agent_profile_services, install_service, uninstall_service,
+};
 use crate::ssh::run_control_reverse_tunnel;
 use crate::supervisor::{
-    BackoffSchedule, StateStore, default_state_dir, is_pid_alive, load_or_default_state,
-    read_recent_log_lines, resolve_base_data_dir, run_doctor, spawn_detached_supervisor,
-    stop_profile_tunnel,
+    BackoffSchedule, StateStore, default_state_dir, effective_control_channel_connected,
+    is_pid_alive, load_or_default_state, read_recent_log_lines, resolve_base_data_dir,
+    run_doctor, spawn_detached_supervisor, stop_profile_tunnel,
 };
 
 /// Persistent runtime state written to `state/agent.json` for local TUI inspection.
@@ -705,7 +708,9 @@ async fn handle_status(id: Value, params: &Value, ctx: &AgentContext) -> RpcResp
         {
             continue;
         }
-        let runtime = load_or_default_state(&tunnel_store, name, prof);
+        let mut runtime = load_or_default_state(&tunnel_store, name, prof);
+        runtime.control_channel_connected =
+            effective_control_channel_connected(&runtime, agent_state.as_ref());
         let cloud = cloud_store.load_state(name);
         profiles_out.push(serde_json::json!({
             "profile": name,
@@ -1322,11 +1327,18 @@ async fn handle_install_service_rpc(
         .get("system")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let force = params
+        .get("force")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let cfg = ctx.cfg.lock().await.clone();
     let (kind, name, probe) = if is_agent {
         let Ok(ag) = cfg.require_agent() else {
             return RpcResponse::err(id, ERR_OP_FAILED, "Falta sección [agent]");
         };
+        if force {
+            let _ = cleanup_conflicting_agent_profile_services(&cfg, system);
+        }
         (
             ServiceKind::Agent,
             "agent".to_string(),
@@ -1343,6 +1355,17 @@ async fn handle_install_service_rpc(
                 format!("Perfil '{pname}' no existe"),
             );
         };
+        if let Err(conflict) = check_install_service_profile_conflict(&cfg, &pname, force) {
+            return RpcResponse::err_with_data(
+                id,
+                conflict.code,
+                conflict.message,
+                serde_json::json!({
+                    "hint": conflict.hint,
+                    "profile": pname,
+                }),
+            );
+        }
         (
             ServiceKind::Tunnel,
             pname,
@@ -1803,6 +1826,24 @@ mod tests {
         assert!(audit_body.contains("set_local_bind"));
         assert!(audit_body.contains("set_profile_option"));
         assert!(!audit_body.contains("secret-agent-token"));
+
+        // install_service for profile already listed in [agent].profiles -> -32002 with hint
+        let dup_service = rpc_roundtrip(
+            &mut r,
+            &mut w,
+            RpcRequest::new(
+                5,
+                "install_service",
+                serde_json::json!({"profile": "lab-http", "system": true, "confirmed": true}),
+            ),
+        )
+        .await;
+        let err = dup_service.error.expect("Debe rechazar perfil duplicado");
+        assert_eq!(err.code, ERR_FORBIDDEN);
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d.get("hint")).and_then(Value::as_str),
+            Some("install-service --agent --system")
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

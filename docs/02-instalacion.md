@@ -24,11 +24,11 @@ El instalador oficial `install.ps1` descarga el ZIP, **verifica `SHA256SUMS.txt`
    ```powershell
    tetherctl --version
    ```
-   *(Nota: `install.ps1` añade la ruta también a la sesión actual; si abres otra consola nueva ya quedará disponible en tu usuario).*
+   *(Nota: `install.ps1` añade la ruta al registro del usuario/sistema y al final imprime un one-liner listo para copiar si tu ventana de consola todavía no actualizó `$env:Path`: `$env:Path = [Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [Environment]::GetEnvironmentVariable("Path","User")`.)*
 
 #### Instalación global en `C:\tetherctl\` (OBLIGATORIA si usarás servicios en segundo plano sin sesión / `S4U`)
 1. Abre **PowerShell como Administrador** (clic derecho en el menú Inicio → *Terminal (Administrador)* o *Windows PowerShell (Administrador)*).
-2. Descarga y ejecuta con `-ExecutionPolicy Bypass` (sin variables intermedias ni comillas anidadas):
+2. Descarga y ejecuta con `-ExecutionPolicy Bypass` (sin variables intermedias ni comillas anidadas; `-System` además aplica por defecto `Add-MpPreference` para excluir `C:\tetherctl` en Windows Defender salvo que pases `-NoDefenderExclusion`):
    ```powershell
    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing "https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1" -OutFile "$env:TEMP\install-tetherctl.ps1"; powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\install-tetherctl.ps1" -System
    ```
@@ -104,18 +104,19 @@ unzip -o tetherctl-windows-x86_64.zip -d "$DEST"
 ---
 
 ### Permisos de llaves SSH, SmartScreen y Windows Defender
-Si descargas manualmente el `.exe` o instalarás servicios en segundo plano (`S4U` / `--system`):
+*(Si descargas manualmente el `.exe` o instalarás servicios en segundo plano (`S4U` / `--system`), puedes dejar que **`tetherctl setup --system`** haga estos pasos automáticamente, o ejecutarlos a mano:)*
 ```powershell
 # 1. Quitar marca de descarga de Internet (evita advertencias SmartScreen):
 Unblock-File -Path "C:\tetherctl\tetherctl.exe"
 
-# 2. (Opcional en equipos administrados) Excluir C:\tetherctl de escaneo continuo de Defender:
+# 2. (Incluido en install.ps1 -System salvo -NoDefenderExclusion) Excluir C:\tetherctl en Defender:
 Add-MpPreference -ExclusionPath "C:\tetherctl"
 
 # 3. Restringir lectura de llave privada SSH (equivalente Windows a chmod 600):
 New-Item -ItemType Directory -Force -Path "C:\tetherctl\keys" | Out-Null
 icacls "C:\tetherctl\keys\id_ed25519" /inheritance:r /grant:r "SYSTEM:(R)" "$($env:USERNAME):(R)"
 ```
+*(En Linux, `install.sh --system` incluye `--include-av-exclusion` por defecto para recordar `restorecon` en SELinux `Enforcing` o perfiles AppArmor; puedes omitirlo con `--no-av-exclusion`).*
 *(Si Windows muestra el cuadro de **Windows Defender SmartScreen** al abrirlo por primera vez en modo gráfico, pulsa **Más información → Ejecutar de todas formas**, o usa `Unblock-File` / `install.ps1` que ya lo ejecuta).*
 
 ---

@@ -19,9 +19,15 @@ Si prefieres la interfaz visual usa **`tetherctl`** (o **`tetherctl tui`**). Si 
 - **Para qué sirve:** asistente paso a paso por consola que te pregunta modo (`local`/`reverse`), IP/puerto del VPS, usuario, ruta de llave, `local_bind`, `remote_bind`, `health_url` y TTL, y escribe un `tether.toml` válido.
 - **En la TUI:** pulsa `n`.
 
-### `tetherctl up --profile <nombre>`
-- **Para qué sirve:** levanta el túnel del perfil (`local` `-L` o `reverse` `-R`) y lo mantiene vivo supervisado con backoff exponencial (±20% jitter) y watchdog anti-zombi cada `check_interval_secs`.
-- **Cuándo usarlo:** normalmente en modo daemon o dentro de un servicio; en pruebas directas también corre en primer plano.
+### `tetherctl up --profile <nombre> [--system] [--yes]`
+- **Para qué sirve:** levanta el túnel del perfil (`local` `-L` o `reverse` `-R`) y lo mantiene vivo supervisado con backoff exponencial (±20% jitter) y watchdog anti-zombi cada `check_interval_secs`. Desde `v0.5.0` crea un lockfile exclusivo `state/<perfil>.lock` para impedir supervisores duplicados.
+- **Con `--system`:** instala (si falta) el servicio persistente adecuado (`--agent` si el perfil está en `[agent].profiles`, o el servicio del perfil en caso contrario), arranca la tarea/unidad del sistema y muestra el estado tras 5 segundos.
+
+### `tetherctl setup --config <ruta> [--profile <p>] [--token <T> | --token-file <f>] [--key-from <k>] [--system] [--yes] [--json]`
+- **Para qué sirve:** configura un endpoint completo de forma idempotente en un paso: crea directorios (`keys/`), copia y aplica permisos estrictos (`chmod 600` / `icacls`) a la llave privada, inicializa `known_hosts`, persiste `TETHER_CONFIG` y el token en el sistema (drop-in `systemd` `0600` o variable `Machine` en Windows + exclusión Defender, **nunca** en `tether.toml`), ejecuta `doctor --skip-network` e instala únicamente el servicio correcto (limpiando servicios duplicados si `--agent` ya supervisa el perfil).
+
+### `tetherctl setup-controller --endpoint <e> --vps <host:port> --identity <ruta> [--token <T> | --token-file <f>] [--local-bind 127.0.0.1:8080] [--remote-bind 127.0.0.1:9000] [--health-url <url>] [--yes] [--json]`
+- **Para qué sirve:** configura este equipo externo en un solo comando creando/actualizando `[endpoints.<e>]` y `[profiles.<e>-local]` en `tether.toml` (sin guardar el token en disco), prueba `remote --endpoint <e> status` si dispone de token e imprime el comando `attach --wait` listo para ejecutar.
 
 ### `tetherctl attach --profile <nombre> [--wait] [--timeout 120]`
 - **Para qué sirve:** pensado para perfiles en modo **`local` (`-L`)**. Antes de abrir tu puerto local, pregunta al VPS si el equipo remoto ya está escuchando en `remote_bind`.
@@ -29,7 +35,8 @@ Si prefieres la interfaz visual usa **`tetherctl`** (o **`tetherctl tui`**). Si 
 - **En la TUI:** pulsa `a` o `: attach`.
 
 ### `tetherctl status [--profile <nombre>] [--json] [--tui] [--refresh-secs 2]`
-- **Para qué sirve:** muestra tabla con `PROFILE`, `MODE`, `LOCAL_BIND`, `REMOTE_BIND`, `PORT` activo, `PID`, `UPTIME`, `STATE`, `LAST_HEALTH` y `HTTP_STATUS`. Con `--json` devuelve datos estructurados para scripts.
+- **Para qué sirve:** muestra tabla con `PROFILE`, `MODE`, `LOCAL_BIND`, `REMOTE_BIND`, `PORT` activo, `PID`, `UPTIME`, `STATE`, `LAST_HEALTH` y `HTTP_STATUS`.
+- **Con `--json` (`v0.5.0`):** devuelve primero los campos clave (`profile`, `state`, `control_channel_connected` con fallback desde `state/agent.json`, `http_status`, `tunnel_pid`, `recent_errors` con `stderr_tail` sanitizado y `restart_count`) seguidos del detalle técnico.
 
 ### `tetherctl health --profile <nombre> [--json]`
 - **Para qué sirve:** ejecuta un `GET` HTTP contra `health_url`, mide latencia en milisegundos, muestra código HTTP (`200`, `302`, `502`, etc.) y **solo cabeceras no sensibles** (`Server`, `X-Powered-By`, `Content-Type`). **Nunca imprime cuerpos HTML ni cookies.**
@@ -109,10 +116,13 @@ Si omites `--endpoint`, usa automáticamente el `remote_agent` del perfil (o el 
 
 ## 4. Servicios persistentes (`install-service` / `uninstall-service`)
 
-### `tetherctl install-service [--profile <p> | --agent] [--watchdog] [--system] [--dry-run]`
+> **Regla importante si usas `[agent]`:** `tetherctl agent` arranca y supervisa automáticamente todos los perfiles incluidos en `[agent].profiles`. Por eso, instala **solo** `install-service --agent` y **no** instales también `install-service --profile <p>` para esos mismos perfiles: desde `v0.5.0`, intentar `install-service --profile <p>` cuando `<p>` está en `[agent].profiles` falla explícitamente con código `-32002` y sugerencia `install-service --agent --system` (salvo `--force`), además de existir `lockfile` exclusivo en `run_supervisor`.
+
+### `tetherctl install-service [--profile <p> | --agent] [--watchdog] [--system] [--dry-run] [--print-xml] [--force] [--yes] [--json]`
 - **Linux (`systemd`):** crea unidad en `/etc/systemd/system/` (con `--system`) o `~/.config/systemd/user/` con `After=network-online.target`, `ExecStartPre` esperando salida TCP al VPS, `Restart=always`, `RestartSec=5`, recarga `daemon-reload` y habilita al arranque.
 - **Windows (`Task Scheduler`):** registra tarea XML con `<BootTrigger>` y `<LogonType>S4U</LogonType>` (con `--system`, corre tras reiniciar aunque nadie haya iniciado sesión) o `<LogonTrigger>`.
-- **`--dry-run`:** imprime exactamente el archivo que va a crear sin modificar el sistema.
+- **`--dry-run`:** muestra un resumen legible en una línea de la tarea/unidad a crear sin modificar el sistema. Añade **`--print-xml`** para ver el archivo XML / `systemd` completo.
+- **`--force`:** fuerza la instalación por perfil (o limpia tareas de perfil redundantes al instalar `--agent`).
 - **En la TUI:** pulsa `I` (`service-manager`).
 
 ### `tetherctl uninstall-service [--profile <p> | --agent] [--watchdog] [--system]`

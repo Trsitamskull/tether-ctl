@@ -61,11 +61,109 @@ pub enum Commands {
         refresh_secs: u64,
     },
 
-    /// Levanta y supervisa el túnel SSH definido en un perfil
+    /// Levanta y supervisa el túnel SSH definido en un perfil (o instala/arranca el servicio con --system)
     Up {
         /// Nombre del perfil en tether.toml
         #[arg(short, long, env = "TETHER_PROFILE")]
         profile: Option<String>,
+
+        /// Instala (si falta) e inicia el servicio persistente del sistema, mostrando estado tras 5s
+        #[arg(long)]
+        system: bool,
+
+        /// Confirma automáticamente la instalación del servicio con --system
+        #[arg(long)]
+        yes: bool,
+    },
+
+    /// Configura directorios, llaves, variables de entorno, doctor offline y servicio persistente en un paso
+    Setup {
+        /// Perfil principal a verificar (por defecto TETHER_PROFILE o único perfil en tether.toml)
+        #[arg(short, long, env = "TETHER_PROFILE")]
+        profile: Option<String>,
+
+        /// Token compartido del agente (se persiste en variable de sistema / drop-in systemd, NUNCA en tether.toml)
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Ruta a un archivo temporal con el token del agente (evita exponerlo en líneas de comandos)
+        #[arg(long, conflicts_with = "token")]
+        token_file: Option<PathBuf>,
+
+        /// Ruta a la llave privada SSH existente para copiar y aplicar permisos estrictos
+        #[arg(long)]
+        key_from: Option<PathBuf>,
+
+        /// Instala a nivel de sistema (root/Administrador: /etc/tetherctl o C:\tetherctl + S4U/systemd)
+        #[arg(long)]
+        system: bool,
+
+        /// Confirma acciones sin preguntar
+        #[arg(long)]
+        yes: bool,
+
+        /// Emite resumen estructurado en JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Configura este equipo externo como controlador ([endpoints.<e>] + perfil <e>-local) en un paso
+    SetupController {
+        /// Nombre lógico del endpoint remoto (ej. sede-a)
+        #[arg(long)]
+        endpoint: String,
+
+        /// Host o host:puerto del VPS relay (ej. <VPS_IP>:8080)
+        #[arg(long)]
+        vps: String,
+
+        /// Usuario SSH en el VPS
+        #[arg(long, default_value = "root")]
+        vps_user: String,
+
+        /// Ruta a la llave privada SSH local hacia el VPS
+        #[arg(long)]
+        identity: String,
+
+        /// Ruta alternativa a known_hosts
+        #[arg(long)]
+        known_hosts: Option<String>,
+
+        /// Puerto del canal de control del agente en loopback del VPS
+        #[arg(long, default_value_t = 9010)]
+        control_port: u16,
+
+        /// Token compartido para verificar `remote status` inmediatamente (no se guarda en tether.toml)
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Archivo con el token compartido para verificar `remote status` sin exponerlo en argv
+        #[arg(long, conflicts_with = "token")]
+        token_file: Option<PathBuf>,
+
+        /// Bind local en este controlador (ej. 127.0.0.1:8080)
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        local_bind: String,
+
+        /// Bind remoto en loopback del VPS (ej. 127.0.0.1:9000)
+        #[arg(long, default_value = "127.0.0.1:9000")]
+        remote_bind: String,
+
+        /// URL HTTP local de health check (opcional)
+        #[arg(long)]
+        health_url: Option<String>,
+
+        /// Nombre de agente lógico si difiere de --endpoint
+        #[arg(long)]
+        remote_agent: Option<String>,
+
+        /// Sobrescribe entradas existentes sin confirmación interactiva
+        #[arg(long)]
+        yes: bool,
+
+        /// Emite el resultado en JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Adjunta un perfil local (-L) verificando antes que el remoto esté empujando el túnel en el VPS
@@ -188,13 +286,29 @@ pub enum Commands {
         #[arg(long, conflicts_with = "agent")]
         watchdog: bool,
 
-        /// Instala el servicio del agente de control (`tetherctl agent`)
+        /// Instala el servicio del agente de control (`tetherctl agent`, que ya supervisa automáticamente [agent].profiles)
         #[arg(long, conflicts_with = "watchdog")]
         agent: bool,
 
-        /// Muestra la definición generada sin instalarla
+        /// Muestra un resumen de la definición generada sin instalarla (usa --print-xml para ver el archivo completo)
         #[arg(long)]
         dry_run: bool,
+
+        /// Fuerza la instalación aun si el perfil está en [agent].profiles (o limpia tareas duplicadas con --agent)
+        #[arg(long)]
+        force: bool,
+
+        /// Imprime la unidad systemd o XML completo de Task Scheduler en --dry-run
+        #[arg(long)]
+        print_xml: bool,
+
+        /// Omite la confirmación interactiva al instalar con --system
+        #[arg(long)]
+        yes: bool,
+
+        /// Emite errores estructurados (código -32002 + hint) o resumen en JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Detiene y elimina el servicio persistente del perfil (o del agente)
@@ -432,6 +546,8 @@ pub enum RemoteCommands {
         agent: bool,
         #[arg(long)]
         system: bool,
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         yes: bool,
         #[arg(long)]

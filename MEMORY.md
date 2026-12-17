@@ -5,9 +5,9 @@
 ---
 
 ## 1. Estado actual del proyecto
-- **Versión activa:** `0.4.0` (`Cargo.toml`, `CHANGELOG.md`, `README.md`, `tether.toml.example`).
+- **Versión activa:** `0.5.0` en local ("Setup ergonómico", pendiente de commit/release; última tag publicada en GitHub: `v0.4.0` en `0bd584c`, con corrección de docs en `8949b1f`).
 - **Repositorio:** `Trsitamskull/tether-ctl` (rama principal `main`, licencia MIT).
-- **CI verificado en `v0.4.0` (`bff26b7`, run `49977741434`):** verde en `ubuntu-latest` y `windows-latest` (`cargo fmt --check`, `clippy -D warnings`, `cargo test --locked`, builds estáticos, empaquetado `.deb`/`.rpm` y smoke tests de `scripts/install.sh` y `scripts/install.ps1`).
+- **CI verificado en `v0.4.0` (`0bd584c`, run `49980686947`):** verde 5/5 jobs en `ubuntu-latest` y `windows-latest` (`cargo fmt --check`, `clippy -D warnings`, `cargo test --locked`, builds estáticos, empaquetado `.deb`/`.rpm` y smoke tests de `scripts/install.sh` y `scripts/install.ps1`).
 - **Instaladores endurecidos:** `scripts/install.ps1` en ASCII puro (compatible PS 5.1 + PS 7, TLS 1.2, retry, reemplazo `.old` en caliente, `Unblock-File`, PATH Machine/User + sesión actual, test negativo de SHA-256) y `scripts/install.sh` con reemplazo atómico (`.new` + `mv -f`) y test negativo en CI.
 - **Manual autocontenido para agentes:** `docs/09-guia-para-agentes-ia.md` ampliado en profundidad con instalación Linux/Windows/USB, esquemas `tether.toml`/CLI (todos los subcomandos + `remote` + `cloud` + `diag`), guía completa de TUI (27 comandos de paleta y modales), JSON-RPC/disco y todos los playbooks de laboratorio (`2×2` OS + `PRU-005` + Apéndice).
 - **Releases previos verificados en GitHub:** `v0.3.0`, `v0.3.1`, `v0.3.2` (todos con binario estático Linux musl + Windows MSVC `+crt-static` + `SHA256SUMS.txt`). En `v0.4.0` se añaden paquetes `.deb` / `.rpm` e instaladores `install.sh` / `install.ps1`.
@@ -26,16 +26,17 @@
 
 ---
 
-## 3. Mapa rápido de arquitectura (`v0.4.0`)
-- **`src/main.rs` + `src/cli.rs`:** entrada CLI/TUI; arranque zero-config en TUI si falta `tether.toml`.
+## 3. Mapa rápido de arquitectura (`v0.5.0`)
+- **`src/main.rs` + `src/cli.rs`:** entrada CLI/TUI; arranque zero-config en TUI si falta `tether.toml`; `setup`, `setup-controller`, `up --system`, `install-service --dry-run/--print-xml/--force`, y `StatusJsonEntry` con campos clave primero.
+- **`src/setup.rs`:** flujo idempotente `tetherctl setup` (dirs, copia de llaves + `chmod 600`/`icacls`, `known_hosts`, variables systemd `0600`/Windows `Machine`+Defender, `doctor --skip-network`, limpieza de duplicados y selección automática `--agent` vs `--profile`) y `tetherctl setup-controller`.
 - **`src/config.rs`:** parser estricto TOML (`deny_unknown_fields`), expansión `~`, validación de `remote_admin_allowlist` contra `HARD_REMOTE_ADMIN_ALLOWLIST`, soporte hostname en `local_bind`.
-- **`src/ssh.rs`:** sesiones `russh` `-N` + soporte `ssh-agent`, jitter en keepalive, `ProxyCommand` opcional y selección por fallback de `tunnel_ports`.
-- **`src/supervisor.rs`:** supervisor de túnel, backoff `3,5,10,20,30s` (±20% jitter), watchdog anti-zombi cada `20s` (3 fallos), `wait_for_remote_bind` / `run_attach`, `run_doctor` (con `--skip-network` y `reverse_target`), disparo no bloqueante de `diag`, logs rotativos `5 MiB × 3`, estado atómico `0600`.
-- **`src/agent.rs` + `src/remote.rs` + `src/rpc.rs`:** servidor JSON-RPC 2.0 (`MAX_RPC_LINE_BYTES = 4 MiB`), canal `-R` independiente en `control_port`, autenticación en tiempo constante (`hello`), rate limit 10/min y `state/audit.log` (`0600`) para remediación administrativa (`reload_config`, `set_local_bind`, `set_profile_option`, `restart_profile`, `restart_agent`, `install_service`, `uninstall_service`, `forget_host_key`) más lectura (`doctor`, `diag`, `diag_pull`, `probe_target`, `network`).
+- **`src/ssh.rs`:** sesiones `russh` `-N` + soporte `ssh-agent`, jitter en keepalive, timeouts en handshake (20 s) y `tcpip_forward` (15 s), diagnóstico explícito de sesiones `sshd` zombis en `ExitOnForwardFailure`, `ProxyCommand` opcional y selección por fallback de `tunnel_ports`.
+- **`src/supervisor.rs`:** lockfile `state/<p>.lock` + `check_existing_live_supervisor`, captura y drenaje `stderr_tail` (máx 20 líneas sanitizadas) en `SanitizedError`, `effective_control_channel_connected` con fallback a `state/agent.json`, backoff `3,5,10,20,30s` (±20% jitter), watchdog `20s×3`, `run_attach`, `run_doctor`, disparo no bloqueante de `diag`, logs rotativos `5 MiB × 3`, estado atómico `0600`.
+- **`src/agent.rs` + `src/remote.rs` + `src/rpc.rs`:** servidor JSON-RPC 2.0 (`MAX_RPC_LINE_BYTES = 4 MiB`, `err_with_data` con `hint`), diagnóstico de `ClientAliveInterval=0` en timeout de handshake, canal `-R` independiente en `control_port`, autenticación en tiempo constante (`hello`), guardia `-32002` + `hint` en `install_service`, rate limit 10/min y `state/audit.log` (`0600`).
 - **`src/diag.rs`:** snapshots offline multiplataforma (Linux & Windows) en `state/diag/`, rotación (`max_snapshots = 5`), presupuesto (`256 KiB`), exportación/importación `.tar.gz` y `.zip` con `README.txt` y `SHA256SUMS.txt`.
 - **`src/cloud.rs`:** trait `Provider` + `VultrProvider`, `cloud-init` con `ssh.socket` deshabilitado y `permitlisten` para `tunnel_ports` + `remote_bind` + `control_port`, tags `owner`/`profile`/`purpose`, `max_cost_usd`, `cloud adopt`, `cloud reap`, DuckDNS.
-- **`src/service.rs`:** generación de unidades `systemd` (`After=network-online.target`, `ExecStartPre` con `nc -z`, `Restart=always`) y Windows Task Scheduler XML (`BootTrigger` + `S4U`), con helper común `render_service_definition`.
-- **`src/tui.rs`:** TUI completa (`:` paleta, `a` attach, `g` visor `diag` de 4 pestañas, `E` remediación remota batch con confirmación, `I` gestor visual de servicios con preview `--dry-run`, `D` doctor local/remoto, `R` reporte, `n`/`e` formularios, `P` pánico).
+- **`src/service.rs`:** unidades `systemd` y Windows Task Scheduler XML, `render_service_summary`, `check_install_service_profile_conflict` (`-32002` + `hint`), `service_exists`, `start_service`, `cleanup_conflicting_agent_profile_services`.
+- **`src/tui.rs`:** TUI completa (`:` paleta, `a` attach, `g` visor `diag` de 4 pestañas, `E` remediación remota, `I` gestor visual de servicios con default inteligente a `Agente` y resumen superior, `D` doctor local/remoto, `R` reporte, `n`/`e` formularios, `P` pánico).
 
 ---
 
@@ -50,6 +51,8 @@
 - **`authorized_keys` restringido:** si falta `permitlisten="127.0.0.1:<control_port>"`, el túnel de datos `-R 9000` sube pero el agente `-R 9010` es rechazado silenciosamente.
 - **Servicios `SYSTEM` / `S4U` en Windows y Linux:** no usar `~` en `identity_file` o `known_hosts_file`; usar rutas absolutas (`/etc/tetherctl/keys/id_ed25519` o `C:\\tetherctl\\keys\\id_ed25519`) y variables de entorno de máquina (`setx /M` o drop-in `systemd`).
 - **Expansión de `$var` en `powershell -Command "..."` en Windows:** jamás generar `powershell -Command "$s = ...; & $s ..."` con comillas dobles cuando el usuario está ya en PowerShell (`PS C:\...>`), pues el PowerShell padre expande `$s` a vacío antes de invocar al hijo. Usar rutas directas (`"$env:TEMP\install-tetherctl.ps1"`) sin variables intermedias o comillas simples `'...'`.
+- **Doble supervisor (`--agent` + `--profile <p>`):** `tetherctl agent` auto-inicia todos los perfiles de `[agent].profiles`; instalar además `install-service --profile <p>` creaba dos supervisores compitiendo por el mismo `remote_bind` (`ExitOnForwardFailure: tcpip-forward rechazado`) y sobrescribiendo `state/<p>.json`. Resuelto íntegramente en `v0.5.0` junto a las 8 fricciones de despliegue (`setup`, `setup-controller`, lockfile `state/<p>.lock`, `-32002` + `hint`, `stderr_tail`, hidratación de `control_channel_connected`, `--dry-run` resumido, y one-liners de `PATH` en instaladores).
+- **Cambio de interfaz Ethernet ↔ Wi-Fi con `ClientAliveInterval 0` en VPS:** cuando un endpoint cambia de red sin enviar `FIN`/`RST`, si el `sshd` del VPS tiene `ClientAliveInterval 0` mantiene viva indefinidamente la sesión vieja como zombi reteniendo `:9000` y `:9010`, haciendo que el endpoint reintentando reconectar sea rechazado. Solución obligatoria en VPS: `ClientAliveInterval 15` y `ClientAliveCountMax 3` (`sshd -t && systemctl reload ssh`).
 
 ---
 

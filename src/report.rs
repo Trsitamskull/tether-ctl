@@ -156,6 +156,7 @@ pub fn build_report(
         .map(|e| SanitizedError {
             timestamp: e.timestamp,
             message: sanitize_text(&e.message),
+            stderr_tail: e.stderr_tail.iter().map(|l| sanitize_text(l)).collect(),
         })
         .collect();
 
@@ -401,6 +402,10 @@ pub fn render_markdown(report: &TunnelReport) -> String {
         for err in &report.recent_errors {
             let ts = err.timestamp.to_rfc3339_opts(SecondsFormat::Secs, true);
             let _ = writeln!(md, "- `{ts}` — {}", err.message);
+            if !err.stderr_tail.is_empty() {
+                let tail_joined = err.stderr_tail.join(" | ");
+                let _ = writeln!(md, "  - `stderr_tail`: `{tail_joined}`");
+            }
         }
     }
 
@@ -536,6 +541,7 @@ mod tests {
                 timestamp: Utc::now(),
                 message: "Authorization: Bearer supersecret TETHER_VULTR_API_KEY=vultrsecret"
                     .to_string(),
+                stderr_tail: vec!["Authorization: Bearer supersecret".to_string()],
             }],
         };
 

@@ -8,11 +8,12 @@ mod remote;
 mod report;
 mod rpc;
 mod service;
+mod setup;
 mod ssh;
 mod supervisor;
 mod tui;
 
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -42,14 +43,22 @@ use crate::diag::{
     clear_diag_snapshots, collect_diag_snapshot, export_diag_bundle, import_diag_bundle,
     load_latest_snapshot,
 };
-use crate::health::check_health;
+use crate::health::{HealthResult, check_health};
 use crate::remote::{call_remote_rpc, list_configured_endpoints, resolve_remote_target};
 use crate::report::{build_report, render_markdown, write_reports};
-use crate::service::{ServiceKind, install_service, uninstall_service};
+use crate::service::{
+    ServiceKind, ServiceSpec, check_install_service_profile_conflict,
+    cleanup_conflicting_agent_profile_services, install_service, render_service_definition,
+    render_service_summary, service_exists, start_service, uninstall_service,
+};
+use crate::setup::{
+    PlannedServiceTarget, SetupArgs, SetupControllerArgs, plan_setup_service, run_setup,
+    run_setup_controller,
+};
 use crate::supervisor::{
-    CheckStatus, RotatingLogWriter, StateStore, TunnelState, clean_local_state, format_duration,
-    load_or_default_state, resolve_effective_profile, run_attach, run_doctor, run_supervisor,
-    validate_profile_for_up,
+    CheckStatus, ProfileRuntimeState, RotatingLogWriter, SanitizedError, StateStore, TunnelState,
+    clean_local_state, effective_control_channel_connected, format_duration, load_or_default_state,
+    resolve_effective_profile, run_attach, run_doctor, run_supervisor, validate_profile_for_up,
 };
 
 #[tokio::main]
@@ -122,10 +131,67 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
 
-        Commands::Up { profile } => {
+        Commands::Up {
+            profile,
+            system,
+            yes,
+        } => {
             let cfg = Config::load(&cli.config)?;
             let (name, prof) = cfg.get_profile(profile.as_deref())?;
             validate_profile_for_up(prof)?;
+            if system {
+                let (_, planned) = plan_setup_service(&cfg, Some(name))?;
+                match planned {
+                    PlannedServiceTarget::Agent { .. } => {
+                        let ag = cfg.require_agent()?;
+                        if !service_exists("agent", true, ServiceKind::Agent) {
+                            if !yes && std::io::stdin().is_terminal() {
+                                confirm_interactive(&format!(
+                                    "'{name}' pertenece a [agent].profiles. ¿Instalar e iniciar servicio del agente (--system)?"
+                                ))?;
+                            }
+                            let _ = cleanup_conflicting_agent_profile_services(&cfg, true);
+                            install_service(
+                                "agent",
+                                &cli.config,
+                                true,
+                                ServiceKind::Agent,
+                                Some((ag.ssh_host.clone(), ag.ssh_port)),
+                                false,
+                            )?;
+                        }
+                        start_service("agent", true, ServiceKind::Agent)?;
+                        println!(
+                            "Servicio de agente iniciado (supervisa '{name}'); esperando 5s para leer estado..."
+                        );
+                    }
+                    PlannedServiceTarget::Profile(p) => {
+                        if !service_exists(&p, true, ServiceKind::Tunnel) {
+                            if !yes && std::io::stdin().is_terminal() {
+                                confirm_interactive(&format!(
+                                    "¿Instalar e iniciar servicio persistente para '{p}' (--system)?"
+                                ))?;
+                            }
+                            install_service(
+                                &p,
+                                &cli.config,
+                                true,
+                                ServiceKind::Tunnel,
+                                Some((prof.ssh_host.clone(), prof.effective_tunnel_port())),
+                                false,
+                            )?;
+                        }
+                        start_service(&p, true, ServiceKind::Tunnel)?;
+                        println!(
+                            "Servicio para perfil '{p}' iniciado; esperando 5s para leer estado..."
+                        );
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                print_status_table(&cfg, Some(name));
+                return Ok(ExitCode::SUCCESS);
+            }
+
             println!(
                 "Iniciando túnel '{}' (modo: {}, {}, local: {}, remoto: {}, backend: {})...",
                 name,
@@ -137,6 +203,64 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             );
             run_supervisor(&cli.config, name, prof).await?;
             Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Setup {
+            profile,
+            token,
+            token_file,
+            key_from,
+            system,
+            yes,
+            json,
+        } => {
+            run_setup(SetupArgs {
+                config_path: cli.config,
+                profile,
+                token,
+                token_file,
+                key_from,
+                system,
+                yes,
+                json,
+            })
+            .await
+        }
+
+        Commands::SetupController {
+            endpoint,
+            vps,
+            vps_user,
+            identity,
+            known_hosts,
+            control_port,
+            token,
+            token_file,
+            local_bind,
+            remote_bind,
+            health_url,
+            remote_agent,
+            yes,
+            json,
+        } => {
+            run_setup_controller(SetupControllerArgs {
+                config_path: cli.config,
+                endpoint,
+                vps,
+                vps_user,
+                identity,
+                known_hosts,
+                control_port,
+                token,
+                token_file,
+                local_bind,
+                remote_bind,
+                health_url,
+                remote_agent,
+                yes,
+                json,
+            })
+            .await
         }
 
         Commands::Attach {
@@ -323,10 +447,38 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             watchdog,
             agent,
             dry_run,
+            force,
+            print_xml,
+            yes,
+            json,
         } => {
             let cfg = Config::load(&cli.config)?;
             let (kind, name, target_probe) = if agent {
                 let ag = cfg.require_agent()?;
+                if !dry_run {
+                    if force || yes {
+                        let removed = cleanup_conflicting_agent_profile_services(&cfg, system);
+                        if !removed.is_empty() {
+                            eprintln!(
+                                "Servicios de perfil redundantes eliminados (ahora supervisados por el agente): {}",
+                                removed.join(", ")
+                            );
+                        }
+                    } else {
+                        let existing_dups: Vec<&str> = ag
+                            .profiles
+                            .iter()
+                            .filter(|p| service_exists(p, system, ServiceKind::Tunnel))
+                            .map(String::as_str)
+                            .collect();
+                        if !existing_dups.is_empty() {
+                            eprintln!(
+                                "AVISO: ya existen servicios separados para [{}] que compiten con el agente. Usa --force (o `uninstall-service --profile <p>`) para retirarlos automáticamente.",
+                                existing_dups.join(", ")
+                            );
+                        }
+                    }
+                }
                 (
                     ServiceKind::Agent,
                     "agent",
@@ -337,13 +489,54 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 (ServiceKind::Watchdog, n, None)
             } else {
                 let (n, prof) = cfg.get_profile(profile.as_deref())?;
+                if let Err(conflict) = check_install_service_profile_conflict(&cfg, n, force) {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "error": conflict
+                            }))?
+                        );
+                    } else {
+                        eprintln!("Error ({}): {}", conflict.code, conflict.message);
+                        eprintln!("Sugerencia: usa `{}` (o --force si realmente deseas omitir esta guardia).", conflict.hint);
+                    }
+                    return Ok(ExitCode::FAILURE);
+                }
                 (
                     ServiceKind::Tunnel,
                     n,
                     Some((prof.ssh_host.clone(), prof.effective_tunnel_port())),
                 )
             };
-            install_service(name, &cli.config, system, kind, target_probe, dry_run)?;
+
+            let spec = ServiceSpec::build(name, &cli.config, system, kind, target_probe.clone())?;
+            let summary = render_service_summary(&spec);
+            if dry_run {
+                if print_xml {
+                    println!("{}", render_service_definition(&spec));
+                } else if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "dry_run": true,
+                            "summary": summary,
+                            "target": name,
+                            "system": system,
+                        }))?
+                    );
+                } else {
+                    println!("{summary}");
+                    println!("(Usa --dry-run --print-xml para ver la definición completa del servicio)");
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            println!("{summary}");
+            if system && !yes && std::io::stdin().is_terminal() {
+                confirm_interactive("¿Continuar con la instalación del servicio del sistema?")?;
+            }
+            install_service(name, &cli.config, system, kind, target_probe, false)?;
             Ok(ExitCode::SUCCESS)
         }
 
@@ -796,6 +989,7 @@ async fn handle_remote_command(
             profile,
             agent,
             system,
+            force,
             yes,
             json,
         } => {
@@ -812,6 +1006,7 @@ async fn handle_remote_command(
                     "profile": prof,
                     "agent": agent,
                     "system": system,
+                    "force": force,
                     "confirmed": true
                 }),
             )
@@ -1370,13 +1565,75 @@ fn run_init_wizard(out: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+struct StatusJsonEntry {
+    profile: String,
+    state: TunnelState,
+    control_channel_connected: bool,
+    http_status: Option<u16>,
+    tunnel_pid: Option<u32>,
+    recent_errors: Vec<SanitizedError>,
+    restart_count: u64,
+    mode: TunnelMode,
+    local_bind: String,
+    remote_bind: String,
+    ssh_host: String,
+    ssh_port: u16,
+    active_tunnel_port: Option<u16>,
+    remote_endpoint_name: Option<String>,
+    supervisor_pid: Option<u32>,
+    started_at: Option<chrono::DateTime<Utc>>,
+    session_ended_at: Option<chrono::DateTime<Utc>>,
+    updated_at: chrono::DateTime<Utc>,
+    consecutive_failures: u32,
+    last_health: Option<HealthResult>,
+    latency_history: Vec<u64>,
+}
+
+fn build_status_json_entry(
+    runtime: ProfileRuntimeState,
+    agent_state: Option<&crate::agent::AgentRuntimeState>,
+) -> StatusJsonEntry {
+    let control_channel_connected = effective_control_channel_connected(&runtime, agent_state);
+    let http_status = runtime.last_health.as_ref().and_then(|h| h.http_status);
+    StatusJsonEntry {
+        profile: runtime.profile,
+        state: runtime.state,
+        control_channel_connected,
+        http_status,
+        tunnel_pid: runtime.tunnel_pid,
+        recent_errors: runtime.recent_errors,
+        restart_count: runtime.restart_count,
+        mode: runtime.mode,
+        local_bind: runtime.local_bind,
+        remote_bind: runtime.remote_bind,
+        ssh_host: runtime.ssh_host,
+        ssh_port: runtime.ssh_port,
+        active_tunnel_port: runtime.active_tunnel_port,
+        remote_endpoint_name: runtime.remote_endpoint_name,
+        supervisor_pid: runtime.supervisor_pid,
+        started_at: runtime.started_at,
+        session_ended_at: runtime.session_ended_at,
+        updated_at: runtime.updated_at,
+        consecutive_failures: runtime.consecutive_failures,
+        last_health: runtime.last_health,
+        latency_history: runtime.latency_history,
+    }
+}
+
 fn print_status_json(cfg: &Config, filter_profile: Option<&str>) -> Result<()> {
     let store = StateStore::default_store();
-    let list: Vec<_> = cfg
+    let agent_state = crate::agent::AgentStateStore::default_store().load_state();
+    let list: Vec<StatusJsonEntry> = cfg
         .profiles
         .iter()
         .filter(|(name, _)| filter_profile.is_none_or(|f| f == name.as_str()))
-        .map(|(name, profile)| load_or_default_state(&store, name, profile))
+        .map(|(name, profile)| {
+            build_status_json_entry(
+                load_or_default_state(&store, name, profile),
+                agent_state.as_ref(),
+            )
+        })
         .collect();
     println!("{}", serde_json::to_string_pretty(&list)?);
     Ok(())
@@ -1570,5 +1827,70 @@ fn print_health_summary(profile: &str, res: &crate::health::HealthResult) {
         if let Some(err) = &res.error {
             println!("Detalle:  {err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_json_falls_back_to_agent_control_channel_connected_and_orders_fields() {
+        let runtime = ProfileRuntimeState {
+            profile: "visionweb-rev".to_string(),
+            mode: TunnelMode::Reverse,
+            local_bind: "198.51.100.20:80".to_string(),
+            remote_bind: "127.0.0.1:9000".to_string(),
+            ssh_host: "203.0.113.10".to_string(),
+            ssh_port: 8080,
+            active_tunnel_port: Some(8080),
+            control_channel_connected: false,
+            remote_endpoint_name: None,
+            state: TunnelState::Running,
+            supervisor_pid: Some(100),
+            tunnel_pid: Some(200),
+            started_at: Some(Utc::now()),
+            session_ended_at: None,
+            updated_at: Utc::now(),
+            restart_count: 0,
+            consecutive_failures: 0,
+            last_health: Some(HealthResult {
+                checked_at: Utc::now(),
+                url: "http://198.51.100.20/".to_string(),
+                reachable: true,
+                http_status: Some(200),
+                status_text: Some("OK".to_string()),
+                latency_ms: 42,
+                headers: Default::default(),
+                error: None,
+            }),
+            latency_history: vec![42],
+            recent_errors: vec![],
+        };
+        let agent = crate::agent::AgentRuntimeState {
+            name: "sede-a".to_string(),
+            listen: "127.0.0.1:9010".to_string(),
+            control_port: 9010,
+            ssh_host: "203.0.113.10".to_string(),
+            connected: true,
+            pid: Some(99),
+            last_error: None,
+            updated_at: Utc::now(),
+        };
+
+        let entry = build_status_json_entry(runtime, Some(&agent));
+        let json = serde_json::to_string_pretty(&entry).unwrap();
+        assert!(entry.control_channel_connected);
+        assert_eq!(entry.http_status, Some(200));
+
+        // Verify priority ordering in serialized JSON.
+        let i_state = json.find("\"state\"").unwrap();
+        let i_ctrl = json.find("\"control_channel_connected\"").unwrap();
+        let i_http = json.find("\"http_status\"").unwrap();
+        let i_pid = json.find("\"tunnel_pid\"").unwrap();
+        let i_errs = json.find("\"recent_errors\"").unwrap();
+        let i_rest = json.find("\"restart_count\"").unwrap();
+        let i_mode = json.find("\"mode\"").unwrap();
+        assert!(i_state < i_ctrl && i_ctrl < i_http && i_http < i_pid && i_pid < i_errs && i_errs < i_rest && i_rest < i_mode);
     }
 }

@@ -2,6 +2,26 @@
 
 Todos los cambios relevantes del proyecto se documentan en este archivo.
 
+## [0.5.0] - 2026-12-17 — Setup ergonómico e idempotencia
+
+### Las 8 fricciones de despliegue resueltas en `v0.5.0`
+| Fricción detectada en laboratorio | Solución implementada en `v0.5.0` |
+| --- | --- |
+| 1. `install.ps1 -System` / `install.sh` dejaban la ventana actual sin `PATH` actualizado | Ambos instaladores imprimen al terminar un one-liner exacto listo para copiar y refrescar el `PATH` en la sesión activa (`$env:Path = ...` / `export PATH=...`). |
+| 2. Configurar token con `setx /M` fallaba por espacios o líneas compuestas | Nuevo `tetherctl setup --token / --token-file` persiste `TETHER_AGENT_TOKEN` y `TETHER_CONFIG` en ámbito `Machine` (sin exponerlos en `argv`) o en drop-in `systemd` `0600`. |
+| 3. `mkdir keys`, `icacls` / `chmod 600`, `Add-MpPreference`, `known_hosts` y `doctor` manuales | `install.ps1 -System` aplica exclusión Defender por defecto (`-IncludeDefenderExclusion` / `-NoDefenderExclusion`); `install.sh --system` añade notas SELinux/AppArmor; `tetherctl setup` automatiza todo el ciclo e `install-controller` (`setup-controller`) arma el lado externo en 1 comando. |
+| 4. Instalar `--agent --system` y `--profile <p> --system` a la vez creaba dos supervisores compitiendo por `:9000` | `install-service --profile <p>` (CLI, RPC y TUI `I`) rechaza perfiles ya listados en `[agent].profiles` con código `-32002` y `hint: "install-service --agent --system"` (salvo `--force`), y `install-service --agent` limpia tareas duplicadas con `--force`/`--yes` o en `setup`. |
+| 5. Un segundo supervisor vivo podía sobrescribir `state/<perfil>.json` | `run_supervisor` adquiere un lockfile exclusivo `state/<perfil>.lock` (PID atómico) y verifica `check_existing_live_supervisor`, saliendo limpio con código `0` si ya hay uno vivo. |
+| 6. `Error: ExitOnForwardFailure: tcpip-forward rechazado` solo se veía corriendo `_worker` a mano | `run_supervisor` captura y drena las últimas 20 líneas de `stderr` del worker en `recent_errors[*].stderr_tail` (sanitizado) al fallar, visibles directo en `tetherctl status --json`. |
+| 7. `control_channel_connected` en `state/<perfil>.json` aparecía `false` aunque `-R 9010` estaba vivo | `load_or_default_state`, `run_supervisor`, `agent status` y `status --json` hidratan `control_channel_connected` leyendo `state/agent.json` como fuente de verdad/fallback. |
+| 8. `install-service --dry-run` imprimía ~40 líneas de XML difícil de leer | `--dry-run` muestra por defecto un resumen en 1 línea (`render_service_summary`); añade `--print-xml` para imprimir la unidad o el XML completo. Además, `status --json` prioriza los campos clave (`state`, `control_channel_connected`, `http_status`, `tunnel_pid`, `recent_errors`, `restart_count`) y `up --system` instala/arranca el servicio del sistema en un paso. |
+
+### Resiliencia adicional de red y diagnóstico (`src/ssh.rs`, `src/remote.rs`)
+- Añadidos timeouts explícitos en `connect_russh_session` (20 s para handshake SSH) y `tcpip_forward` (15 s para binds `-R` de datos y control) para evitar bloqueos indefinidos si cambia la interfaz Ethernet ↔ Wi-Fi a mitad del handshake.
+- Mensajes diagnósticos accionables en `ExitOnForwardFailure` (`tcpip_forward_rejected_message`) y en el timeout de handshake JSON-RPC (`call_remote_rpc_with_token`) señalando sesiones `sshd` zombis en el VPS cuando falta `ClientAliveInterval 15` / `ClientAliveCountMax 3`.
+
+---
+
 ## [0.4.0] - 2026-12-16
 
 ### Añadido

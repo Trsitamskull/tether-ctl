@@ -412,14 +412,20 @@ pub async fn connect_russh_session(
 
     let mut handle = if let Some(pc) = proxy_command.map(str::trim).filter(|s| !s.is_empty()) {
         let proxy_stream = spawn_proxy_command(pc, ssh_host, ssh_port)?;
-        client::connect_stream(config, proxy_stream, handler)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "Handshake SSH (ProxyCommand) fallido: {}",
-                    sanitize_text(&e.to_string())
-                )
-            })?
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            client::connect_stream(config, proxy_stream, handler),
+        )
+        .await
+        .with_context(|| {
+            format!("Timeout en handshake SSH (ProxyCommand) hacia {ssh_host}:{ssh_port}")
+        })?
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Handshake SSH (ProxyCommand) fallido: {}",
+                sanitize_text(&e.to_string())
+            )
+        })?
     } else {
         let ssh_target = format!("{}:{ssh_port}", fmt_host_for_ssh(ssh_host));
         let tcp_stream =
@@ -428,11 +434,13 @@ pub async fn connect_russh_session(
                 .with_context(|| format!("Timeout conectando por TCP a {ssh_target}"))?
                 .with_context(|| format!("No se pudo conectar por TCP a {ssh_target}"))?;
         configure_tcp_keepalive(&tcp_stream);
-        client::connect_stream(config, tcp_stream, handler)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!("Handshake SSH fallido: {}", sanitize_text(&e.to_string()))
-            })?
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            client::connect_stream(config, tcp_stream, handler),
+        )
+        .await
+        .with_context(|| format!("Timeout en handshake SSH hacia {ssh_target}"))?
+        .map_err(|e| anyhow::anyhow!("Handshake SSH fallido: {}", sanitize_text(&e.to_string())))?
     };
 
     authenticate_session(&mut handle, ssh_user, ssh_host, identity_file).await?;
@@ -647,15 +655,24 @@ pub async fn run_control_reverse_tunnel(
     )
     .await?;
 
-    let bound_port = handle
-        .tcpip_forward("127.0.0.1", u32::from(control_port))
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "ExitOnForwardFailure: tcpip-forward de control rechazado en 127.0.0.1:{control_port}: {}",
-                sanitize_text(&e.to_string())
+    let bound_port = tokio::time::timeout(
+        Duration::from_secs(15),
+        handle.tcpip_forward("127.0.0.1", u32::from(control_port)),
+    )
+    .await
+    .with_context(|| {
+        format!("Timeout esperando respuesta tcpip-forward de control para 127.0.0.1:{control_port}")
+    })?
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "{}",
+            tcpip_forward_rejected_message(
+                &format!("127.0.0.1:{control_port}"),
+                &e.to_string(),
+                true
             )
-        })?;
+        )
+    })?;
 
     info!(
         ssh_host = %ssh_host,
@@ -770,15 +787,24 @@ async fn run_reverse_forward_loop(
     local_bind: &str,
     mut disconnect_rx: oneshot::Receiver<Option<String>>,
 ) -> Result<()> {
-    let bound_port = handle
-        .tcpip_forward(remote_host, u32::from(remote_port))
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "ExitOnForwardFailure: tcpip-forward rechazado para {remote_host}:{remote_port}: {}",
-                sanitize_text(&e.to_string())
+    let bound_port = tokio::time::timeout(
+        Duration::from_secs(15),
+        handle.tcpip_forward(remote_host, u32::from(remote_port)),
+    )
+    .await
+    .with_context(|| {
+        format!("Timeout esperando respuesta tcpip-forward para {remote_host}:{remote_port}")
+    })?
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "{}",
+            tcpip_forward_rejected_message(
+                &format!("{remote_host}:{remote_port}"),
+                &e.to_string(),
+                false
             )
-        })?;
+        )
+    })?;
 
     info!(
         remote_bind = %format!("{remote_host}:{remote_port}"),
@@ -912,6 +938,18 @@ fn configure_tcp_keepalive(stream: &TcpStream) {
     if let Err(e) = sock_ref.set_tcp_keepalive(&keepalive) {
         debug!(error = %e, "No se pudo habilitar TCPKeepAlive a nivel de socket");
     }
+}
+
+fn tcpip_forward_rejected_message(bind: &str, detail: &str, is_control: bool) -> String {
+    let role = if is_control {
+        "tcpip-forward de control rechazado en"
+    } else {
+        "tcpip-forward rechazado para"
+    };
+    format!(
+        "ExitOnForwardFailure: {role} {bind}: {} | Posibles causas: (1) sesión sshd zombi reteniendo el puerto en el VPS tras cambio Wi-Fi/Ethernet (verifica ClientAliveInterval 15 y ClientAliveCountMax 3 en sshd_config del VPS y revisa ss -tlnp), (2) doble supervisor local compitiendo por el puerto, o (3) AllowTcpForwarding/permitlisten en authorized_keys del VPS",
+        sanitize_text(detail)
+    )
 }
 
 fn normalize_connect_bind(bind: &str) -> Result<String> {
@@ -1059,5 +1097,14 @@ mod tests {
         .await;
         assert!(ok);
         assert_eq!(chosen, open_port);
+    }
+
+    #[test]
+    fn tcpip_forward_rejected_message_explains_vps_zombie_and_keepalive() {
+        let msg = tcpip_forward_rejected_message("127.0.0.1:9000", "The request was rejected", false);
+        assert!(msg.contains("ExitOnForwardFailure"));
+        assert!(msg.contains("127.0.0.1:9000"));
+        assert!(msg.contains("ClientAliveInterval 15"));
+        assert!(msg.contains("ClientAliveCountMax 3"));
     }
 }

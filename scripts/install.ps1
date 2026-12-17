@@ -2,13 +2,17 @@
 .SYNOPSIS
     Instalador verificado (SHA-256) para tetherctl en Windows x86_64 (PowerShell 5.1 y 7+).
 .PARAMETER Version
-    Tag de version a instalar (por defecto: latest, o ej. v0.4.0).
+    Tag de version a instalar (por defecto: latest, o ej. v0.5.0).
 .PARAMETER InstallDir
     Carpeta destino (por defecto: %LOCALAPPDATA%\Programs\tetherctl o C:\tetherctl con -System).
 .PARAMETER System
     Instala en C:\tetherctl y actualiza el PATH del sistema (Machine). Requiere Administrador.
 .PARAMETER FromDir
     Instala offline desde una carpeta local con tetherctl-windows-x86_64.zip y SHA256SUMS.txt.
+.PARAMETER IncludeDefenderExclusion
+    Anade exclusion de Windows Defender para la carpeta de instalacion (activo por defecto con -System).
+.PARAMETER NoDefenderExclusion
+    Omite el intento de exclusion en Windows Defender incluso con -System.
 .PARAMETER Uninstall
     Desinstala tetherctl.exe y limpia la carpeta del PATH sin borrar tether.toml.
 .PARAMETER NoPath
@@ -22,6 +26,8 @@ param(
     [string]$InstallDir = "",
     [switch]$System,
     [string]$FromDir = "",
+    [switch]$IncludeDefenderExclusion,
+    [switch]$NoDefenderExclusion,
     [switch]$Uninstall,
     [switch]$NoPath,
     [switch]$Help
@@ -39,13 +45,15 @@ function Show-Usage {
 Uso: install.ps1 [opciones]
 
 Opciones:
-  -Version <tag>      Version a instalar (ej. v0.4.0 o latest). Default: latest
-  -InstallDir <ruta>  Carpeta destino (default: %LOCALAPPDATA%\Programs\tetherctl o C:\tetherctl con -System)
-  -System             Instala en C:\tetherctl y registra PATH Machine (requiere PowerShell Administrador)
-  -FromDir <ruta>     Instala offline usando tetherctl-windows-x86_64.zip y SHA256SUMS.txt locales
-  -Uninstall          Desinstala tetherctl.exe y limpia PATH sin borrar tether.toml
-  -NoPath             No modifica PATH
-  -Help               Muestra esta ayuda
+  -Version <tag>             Version a instalar (ej. v0.5.0 o latest). Default: latest
+  -InstallDir <ruta>         Carpeta destino (default: %LOCALAPPDATA%\Programs\tetherctl o C:\tetherctl con -System)
+  -System                    Instala en C:\tetherctl y registra PATH Machine (requiere PowerShell Administrador)
+  -FromDir <ruta>            Instala offline usando tetherctl-windows-x86_64.zip y SHA256SUMS.txt locales
+  -IncludeDefenderExclusion  Anade exclusion de Windows Defender para InstallDir (activo por defecto con -System)
+  -NoDefenderExclusion       Desactiva la exclusion automatica de Windows Defender
+  -Uninstall                 Desinstala tetherctl.exe y limpia PATH sin borrar tether.toml
+  -NoPath                    No modifica PATH
+  -Help                      Muestra esta ayuda
 "@
 }
 
@@ -224,6 +232,22 @@ try {
             Copy-Item $srcDoc (Join-Path $InstallDir $docName) -Force
         }
     }
+    $srcDocsDir = Join-Path $ExtractDir "docs"
+    if (Test-Path $srcDocsDir) {
+        Copy-Item $srcDocsDir (Join-Path $InstallDir "docs") -Recurse -Force
+    }
+
+    $applyDefender = ($IncludeDefenderExclusion -or ($System -and (-not $NoDefenderExclusion))) -and ([string]::IsNullOrWhiteSpace($FromDir) -or $IncludeDefenderExclusion)
+    if ($applyDefender) {
+        try {
+            if (Get-Command Add-MpPreference -ErrorAction SilentlyContinue) {
+                Add-MpPreference -ExclusionPath $InstallDir -ErrorAction Stop
+                Write-Host "Exclusion de Windows Defender aplicada para: $InstallDir"
+            }
+        } catch {
+            Write-Warning "No se pudo anadir exclusion de Windows Defender para '$InstallDir': $($_.Exception.Message)"
+        }
+    }
 
     if (-not $NoPath) {
         $currentPath = [Environment]::GetEnvironmentVariable("Path", $PathScope)
@@ -242,6 +266,11 @@ try {
 
     Write-Host "Instalado en: $DestExe"
     & $DestExe --version
+    if (-not $NoPath) {
+        Write-Host ""
+        Write-Host "Si 'tetherctl' aun no se reconoce en esta ventana, copia y pega esta linea:"
+        Write-Host '  $env:Path = [Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [Environment]::GetEnvironmentVariable("Path","User")'
+    }
 } finally {
     Remove-Item $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
 }

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -103,11 +104,13 @@ impl std::fmt::Display for TunnelState {
     }
 }
 
-/// Sanitized error entry recorded by the supervisor.
+/// Sanitized error entry recorded by the supervisor (with optional sanitized stderr tail).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SanitizedError {
     pub timestamp: DateTime<Utc>,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stderr_tail: Vec<String>,
 }
 
 /// Persistent runtime snapshot for a tunnel profile, read by `status`, `tui`, `agent`, and `report`.
@@ -151,13 +154,28 @@ impl ProfileRuntimeState {
     }
 
     pub fn push_error(&mut self, msg: String) {
+        self.push_error_with_stderr(msg, Vec::new());
+    }
+
+    pub fn push_error_with_stderr(&mut self, msg: String, stderr_tail: Vec<String>) {
         let clean = sanitize_text(msg.trim());
-        if clean.is_empty() {
+        let tail: Vec<String> = stderr_tail
+            .into_iter()
+            .map(|l| sanitize_text(l.trim()))
+            .filter(|l| !l.is_empty())
+            .collect();
+        let bounded_tail = if tail.len() > MAX_RECENT_ERRORS {
+            tail[tail.len() - MAX_RECENT_ERRORS..].to_vec()
+        } else {
+            tail
+        };
+        if clean.is_empty() && bounded_tail.is_empty() {
             return;
         }
         self.recent_errors.push(SanitizedError {
             timestamp: Utc::now(),
             message: clean,
+            stderr_tail: bounded_tail,
         });
         if self.recent_errors.len() > MAX_RECENT_ERRORS {
             let drain_count = self.recent_errors.len() - MAX_RECENT_ERRORS;
@@ -376,17 +394,13 @@ impl StateStore {
     }
 
     fn state_path(&self, profile: &str) -> PathBuf {
-        let safe_name: String = profile
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+        let safe_name = sanitize_profile_filename(profile);
         self.dir.join(format!("{safe_name}.json"))
+    }
+
+    pub fn lock_path(&self, profile: &str) -> PathBuf {
+        let safe_name = sanitize_profile_filename(profile);
+        self.dir.join(format!("{safe_name}.lock"))
     }
 
     pub fn save_state(&self, state: &ProfileRuntimeState) -> Result<()> {
@@ -645,6 +659,134 @@ pub fn format_duration(secs: u64) -> String {
     }
 }
 
+/// Check if another live supervisor process already owns `profile_name`.
+fn check_existing_live_supervisor(
+    store: &StateStore,
+    profile_name: &str,
+    current_pid: u32,
+) -> Option<u32> {
+    let existing = store.load_state(profile_name)?;
+    if existing.state == TunnelState::Stopped {
+        return None;
+    }
+    let pid = existing.supervisor_pid?;
+    if pid != current_pid && is_pid_alive(pid) {
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+/// Return true if a sanitized worker stderr line indicates an actionable failure or warning.
+fn is_actionable_stderr_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "error",
+        "warn",
+        "failed",
+        "permission denied",
+        "rechazado",
+        "rejected",
+        "exitonforwardfailure",
+        "caused by",
+        "timeout",
+        "refused",
+        "no such file",
+        "host key",
+        "mitm",
+    ];
+    PATTERNS.iter().any(|pat| lower.contains(pat))
+}
+
+/// Atomic PID lockfile (`state/<perfil>.lock`) preventing duplicate supervisors for the same profile.
+#[derive(Debug)]
+pub struct SupervisorLock {
+    path: PathBuf,
+    owner_pid: u32,
+}
+
+impl SupervisorLock {
+    pub fn acquire(store: &StateStore, profile_name: &str, current_pid: u32) -> Result<Option<Self>> {
+        fs::create_dir_all(&store.dir).with_context(|| {
+            format!(
+                "No se pudo crear el directorio de estado {}",
+                store.dir.display()
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&store.dir, fs::Permissions::from_mode(0o700));
+        }
+
+        let lock_path = store.lock_path(profile_name);
+        if let Ok(raw) = fs::read_to_string(&lock_path) {
+            if let Ok(pid) = raw.trim().parse::<u32>()
+                && pid != current_pid
+                && is_pid_alive(pid)
+            {
+                return Ok(None);
+            }
+            let _ = fs::remove_file(&lock_path);
+        }
+
+        if check_existing_live_supervisor(store, profile_name, current_pid).is_some() {
+            return Ok(None);
+        }
+
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut f) => {
+                use std::io::Write as _;
+                let _ = writeln!(f, "{current_pid}");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+                }
+                Ok(Some(Self {
+                    path: lock_path,
+                    owner_pid: current_pid,
+                }))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+            Err(e) => Err(e).with_context(|| {
+                format!("No se pudo crear lockfile {}", lock_path.display())
+            }),
+        }
+    }
+}
+
+impl Drop for SupervisorLock {
+    fn drop(&mut self) {
+        if let Ok(raw) = fs::read_to_string(&self.path)
+            && raw.trim().parse::<u32>().ok() == Some(self.owner_pid)
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Effective `control_channel_connected` reading `state/agent.json` as source of truth/fallback.
+pub fn effective_control_channel_connected(
+    state: &ProfileRuntimeState,
+    agent_state: Option<&crate::agent::AgentRuntimeState>,
+) -> bool {
+    match agent_state {
+        Some(a) => a.connected,
+        None => state.control_channel_connected,
+    }
+}
+
+fn current_agent_control_connected() -> bool {
+    crate::agent::AgentStateStore::default_store()
+        .load_state()
+        .is_some_and(|a| a.connected)
+}
+
 /// Supervise a tunnel profile with exponential backoff (3s..30s), zombie-tunnel watchdog,
 /// suspend/wake detection, port fallback tracking, and clean shutdown handling.
 pub async fn run_supervisor(
@@ -652,9 +794,17 @@ pub async fn run_supervisor(
     profile_name: &str,
     profile: &ProfileConfig,
 ) -> Result<()> {
+    let store = StateStore::default_store();
+    let Some(_lock) = SupervisorLock::acquire(&store, profile_name, std::process::id())? else {
+        warn!(
+            profile = %profile_name,
+            "Ya existe un supervisor activo para este perfil; saliendo sin duplicar instancia (código 0)"
+        );
+        return Ok(());
+    };
+
     let effective_profile = resolve_effective_profile(profile_name, profile).await?;
     let abs_config = fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
-    let store = StateStore::default_store();
     let mut backoff = BackoffSchedule::new();
 
     let mut state = ProfileRuntimeState {
@@ -665,7 +815,7 @@ pub async fn run_supervisor(
         ssh_host: effective_profile.ssh_host.clone(),
         ssh_port: effective_profile.ssh_port,
         active_tunnel_port: Some(effective_profile.ssh_port),
-        control_channel_connected: false,
+        control_channel_connected: current_agent_control_connected(),
         remote_endpoint_name: effective_profile.remote_agent.clone(),
         state: TunnelState::Reconnecting,
         supervisor_pid: Some(std::process::id()),
@@ -708,6 +858,7 @@ pub async fn run_supervisor(
                 state.state = TunnelState::Reconnecting;
                 state.tunnel_pid = None;
                 state.restart_count += 1;
+                state.control_channel_connected = current_agent_control_connected();
                 state.updated_at = Utc::now();
                 state.push_error(err_msg);
                 let _ = store.save_state(&state);
@@ -733,7 +884,7 @@ pub async fn run_supervisor(
 
         let child_pid = child.id();
         let (err_tx, mut err_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        if let Some(stderr) = child.stderr.take() {
+        let stderr_task = child.stderr.take().map(|stderr| {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
@@ -742,8 +893,8 @@ pub async fn run_supervisor(
                         let _ = err_tx.send(clean);
                     }
                 }
-            });
-        }
+            })
+        });
 
         state.state = TunnelState::Running;
         state.tunnel_pid = child_pid;
@@ -752,6 +903,7 @@ pub async fn run_supervisor(
         }
         state.session_ended_at = None;
         state.consecutive_failures = 0;
+        state.control_channel_connected = current_agent_control_connected();
         state.updated_at = Utc::now();
         let _ = store.save_state(&state);
 
@@ -776,6 +928,7 @@ pub async fn run_supervisor(
         let mut did_warmup = false;
         let mut last_wall = SystemTime::now();
         let mut backoff_reset = false;
+        let mut stderr_ring: VecDeque<String> = VecDeque::new();
 
         let restart_reason: Option<String> = loop {
             tokio::select! {
@@ -786,15 +939,14 @@ pub async fn run_supervisor(
                     return Ok(());
                 }
                 maybe_err = err_rx.recv() => {
-                    if let Some(line) = maybe_err
-                        && (line.contains("ERROR")
-                            || line.contains("WARN")
-                            || line.contains("failed")
-                            || line.contains("Permission denied"))
-                    {
-                        state.push_error(line);
-                        state.updated_at = Utc::now();
-                        let _ = store.save_state(&state);
+                    if let Some(line) = maybe_err {
+                        if stderr_ring.len() >= MAX_RECENT_ERRORS {
+                            stderr_ring.pop_front();
+                        }
+                        stderr_ring.push_back(line.clone());
+                        if is_actionable_stderr_line(&line) {
+                            warn!(profile = %profile_name, worker_stderr = %line, "Error reportado por el worker SSH");
+                        }
                     }
                 }
                 status = child.wait() => {
@@ -807,6 +959,7 @@ pub async fn run_supervisor(
                 _ = &mut warmup_sleep, if !did_warmup => {
                     did_warmup = true;
                     run_probe_cycle(&active_profile, &mut state).await;
+                    state.control_channel_connected = current_agent_control_connected();
                     state.updated_at = Utc::now();
                     let _ = store.save_state(&state);
                     if state.consecutive_failures >= active_profile.max_failures {
@@ -840,6 +993,7 @@ pub async fn run_supervisor(
                     }
 
                     run_probe_cycle(&active_profile, &mut state).await;
+                    state.control_channel_connected = current_agent_control_connected();
                     state.updated_at = Utc::now();
                     let _ = store.save_state(&state);
 
@@ -856,9 +1010,23 @@ pub async fn run_supervisor(
             }
         };
 
+        if let Some(handle) = stderr_task {
+            let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
+        }
+        while let Ok(line) = err_rx.try_recv() {
+            if stderr_ring.len() >= MAX_RECENT_ERRORS {
+                stderr_ring.pop_front();
+            }
+            if is_actionable_stderr_line(&line) {
+                warn!(profile = %profile_name, worker_stderr = %line, "Error reportado por el worker SSH");
+            }
+            stderr_ring.push_back(line);
+        }
+
         if let Some(reason) = restart_reason {
             warn!(profile = %profile_name, reason = %reason, "Túnel caído; programando reconexión");
-            state.push_error(reason);
+            let tail: Vec<String> = stderr_ring.into_iter().collect();
+            state.push_error_with_stderr(reason, tail);
         }
         maybe_spawn_diag_snapshot(
             &diag_cfg,
@@ -871,6 +1039,7 @@ pub async fn run_supervisor(
         state.state = TunnelState::Reconnecting;
         state.tunnel_pid = None;
         state.restart_count += 1;
+        state.control_channel_connected = current_agent_control_connected();
         state.updated_at = Utc::now();
         let _ = store.save_state(&state);
 
@@ -1582,7 +1751,10 @@ pub fn load_or_default_state(
     profile_name: &str,
     profile: &ProfileConfig,
 ) -> ProfileRuntimeState {
-    if let Some(existing) = store.load_state(profile_name) {
+    let agent_state = crate::agent::AgentStateStore::default_store().load_state();
+    if let Some(mut existing) = store.load_state(profile_name) {
+        existing.control_channel_connected =
+            effective_control_channel_connected(&existing, agent_state.as_ref());
         return existing;
     }
     ProfileRuntimeState {
@@ -1593,7 +1765,7 @@ pub fn load_or_default_state(
         ssh_host: profile.ssh_host.clone(),
         ssh_port: profile.ssh_port,
         active_tunnel_port: None,
-        control_channel_connected: false,
+        control_channel_connected: agent_state.is_some_and(|a| a.connected),
         remote_endpoint_name: profile.remote_agent.clone(),
         state: TunnelState::Stopped,
         supervisor_pid: None,
@@ -2007,5 +2179,148 @@ mod tests {
             .checks
             .iter()
             .any(|c| c.name == "network_mode" && c.status == CheckStatus::Pass));
+    }
+
+    #[test]
+    fn actionable_stderr_captures_exit_on_forward_failure() {
+        assert!(is_actionable_stderr_line(
+            "Error: ExitOnForwardFailure: tcpip-forward rechazado para 127.0.0.1:9000: The request was rejected by the other party"
+        ));
+        assert!(!is_actionable_stderr_line(
+            "2026-12-17T16:36:50Z INFO Sesión SSH autenticada (-N, sin shell)"
+        ));
+    }
+
+    #[test]
+    fn existing_live_supervisor_guard_detects_running_pid() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tetherctl-sup-guard-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let store = StateStore::with_dir(tmp_dir.clone());
+        let my_pid = std::process::id();
+
+        let state = ProfileRuntimeState {
+            profile: "test-prof".to_string(),
+            mode: TunnelMode::Reverse,
+            local_bind: "198.51.100.20:80".to_string(),
+            remote_bind: "127.0.0.1:9000".to_string(),
+            ssh_host: "203.0.113.10".to_string(),
+            ssh_port: 8080,
+            active_tunnel_port: Some(8080),
+            control_channel_connected: false,
+            remote_endpoint_name: None,
+            state: TunnelState::Running,
+            supervisor_pid: Some(my_pid),
+            tunnel_pid: None,
+            started_at: Some(Utc::now()),
+            session_ended_at: None,
+            updated_at: Utc::now(),
+            restart_count: 0,
+            consecutive_failures: 0,
+            last_health: None,
+            latency_history: vec![],
+            recent_errors: vec![],
+        };
+        store.save_state(&state).unwrap();
+
+        assert_eq!(
+            check_existing_live_supervisor(&store, "test-prof", my_pid.wrapping_add(1)),
+            Some(my_pid)
+        );
+        assert_eq!(
+            check_existing_live_supervisor(&store, "test-prof", my_pid),
+            None
+        );
+
+        let mut stopped = state;
+        stopped.state = TunnelState::Stopped;
+        store.save_state(&stopped).unwrap();
+        assert_eq!(
+            check_existing_live_supervisor(&store, "test-prof", my_pid.wrapping_add(1)),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn supervisor_lockfile_prevents_duplicate_instance() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tetherctl-lock-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let store = StateStore::with_dir(tmp_dir.clone());
+        let my_pid = std::process::id();
+
+        let lock = SupervisorLock::acquire(&store, "lock-prof", my_pid)
+            .unwrap()
+            .expect("Primer lock debe adquirirse");
+        assert!(store.lock_path("lock-prof").exists());
+
+        // Another simulated PID must be rejected cleanly (Ok(None)).
+        let second = SupervisorLock::acquire(&store, "lock-prof", my_pid.wrapping_add(1)).unwrap();
+        assert!(second.is_none());
+
+        drop(lock);
+        assert!(!store.lock_path("lock-prof").exists());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn supervisor_captures_worker_stderr_tail_on_exit_and_hydrates_agent_channel() {
+        let mut runtime = ProfileRuntimeState {
+            profile: "visionweb-rev".to_string(),
+            mode: TunnelMode::Reverse,
+            local_bind: "198.51.100.20:80".to_string(),
+            remote_bind: "127.0.0.1:9000".to_string(),
+            ssh_host: "203.0.113.10".to_string(),
+            ssh_port: 8080,
+            active_tunnel_port: Some(8080),
+            control_channel_connected: false,
+            remote_endpoint_name: None,
+            state: TunnelState::Running,
+            supervisor_pid: Some(std::process::id()),
+            tunnel_pid: None,
+            started_at: Some(Utc::now()),
+            session_ended_at: None,
+            updated_at: Utc::now(),
+            restart_count: 0,
+            consecutive_failures: 0,
+            last_health: None,
+            latency_history: vec![],
+            recent_errors: vec![],
+        };
+
+        runtime.push_error_with_stderr(
+            "Proceso SSH terminó inesperadamente (exit code: 1)".to_string(),
+            vec![
+                "Error: ExitOnForwardFailure: tcpip-forward rechazado para 127.0.0.1:9000"
+                    .to_string(),
+                "Authorization: Bearer topsecret".to_string(),
+            ],
+        );
+        assert_eq!(runtime.recent_errors.len(), 1);
+        assert_eq!(runtime.recent_errors[0].stderr_tail.len(), 2);
+        assert!(runtime.recent_errors[0].stderr_tail[0].contains("ExitOnForwardFailure"));
+        assert!(!runtime.recent_errors[0].stderr_tail[1].contains("topsecret"));
+
+        let agent_connected = crate::agent::AgentRuntimeState {
+            name: "guajira-win".to_string(),
+            listen: "127.0.0.1:9010".to_string(),
+            control_port: 9010,
+            ssh_host: "203.0.113.10".to_string(),
+            connected: true,
+            pid: Some(std::process::id()),
+            last_error: None,
+            updated_at: Utc::now(),
+        };
+        assert!(effective_control_channel_connected(
+            &runtime,
+            Some(&agent_connected)
+        ));
     }
 }
