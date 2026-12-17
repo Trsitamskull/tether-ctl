@@ -524,9 +524,9 @@ pub fn build_controller_config(
     args: &SetupControllerArgs,
 ) -> Result<(Config, String)> {
     let raw_vps = args.vps.trim();
-    let (vps_host, vps_port) = if raw_vps.contains(':') && !raw_vps.starts_with('[') {
-        parse_host_port(raw_vps)?
-    } else if raw_vps.starts_with('[') && raw_vps.contains("]:") {
+    let (vps_host, vps_port) = if (raw_vps.contains(':') && !raw_vps.starts_with('['))
+        || (raw_vps.starts_with('[') && raw_vps.contains("]:"))
+    {
         parse_host_port(raw_vps)?
     } else {
         (raw_vps.to_string(), 22)
