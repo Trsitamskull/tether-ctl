@@ -918,15 +918,14 @@ async fn run_probe_cycle(profile: &ProfileConfig, state: &mut ProfileRuntimeStat
     }
 }
 
-/// Attach a local (`-L`) profile to a VPS only once `<vps>:<remote_bind>` is actually listening
-/// (pushed by the remote reverse endpoint). With `wait = true`, retries until `timeout_secs`.
-pub async fn run_attach(
-    config_path: &Path,
+/// Probe whether `<vps>:<remote_bind>` is currently listening via SSH `direct-tcpip`.
+/// When `wait` is true, retries every 3 seconds until `timeout_secs` elapses.
+pub async fn wait_for_remote_bind(
     profile_name: &str,
     profile: &ProfileConfig,
     wait: bool,
     timeout_secs: u64,
-) -> Result<()> {
+) -> Result<(String, u16)> {
     if profile.mode != TunnelMode::Local {
         bail!("'attach' aplica únicamente a perfiles en modo 'local' (-L)");
     }
@@ -960,15 +959,7 @@ pub async fn run_attach(
 
         match probe_res {
             Ok(()) => {
-                println!(
-                    "Endpoint remoto listo en {}:{} a través de {}:{}; abriendo túnel local '{}'...",
-                    remote_host,
-                    remote_port,
-                    effective.ssh_host,
-                    effective.ssh_port,
-                    profile_name
-                );
-                return run_supervisor(config_path, profile_name, profile).await;
+                return Ok((effective.ssh_host, effective.ssh_port));
             }
             Err(err) => {
                 if !wait {
@@ -997,6 +988,24 @@ pub async fn run_attach(
             }
         }
     }
+}
+
+/// Attach a local (`-L`) profile to a VPS only once `<vps>:<remote_bind>` is actually listening
+/// (pushed by the remote reverse endpoint). With `wait = true`, retries until `timeout_secs`.
+pub async fn run_attach(
+    config_path: &Path,
+    profile_name: &str,
+    profile: &ProfileConfig,
+    wait: bool,
+    timeout_secs: u64,
+) -> Result<()> {
+    let (ssh_host, ssh_port) = wait_for_remote_bind(profile_name, profile, wait, timeout_secs).await?;
+    let (remote_host, remote_port) = parse_host_port(&profile.remote_bind)?;
+    println!(
+        "Endpoint remoto listo en {}:{} a través de {}:{}; abriendo túnel local '{}'...",
+        remote_host, remote_port, ssh_host, ssh_port, profile_name
+    );
+    run_supervisor(config_path, profile_name, profile).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

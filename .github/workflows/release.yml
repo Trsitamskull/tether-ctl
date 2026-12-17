@@ -71,25 +71,101 @@ jobs:
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
         run: cargo build --release --target ${{ matrix.target }}
-      - name: Package Linux archive
+      - name: Package Linux archives (.tar.gz, .deb, .rpm) and test install.sh
         if: matrix.use_zigbuild
         run: |
-          mkdir -p dist
-          cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist/
+          set -euo pipefail
+          PKG_VER=$(grep '^version' Cargo.toml | head -n1 | cut -d'"' -f2)
+          BIN_PATH="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+
+          mkdir -p dist out
+          cp "$BIN_PATH" dist/
           cp README.md LICENSE tether.toml.example dist/
-          tar -C dist -czvf ${{ matrix.archive }} .
-      - name: Package Windows archive
+          cp -r docs dist/
+          tar -C dist -czvf "out/${{ matrix.archive }}" .
+
+          # Build .deb package
+          DEB_ROOT="pkg-deb"
+          mkdir -p "${DEB_ROOT}/DEBIAN" "${DEB_ROOT}/usr/bin" "${DEB_ROOT}/usr/share/doc/tetherctl"
+          install -m 0755 "$BIN_PATH" "${DEB_ROOT}/usr/bin/tetherctl"
+          install -m 0644 README.md LICENSE tether.toml.example "${DEB_ROOT}/usr/share/doc/tetherctl/"
+          cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
+          Package: tetherctl
+          Version: ${PKG_VER}
+          Section: net
+          Priority: optional
+          Architecture: amd64
+          Maintainer: tetherctl contributors <noreply@example.com>
+          Description: Cross-platform SSH tunnel manager (CLI/TUI) with offline diag and remote control
+          EOF
+          dpkg-deb --build --root-owner-group "$DEB_ROOT" "out/tetherctl_${PKG_VER}_amd64.deb"
+          dpkg-deb --info "out/tetherctl_${PKG_VER}_amd64.deb"
+          dpkg-deb --contents "out/tetherctl_${PKG_VER}_amd64.deb"
+
+          # Build .rpm package
+          sudo apt-get update
+          sudo apt-get install -y rpm
+          mkdir -p rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          cat > rpmbuild/SPECS/tetherctl.spec <<EOF
+          %global _build_id_links none
+          Name: tetherctl
+          Version: %{pkg_ver}
+          Release: 1
+          Summary: Cross-platform SSH tunnel manager (CLI/TUI)
+          License: MIT
+          BuildArch: x86_64
+
+          %description
+          Static Rust CLI/TUI for managing local and reverse SSH tunnels, offline diagnostics, and remote agents.
+
+          %prep
+          %build
+          %install
+          mkdir -p %{buildroot}/usr/bin %{buildroot}/usr/share/doc/tetherctl
+          install -m 0755 "${PWD}/${BIN_PATH}" %{buildroot}/usr/bin/tetherctl
+          install -m 0644 "${PWD}/README.md" "${PWD}/LICENSE" "${PWD}/tether.toml.example" %{buildroot}/usr/share/doc/tetherctl/
+
+          %files
+          /usr/bin/tetherctl
+          /usr/share/doc/tetherctl/README.md
+          /usr/share/doc/tetherctl/LICENSE
+          /usr/share/doc/tetherctl/tether.toml.example
+          EOF
+          rpmbuild -bb --define "_topdir ${PWD}/rpmbuild" --define "pkg_ver ${PKG_VER}" rpmbuild/SPECS/tetherctl.spec
+          cp "rpmbuild/RPMS/x86_64/tetherctl-${PKG_VER}-1.x86_64.rpm" "out/"
+          rpm -qip "out/tetherctl-${PKG_VER}-1.x86_64.rpm"
+          rpm -qlp "out/tetherctl-${PKG_VER}-1.x86_64.rpm"
+
+          # Verify install.sh syntax and full install/uninstall cycle
+          sh -n scripts/install.sh
+          mkdir -p smoke-feed smoke-dest
+          cp "out/${{ matrix.archive }}" smoke-feed/
+          (cd smoke-feed && sha256sum "${{ matrix.archive }}" > SHA256SUMS.txt)
+          sh scripts/install.sh --from-dir smoke-feed --dir "${PWD}/smoke-dest" --yes
+          "${PWD}/smoke-dest/tetherctl" --version
+          sh scripts/install.sh --uninstall --dir "${PWD}/smoke-dest" --yes
+      - name: Package Windows archive and test install.ps1
         if: ${{ !matrix.use_zigbuild }}
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          New-Item -ItemType Directory -Force -Path dist, out, smoke-feed | Out-Null
           Copy-Item target/${{ matrix.target }}/release/${{ matrix.bin }} dist/
           Copy-Item README.md, LICENSE, tether.toml.example dist/
-          Compress-Archive -Path dist/* -DestinationPath ${{ matrix.archive }} -Force
+          Copy-Item -Recurse docs dist/
+          Compress-Archive -Path dist/* -DestinationPath "out/${{ matrix.archive }}" -Force
+
+          # Verify install.ps1 full install/verify/uninstall cycle
+          Copy-Item "out/${{ matrix.archive }}" smoke-feed/
+          $hash = (Get-FileHash "smoke-feed/${{ matrix.archive }}" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ${{ matrix.archive }}" | Set-Content -Encoding Ascii "smoke-feed/SHA256SUMS.txt"
+          $smokeInstall = Join-Path $env:RUNNER_TEMP "tetherctl-smoke-win"
+          & "$PWD/scripts/install.ps1" -FromDir "$PWD/smoke-feed" -InstallDir $smokeInstall -NoPath
+          & "$smokeInstall/tetherctl.exe" --version
+          & "$PWD/scripts/install.ps1" -Uninstall -InstallDir $smokeInstall -NoPath
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.archive }}
-          path: ${{ matrix.archive }}
+          path: out/*
 
   release:
     name: Publish GitHub Release
@@ -99,18 +175,18 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v7
         with:
           path: artifacts
           merge-multiple: true
-      - name: Generate SHA256SUMS
+      - name: Include installer scripts and generate SHA256SUMS
         run: |
+          cp scripts/install.sh scripts/install.ps1 artifacts/
           cd artifacts
-          sha256sum tetherctl-* > SHA256SUMS.txt
+          sha256sum tetherctl-* install.sh install.ps1 > SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            artifacts/tetherctl-linux-x86_64.tar.gz
-            artifacts/tetherctl-windows-x86_64.zip
-            artifacts/SHA256SUMS.txt
+            artifacts/*
           generate_release_notes: true

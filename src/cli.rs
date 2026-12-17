@@ -238,7 +238,7 @@ pub enum Commands {
 
 #[derive(Debug, Subcommand)]
 pub enum RemoteCommands {
-    /// Lista endpoints remotos configurados en [remote_endpoints]
+    /// Lista endpoints remotos configurados en [endpoints.<nombre>]
     List {
         #[arg(long)]
         json: bool,

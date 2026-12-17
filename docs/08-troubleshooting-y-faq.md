@@ -1,0 +1,58 @@
+# Capítulo 8 — Solución de problemas (Troubleshooting) y FAQ
+
+Usa este capítulo como guía rápida cuando veas un error rojo en la TUI, en `doctor`, en `diag` o en consola.
+
+---
+
+## 1. Tabla rápida: Síntoma → Qué significa → Cómo se arregla
+
+| Mensaje o síntoma | Causa más común | Solución paso a paso |
+| --- | --- | --- |
+| **`link` DOWN o sin concesión DHCP** | Cable Ethernet desconectado, roto o puerto de pared apagado | Revisa luz LED de red y ejecuta `tetherctl diag show --latest` (`ip -br link`, `ethtool`). Sin enlace físico no hay remediación remota posible. |
+| **Enlace Ethernet UP pero todo hace timeout (`vps_ssh_port` y `target_tcp` FAIL)** | El switch de la sede exige **802.1X / Port Security** o dejó el puerto en una VLAN de invitados | Revisa `nmcli device status` en el snapshot `diag`; coordina autorización de puerto/VLAN en la sede y prueba primero `curl` local desde el Linux. |
+| **`dns_internal` FAIL (`NXDOMAIN`), pero la IP directa funciona** | DNS split-horizon interno no resolvió en ese segmento | **En remoto (o TUI `E`):** `tetherctl remote set-local-bind --profile <p> --bind <IP>:<PORT> --yes` + `reload-config`. |
+| **`vps_ssh_port` FAIL / Timeout hacia `<VPS_IP>:<SSH_PORT>`** | Firewall del sitio bloquea puerto `22`/`443` o falta regla en el VPS | Prueba `tunnel_ports = [8080, 8443, 2222, 443, 22]` (con `sshd` y `ufw allow` abiertos en el VPS + Firewall Group de Vultr). |
+| **El VPS en Ubuntu 24.04/26.04 solo escucha en `22` aunque añadiste `Port 8080`** | `systemd` `ssh.socket` activa socket activation e ignora puertos extra en `sshd_config.d` | En el VPS: `sudo systemctl disable --now ssh.socket && sudo systemctl enable --now ssh.service && sudo systemctl restart ssh`. Verifica con `ss -tlnp \| grep sshd`. (`v0.3.1+` ya lo hace en `cloud create`). |
+| **`remote: Canal de control rechazado en 127.0.0.1:9010`** | La línea en `/root/.ssh/authorized_keys` del VPS tiene `restrict,port-forwarding` pero olvidó `permitlisten` para el `control_port` (`9010`) | Añade `permitlisten="127.0.0.1:9010"` junto al puerto del túnel de datos (`permitlisten="127.0.0.1:9000"`). |
+| **`ALERTA MITM / known_hosts` (`KeyChanged`)** | Se reinstaló o recreó el VPS reutilizando la misma IP pública | Confirma que el cambio de VPS fue tuyo y limpia la huella vieja: `tetherctl remote forget-host-key --host <VPS_IP> --yes` (o localmente `ssh-keygen -R "[<VPS_IP>]:<SSH_PORT>"`). |
+| **`Token de autenticación inválido` (`-32001`) al usar servicio `systemd` o S4U** | El servicio arrancó sin leer `TETHER_AGENT_TOKEN` | Linux: `sudo systemctl edit tetherctl-agent` y añade `Environment="TETHER_AGENT_TOKEN=..."` (`chmod 600`). Windows: `[Environment]::SetEnvironmentVariable("TETHER_AGENT_TOKEN", "...", "Machine")`. |
+| **`No existe la llave` al arrancar como servicio `SYSTEM` en Windows o Linux** | El `tether.toml` usa `~` (`~/.ssh/id_ed25519`); para `SYSTEM`/`root`, `~` apunta a otra carpeta | Usa **rutas absolutas**: `/etc/tetherctl/keys/id_ed25519` (Linux) o `C:\\tetherctl\\keys\\id_ed25519` (Windows). |
+| **`Permission denied` al leer llave privada en Windows** | Permisos demasiado abiertos en el archivo `.ssh/id_ed25519` | En PowerShell: `icacls C:\tetherctl\keys\id_ed25519 /inheritance:r /grant:r "SYSTEM:(R)" "$($env:USERNAME):(R)"`. |
+| **El servicio en Linux falla enseguida en `ExecStartPre`** | No está instalado `nc` (netcat) en esa distribución | Instala `netcat-openbsd` (Debian/Ubuntu) o `nmap-ncat` (Fedora/RHEL). |
+| **El túnel por usuario se cierra cuando sales de SSH en Linux** | `systemd --user` se detiene al cerrar sesión si no hay linger | Ejecuta `sudo loginctl enable-linger "$USER"` o instala con `--system`. |
+| **Windows Defender / SmartScreen bloquea `tetherctl.exe`** | Binario recién descargado con marca *Mark-of-the-Web* | `Unblock-File C:\tetherctl\tetherctl.exe` y `Add-MpPreference -ExclusionPath C:\tetherctl`. |
+| **`attach --wait` agota el tiempo** | El remoto no está corriendo o empujando `remote_bind` | Revisa con `tetherctl remote status` y pulsa `s` (o `D` para ver por qué falla en el remoto); en el VPS comprueba `ss -tlnp \| grep <REMOTE_BIND_PORT>`. |
+| **Error `-32002` o `deshabilitada` al usar `remote set-*` / `reload-config`** | Faltó `--yes` o `allow_remote_admin` está en `false` | Añade `--yes` al comando y asegúrate de tener `allow_remote_admin = true` en `[agent]` del remoto. |
+
+---
+
+## 2. Preguntas frecuentes de quien empieza (FAQ)
+
+### ¿Si cierro la TUI (`q`) o cierro la terminal se caen mis túneles?
+- Los túneles que ya estaban corriendo como servicios del sistema (`install-service`) o en segundo plano **NO se detienen** al salir de la TUI (salvo el caso específico en Linux si instalaste sin `--system` y sin `loginctl enable-linger`).
+- Si usaste `tetherctl up --profile ...` directamente en una terminal sin servicio y cierras esa ventana, el proceso sí se cerrará. Para dejarlo fijo, usa `install-service` o la tecla `I` en la TUI.
+
+### ¿Puedo usar `tetherctl` sin tener cuenta de Vultr ni usar `[cloud]`?
+**Sí.** La sección `[cloud]` es totalmente opcional. Si ya tienes cualquier VPS Linux con acceso SSH, simplemente omites `[cloud]` y pones la IP/puerto del VPS en `[agent]`, `[endpoints.<nombre>]` y `[profiles.<nombre>]`.
+
+### ¿Necesito instalar Git Bash u OpenSSH cliente en Windows?
+**No.** Por defecto (`backend = "russh"`), `tetherctl.exe` lleva su propio motor SSH escrito en Rust puro, por lo que funciona directo desde PowerShell, Windows Terminal o como tarea programada sin sesión de usuario.
+
+### ¿Qué diferencia hay entre `doctor` y `diag`?
+- **`doctor`** es una revisión en vivo de preflight (`PASS/WARN/FAIL`). Con `--skip-network` valida archivos locales sin red.
+- **`diag`** guarda **automáticamente** en disco (`state/diag/`) una foto completa cuando ocurre un fallo (red, DNS, rutas, servicio, logs, checks) y te deja exportarla a un `.tar.gz`/`.zip` verificado con `SHA256SUMS.txt` para analizarla después sin Internet.
+
+### ¿Si ejecuto `doctor` antes de entregar el Linux en la oficina y dice FAIL porque aún no veo la red de la otra sede, está mal?
+Es completamente normal si lo ejecutas sin `--skip-network`! Antes de entregar un equipo preconfigurado debes correr **`tetherctl doctor --profile <p> --skip-network`**, que valida sintaxis, llaves, `known_hosts` y configuración local sin exigir conectividad al sitio de destino.
+
+### ¿Dónde se guardan mis logs, estados y auditoría?
+Por defecto en el directorio de datos local del usuario (o en `/var/lib/tetherctl` / `/root/.local/share/tetherctl` cuando corre como servicio `root`, o donde indique `TETHER_STATE_DIR`):
+- `state/<perfil>.json` (`0600`)
+- `state/agent.json` (`0600`)
+- `state/diag/<perfil>-*.json` (`0600`)
+- `state/audit.log` (`0600`)
+- `logs/tetherctl.log` (rotación automática `5 MiB × 3`)
+
+---
+
+**Anterior:** [← Capítulo 7: Cloud y seguridad](07-cloud-costos-y-seguridad.md) | **Siguiente:** [Capítulo 9 — Guía técnica para Agentes de IA →](09-guia-para-agentes-ia.md)

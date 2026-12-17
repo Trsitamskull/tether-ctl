@@ -2,6 +2,22 @@
 
 Todos los cambios relevantes del proyecto se documentan en este archivo.
 
+## [0.4.0] - 2026-12-16
+
+### Añadido
+- **TUI interactiva completa (`src/tui.rs`, `src/supervisor.rs`, `src/service.rs`):**
+  - **`attach` directo desde la TUI (`a` / `: attach`):** espera hasta 60s a que el VPS exponga `remote_bind`, abre el túnel local `-L` y muestra un toast con la URL lista para abrir en navegador.
+  - **Visor diagnóstico `diag` con 4 pestañas (`g` / `: diag`):** navega con `1-4` o `Tab` entre `[1] Checks`, `[2] Red & DNS`, `[3] Servicios & Logs` y `[4] Acciones sugeridas`; **`e`** exporta `.tar.gz` local o descarga el paquete remoto (`diag_pull`).
+  - **Formulario modal de remediación remota (`E` / `: remote-edit`):** edita `local_bind`, `health_url`, `tunnel_ports` o `forget_host_key` sobre el endpoint remoto seleccionado con validación previa, modal de confirmación, `reload_config` automático y registro en `audit.log`; nuevo comando `: remote-restart-agent`.
+  - **Asistente visual de servicios (`I` / `: service-manager`):** vista previa en vivo de la unidad `systemd` o tarea XML de Windows (`--dry-run`), selector de tipo (`t`: Túnel / Agente / Watchdog) y ámbito (`m`: Sistema / Usuario), e instalación/desinstalación directa (`i`/`u`) local o remota.
+- **Instaladores verificados y paquetes nativos (`scripts/install.sh`, `scripts/install.ps1`, `.github/workflows/release.yml`):**
+  - `install.sh` (Linux `x86_64`) e `install.ps1` (Windows `x86_64` PowerShell) con descarga, verificación estricta de `SHA256SUMS.txt`, `--from-dir` / `-FromDir` para entornos offline USB, `Unblock-File`, gestión limpia de `PATH` y `--uninstall` / `-Uninstall`.
+  - Empaquetado nativo `.deb` (`amd64`) y `.rpm` (`x86_64`) en GitHub Releases + pruebas automáticas de ambos instaladores dentro de GitHub Actions.
+- **Documentación por capítulos (`docs/01`–`09`), `AGENTS.md`, `MEMORY.md` y `README.md` renovado:**
+  - Manual progresivo pensado tanto para personas que empiezan desde cero (analogías, glosario A–Z, guía campo por campo y diccionario CLI) como para agentes de IA (`docs/09-guia-para-agentes-ia.md`), conservando todos los runbooks por combinación OS y el caso de sede remota por Ethernet (`PRU-005`), junto con reglas de sincronización continua en [`AGENTS.md`](AGENTS.md) y memoria técnica en [`MEMORY.md`](MEMORY.md).
+
+---
+
 ## [0.3.2] - 2026-12-16
 
 ### Añadido

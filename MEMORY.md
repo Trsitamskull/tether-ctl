@@ -1,0 +1,57 @@
+# `MEMORY.md` — Memoria persistente del proyecto `tether-ctl`
+
+> Archivo de memoria operativa para mantener continuidad entre sesiones humanas y agentes de IA. **Actualizar cada vez que cambie la arquitectura, se tome una decisión de diseño o se descubra un error/pitfall en CI o laboratorio.**
+
+---
+
+## 1. Estado actual del proyecto
+- **Versión activa:** `0.4.0` (`Cargo.toml`, `CHANGELOG.md`, `README.md`, `tether.toml.example`).
+- **Repositorio:** `Trsitamskull/tether-ctl` (rama principal `main`, licencia MIT).
+- **Releases previos verificados en GitHub:** `v0.3.0`, `v0.3.1`, `v0.3.2` (todos con binario estático Linux musl + Windows MSVC `+crt-static` + `SHA256SUMS.txt`). En `v0.4.0` se añaden paquetes `.deb` / `.rpm` e instaladores `install.sh` / `install.ps1`.
+
+---
+
+## 2. Preferencias y decisiones del propietario del proyecto
+1. **La TUI es el producto central para humanos:** el usuario prefiere operar visualmente desde `tetherctl` (estilo k9s / Claude Code / Antigravity) con modales claros, vistas previas antes de ejecutar cambios, gráficos en vivo y cero memorización de flags CLI.
+2. **Documentación muy extensa, didáctica y por capítulos:** el usuario está aprendiendo, así que la documentación debe explicar cada concepto, campo y comando de forma comprensible para principiantes (`docs/01`–`08`), además de mantener una guía técnica precisa para agentes de IA (`docs/09`).
+3. **Instaladores reales y verificados:** `scripts/install.sh` y `scripts/install.ps1` deben comprobar siempre `SHA256SUMS.txt`, respetar `tether.toml` existente y probarse automáticamente dentro de CI en Ubuntu y Windows.
+4. **Regla estricta de mantenimiento continuo:** en **cada** cambio revisar y actualizar si hace falta el `README.md`, los capítulos en `docs/`, los textos de ayuda dentro de la propia app (`src/tui.rs` ayuda/paleta/barra inferior y `src/cli.rs` `--help`), `tether.toml.example`, `CHANGELOG.md` y este `MEMORY.md`.
+5. **Funcionalidades evaluadas y descartadas por el momento (no implementar salvo petición expresa):**
+   - **Túnel SSH envuelto en TLS (`wss://`):** `russh` ya cifra todo; doble cifrado y mantener dominio/proxy/certificados en el VPS reducen velocidad y añaden complejidad innecesaria mientras `:8080`/`:443` directo funcione. (Solo reconsiderar si un firewall corporativo aplica DPI bloqueando el banner `SSH-2.0`).
+   - **Rotación automática remota de `TETHER_AGENT_TOKEN`:** descartada por considerarse innecesaria y riesgosa en entornos pequeños.
+   - **Auto-actualización remota del binario (`remote self-update`):** descartada por no aportar valor operativo frente a riesgo de rollback.
+
+---
+
+## 3. Mapa rápido de arquitectura (`v0.4.0`)
+- **`src/main.rs` + `src/cli.rs`:** entrada CLI/TUI; arranque zero-config en TUI si falta `tether.toml`.
+- **`src/config.rs`:** parser estricto TOML (`deny_unknown_fields`), expansión `~`, validación de `remote_admin_allowlist` contra `HARD_REMOTE_ADMIN_ALLOWLIST`, soporte hostname en `local_bind`.
+- **`src/ssh.rs`:** sesiones `russh` `-N` + soporte `ssh-agent`, jitter en keepalive, `ProxyCommand` opcional y selección por fallback de `tunnel_ports`.
+- **`src/supervisor.rs`:** supervisor de túnel, backoff `3,5,10,20,30s` (±20% jitter), watchdog anti-zombi cada `20s` (3 fallos), `wait_for_remote_bind` / `run_attach`, `run_doctor` (con `--skip-network` y `reverse_target`), disparo no bloqueante de `diag`, logs rotativos `5 MiB × 3`, estado atómico `0600`.
+- **`src/agent.rs` + `src/remote.rs` + `src/rpc.rs`:** servidor JSON-RPC 2.0 (`MAX_RPC_LINE_BYTES = 4 MiB`), canal `-R` independiente en `control_port`, autenticación en tiempo constante (`hello`), rate limit 10/min y `state/audit.log` (`0600`) para remediación administrativa (`reload_config`, `set_local_bind`, `set_profile_option`, `restart_profile`, `restart_agent`, `install_service`, `uninstall_service`, `forget_host_key`) más lectura (`doctor`, `diag`, `diag_pull`, `probe_target`, `network`).
+- **`src/diag.rs`:** snapshots offline multiplataforma (Linux & Windows) en `state/diag/`, rotación (`max_snapshots = 5`), presupuesto (`256 KiB`), exportación/importación `.tar.gz` y `.zip` con `README.txt` y `SHA256SUMS.txt`.
+- **`src/cloud.rs`:** trait `Provider` + `VultrProvider`, `cloud-init` con `ssh.socket` deshabilitado y `permitlisten` para `tunnel_ports` + `remote_bind` + `control_port`, tags `owner`/`profile`/`purpose`, `max_cost_usd`, `cloud adopt`, `cloud reap`, DuckDNS.
+- **`src/service.rs`:** generación de unidades `systemd` (`After=network-online.target`, `ExecStartPre` con `nc -z`, `Restart=always`) y Windows Task Scheduler XML (`BootTrigger` + `S4U`), con helper común `render_service_definition`.
+- **`src/tui.rs`:** TUI completa (`:` paleta, `a` attach, `g` visor `diag` de 4 pestañas, `E` remediación remota batch con confirmación, `I` gestor visual de servicios con preview `--dry-run`, `D` doctor local/remoto, `R` reporte, `n`/`e` formularios, `P` pánico).
+
+---
+
+## 4. Pitfalls técnicos y lecciones aprendidas (CI y Laboratorio)
+- **Entorno local vs CI GitHub Actions:** en este entorno local pueden no estar instalados `clippy` ni `rustfmt`, mientras que GitHub Actions ejecuta `cargo clippy --all-targets -- -D warnings` y `cargo test --locked` en `ubuntu-latest` y `windows-latest`:
+  - Sincronizar siempre `Cargo.lock` antes de hacer push si cambia `Cargo.toml`.
+  - Evitar devolver structs grandes (`RpcResponse` >= 152 bytes) como variante `Err` (`clippy::result_large_err` → usar `Option<RpcResponse>`).
+  - En tests/structs evitar mutar campos tras `Default::default()` (`clippy::field_reassign_with_default` → usar `Struct { field: v, ..Default::default() }`).
+  - Usar `#[allow(unused_mut)]` cuando una variable solo se muta dentro de `#[cfg(target_os = "linux")]` y no en Windows/macOS.
+  - Revisar `else if` en vez de `else { if ... }` (`collapsible_else_if`) y mantener funciones con `<= 7` parámetros.
+- **Ubuntu 24.04/26.04 en VPS:** `ssh.socket` ignora puertos extra añadidos en `/etc/ssh/sshd_config.d/`; hay que ejecutar `systemctl disable --now ssh.socket && systemctl enable --now ssh.service`.
+- **`authorized_keys` restringido:** si falta `permitlisten="127.0.0.1:<control_port>"`, el túnel de datos `-R 9000` sube pero el agente `-R 9010` es rechazado silenciosamente.
+- **Servicios `SYSTEM` / `S4U` en Windows y Linux:** no usar `~` en `identity_file` o `known_hosts_file`; usar rutas absolutas (`/etc/tetherctl/keys/id_ed25519` o `C:\\tetherctl\\keys\\id_ed25519`) y variables de entorno de máquina (`setx /M` o drop-in `systemd`).
+
+---
+
+## 5. Backlog priorizado para futuras versiones (`v0.5.0+`)
+1. **Binarios ARM64 en Releases (`aarch64-unknown-linux-musl`):** para Raspberry Pi / mini-PC Linux de bajo consumo por Ethernet.
+2. **Failover multi-VPS (`ssh_hosts = [...]`):** conmutación automática a un segundo VPS si cae el principal.
+3. **Más proveedores cloud / DNS:** Hetzner Cloud, DigitalOcean y Cloudflare DNS dinámico.
+4. **Pruebas E2E reales en CI:** levantar un contenedor Docker con `sshd` real en GitHub Actions para probar `agent` ↔ `remote` ↔ `attach --wait` y cortes de red en vivo.
+5. **Alertas proactivas (Webhook / Telegram / Discord):** aviso si un endpoint cae > N minutos o llega al 75%/90% del presupuesto.

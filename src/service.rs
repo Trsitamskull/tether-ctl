@@ -290,6 +290,18 @@ fn xml_escape(input: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+/// Render the platform-appropriate service definition (`systemd` unit on Unix, Task Scheduler XML on Windows).
+pub fn render_service_definition(spec: &ServiceSpec) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        render_windows_task_xml(spec)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        render_systemd_unit(spec)
+    }
+}
+
 /// Install an OS service (systemd on Linux, Scheduled Task on Windows) or print the generated
 /// configuration when `dry_run` is true.
 pub fn install_service(
@@ -303,14 +315,7 @@ pub fn install_service(
     let spec = ServiceSpec::build(profile, config_path, system_scope, kind, target_probe)?;
 
     if dry_run {
-        #[cfg(target_os = "windows")]
-        {
-            println!("{}", render_windows_task_xml(&spec));
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            println!("{}", render_systemd_unit(&spec));
-        }
+        println!("{}", render_service_definition(&spec));
         return Ok(());
     }
 

@@ -1,4 +1,4 @@
-# Configuración de ejemplo para tetherctl v0.3.2 (tether.toml)
+# Configuración de ejemplo para tetherctl v0.4.0 (tether.toml)
 # Todas las rutas con ~ se expanden al directorio HOME en Linux y Windows.
 # En servicios SYSTEM de Windows usa rutas absolutas (ej. C:\tetherctl\keys\id_ed25519).
 # NUNCA guardes contraseñas, tokens ni API keys aquí. Usa variables TETHER_* o el keyring del SO.

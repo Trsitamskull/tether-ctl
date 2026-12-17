@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -37,17 +37,20 @@ use crate::cloud::{
     cfg_control_ports_for_profile, cloud_create_with_provider, cloud_destroy_with_provider,
     cloud_reap_with_provider, cloud_recreate_with_provider, cloud_update_dns, session_start,
 };
-use crate::config::{Config, ProfileConfig, SshBackend, TunnelMode};
+use crate::config::{Config, ProfileConfig, SshBackend, TunnelMode, parse_host_port};
 use crate::diag::{
     DiagSnapshot, collect_diag_snapshot, export_diag_bundle, import_diag_bundle,
 };
 use crate::health::{check_health, sanitize_text};
 use crate::remote::{call_remote_rpc, list_configured_endpoints, resolve_remote_target};
 use crate::report::{build_report, render_markdown, write_reports};
+use crate::service::{
+    ServiceKind, ServiceSpec, install_service, render_service_definition, uninstall_service,
+};
 use crate::supervisor::{
     CheckStatus, DoctorReport, ProfileRuntimeState, StateStore, TunnelState, clean_local_state,
     format_duration, load_or_default_state, read_recent_log_lines, run_doctor,
-    spawn_detached_supervisor, stop_profile_tunnel,
+    spawn_detached_supervisor, stop_profile_tunnel, wait_for_remote_bind,
 };
 
 struct TerminalGuard;
@@ -145,6 +148,17 @@ enum EndpointSelection {
     Remote(String),
 }
 
+#[derive(Debug, Clone)]
+struct RemoteAdminBatch {
+    endpoint: String,
+    profile: String,
+    local_bind: Option<String>,
+    health_url: Option<String>,
+    tunnel_ports_json: Option<String>,
+    forget_host_key: Option<String>,
+    summary: String,
+}
+
 enum ModalKind {
     ConfirmDestroy {
         profile: String,
@@ -174,6 +188,13 @@ enum ModalKind {
         lines: Vec<(String, Color)>,
         scroll: usize,
     },
+    DiagViewer {
+        title: String,
+        snapshot: Box<DiagSnapshot>,
+        remote_endpoint: Option<String>,
+        active_tab: usize,
+        scroll: usize,
+    },
     CommandPalette {
         query: String,
         selected: usize,
@@ -189,6 +210,21 @@ enum ModalKind {
         method: &'static str,
         params: Value,
         summary: String,
+    },
+    ConfirmRemoteAdminBatch(RemoteAdminBatch),
+    RemoteAdminEditor {
+        endpoint: String,
+        field_idx: usize,
+        fields: Vec<(&'static str, TextArea<'static>)>,
+        validation_err: Option<String>,
+    },
+    ServiceWizard {
+        remote_endpoint: Option<String>,
+        profile: String,
+        kind: ServiceKind,
+        system_scope: bool,
+        preview_lines: Vec<String>,
+        scroll: usize,
     },
     ProfileEditor {
         profile_name: String,
@@ -217,6 +253,11 @@ enum TuiEvent {
     ShowDoctor {
         title: String,
         lines: Vec<(String, Color)>,
+    },
+    ShowDiag {
+        title: String,
+        snapshot: Box<DiagSnapshot>,
+        remote_endpoint: Option<String>,
     },
     ShowViewer {
         title: String,
@@ -278,6 +319,12 @@ const PALETTE_COMMANDS: &[PaletteCmd] = &[
         desc: "Arranca el túnel seleccionado (local o remoto)",
     },
     PaletteCmd {
+        id: "attach",
+        label: "Conectar attach (-L)",
+        shortcut: "a",
+        desc: "Espera a que el VPS exponga remote_bind y abre el salto local",
+    },
+    PaletteCmd {
         id: "stop",
         label: "Detener túnel",
         shortcut: "x",
@@ -305,7 +352,7 @@ const PALETTE_COMMANDS: &[PaletteCmd] = &[
         id: "diag",
         label: "Snapshot diagnóstico",
         shortcut: "g",
-        desc: "Captura/consulta snapshot offline (Local o Remoto)",
+        desc: "Abre visor con pestañas diag (Local o Remoto)",
     },
     PaletteCmd {
         id: "diag-export",
@@ -326,6 +373,12 @@ const PALETTE_COMMANDS: &[PaletteCmd] = &[
         desc: "Muestra interfaces, rutas, DNS y salto VPS del remoto",
     },
     PaletteCmd {
+        id: "remote-edit",
+        label: "Remediar endpoint remoto",
+        shortcut: "E",
+        desc: "Edita local_bind, health_url, tunnel_ports o known_hosts vía RPC",
+    },
+    PaletteCmd {
         id: "remote-reload",
         label: "Recargar config remota",
         shortcut: "-",
@@ -336,6 +389,18 @@ const PALETTE_COMMANDS: &[PaletteCmd] = &[
         label: "Reiniciar perfil remoto",
         shortcut: "-",
         desc: "Envía restart_profile al agente remoto (allow_remote_admin)",
+    },
+    PaletteCmd {
+        id: "remote-restart-agent",
+        label: "Reiniciar agente remoto",
+        shortcut: "-",
+        desc: "Reconecta el canal de control del agente remoto vía RPC",
+    },
+    PaletteCmd {
+        id: "service-manager",
+        label: "Servicios SO (preview)",
+        shortcut: "I",
+        desc: "Vista previa systemd/Task Scheduler + instalar o desinstalar",
     },
     PaletteCmd {
         id: "cloud-create",
@@ -632,6 +697,20 @@ pub async fn run_tui(
                         scroll: 0,
                     });
                 }
+                TuiEvent::ShowDiag {
+                    title,
+                    snapshot,
+                    remote_endpoint,
+                } => {
+                    app.busy_label = None;
+                    app.modal = Some(ModalKind::DiagViewer {
+                        title,
+                        snapshot,
+                        remote_endpoint,
+                        active_tab: 0,
+                        scroll: 0,
+                    });
+                }
                 TuiEvent::ShowViewer {
                     title,
                     profile_name,
@@ -727,6 +806,36 @@ fn handle_mouse(app: &mut AppState, mouse: MouseEvent) {
                 *scroll = scroll.saturating_sub(1);
             } else {
                 *scroll = scroll.saturating_add(1).min(lines.len().saturating_sub(1));
+            }
+            return;
+        }
+        Some(ModalKind::DiagViewer {
+            snapshot,
+            active_tab,
+            scroll,
+            ..
+        }) => {
+            let max_idx = build_diag_tab_lines(snapshot, *active_tab)
+                .len()
+                .saturating_sub(1);
+            if up {
+                *scroll = scroll.saturating_sub(2);
+            } else {
+                *scroll = scroll.saturating_add(2).min(max_idx);
+            }
+            return;
+        }
+        Some(ModalKind::ServiceWizard {
+            preview_lines,
+            scroll,
+            ..
+        }) => {
+            if up {
+                *scroll = scroll.saturating_sub(1);
+            } else {
+                *scroll = scroll
+                    .saturating_add(1)
+                    .min(preview_lines.len().saturating_sub(1));
             }
             return;
         }
@@ -891,6 +1000,11 @@ fn handle_key(app: &mut AppState, key: KeyEvent) -> bool {
                 }
             }
         },
+        KeyCode::Char('a') => {
+            if let Some(name) = app.selected_profile_name().map(str::to_string) {
+                spawn_attach_task(app, name);
+            }
+        }
         KeyCode::Char('x') => match app.selected_endpoint() {
             EndpointSelection::Remote(ep) => {
                 let prof = app.selected_profile_name().map(str::to_string);
@@ -1009,6 +1123,8 @@ fn handle_key(app: &mut AppState, key: KeyEvent) -> bool {
                 app.modal = Some(build_editor_modal(&view.name, &view.config));
             }
         }
+        KeyCode::Char('E') => open_remote_admin_editor(app),
+        KeyCode::Char('I') => open_service_wizard(app),
         KeyCode::Char('n') => {
             app.modal = Some(build_new_profile_wizard());
         }
@@ -1226,6 +1342,187 @@ fn handle_modal_key(app: &mut AppState, key: KeyEvent) -> bool {
                 });
             }
         },
+        ModalKind::DiagViewer {
+            title,
+            snapshot,
+            remote_endpoint,
+            mut active_tab,
+            mut scroll,
+        } => match code {
+            KeyCode::Esc | KeyCode::Char('q') => {}
+            KeyCode::Char('1') => {
+                active_tab = 0;
+                scroll = 0;
+                app.modal = Some(ModalKind::DiagViewer {
+                    title,
+                    snapshot,
+                    remote_endpoint,
+                    active_tab,
+                    scroll,
+                });
+            }
+            KeyCode::Char('2') => {
+                active_tab = 1;
+                scroll = 0;
+                app.modal = Some(ModalKind::DiagViewer {
+                    title,
+                    snapshot,
+                    remote_endpoint,
+                    active_tab,
+                    scroll,
+                });
+            }
+            KeyCode::Char('3') => {
+                active_tab = 2;
+                scroll = 0;
+                app.modal = Some(ModalKind::DiagViewer {
+                    title,
+                    snapshot,
+                    remote_endpoint,
+                    active_tab,
+                    scroll,
+                });
+            }
+            KeyCode::Char('4') => {
+                active_tab = 3;
+                scroll = 0;
+                app.modal = Some(ModalKind::DiagViewer {
+                    title,
+                    snapshot,
+                    remote_endpoint,
+                    active_tab,
+                    scroll,
+                });
+            }
+            KeyCode::Right | KeyCode::Tab => {
+                active_tab = (active_tab + 1) % 4;
+                scroll = 0;
+                app.modal = Some(ModalKind::DiagViewer {
+                    title,
+                    snapshot,
+                    remote_endpoint,
+                    active_tab,
+                    scroll,
+                });
+            }
+            KeyCode::Left | KeyCode::BackTab => {
+                active_tab = if active_tab == 0 { 3 } else { active_tab - 1 };
+                scroll = 0;
+                app.modal = Some(ModalKind::DiagViewer {
+                    title,
+                    snapshot,
+                    remote_endpoint,
+                    active_tab,
+                    scroll,
+                });
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let max_idx = build_diag_tab_lines(&snapshot, active_tab)
+                    .len()
+                    .saturating_sub(1);
+                scroll = scroll.saturating_add(1).min(max_idx);
+                app.modal = Some(ModalKind::DiagViewer {
+                    title,
+                    snapshot,
+                    remote_endpoint,
+                    active_tab,
+                    scroll,
+                });
+            }
+            KeyCode::PageDown => {
+                let max_idx = build_diag_tab_lines(&snapshot, active_tab)
+                    .len()
+                    .saturating_sub(1);
+                scroll = scroll.saturating_add(10).min(max_idx);
+                app.modal = Some(ModalKind::DiagViewer {
+                    title,
+                    snapshot,
+                    remote_endpoint,
+                    active_tab,
+                    scroll,
+                });
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                scroll = scroll.saturating_sub(1);
+                app.modal = Some(ModalKind::DiagViewer {
+                    title,
+                    snapshot,
+                    remote_endpoint,
+                    active_tab,
+                    scroll,
+                });
+            }
+            KeyCode::PageUp => {
+                scroll = scroll.saturating_sub(10);
+                app.modal = Some(ModalKind::DiagViewer {
+                    title,
+                    snapshot,
+                    remote_endpoint,
+                    active_tab,
+                    scroll,
+                });
+            }
+            KeyCode::Char('y') | KeyCode::Char('c') => {
+                let text: String = build_diag_tab_lines(&snapshot, active_tab)
+                    .into_iter()
+                    .map(|(l, _)| l)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let copied = copy_to_clipboard(&text);
+                app.set_toast(
+                    if copied {
+                        "Pestaña diag copiada al portapapeles."
+                    } else {
+                        "No se encontró utilidad de portapapeles."
+                    },
+                    if copied { Color::Green } else { Color::Yellow },
+                );
+                app.modal = Some(ModalKind::DiagViewer {
+                    title,
+                    snapshot,
+                    remote_endpoint,
+                    active_tab,
+                    scroll,
+                });
+            }
+            KeyCode::Char('e') => {
+                if let Some(ep) = remote_endpoint {
+                    spawn_remote_diag_pull_task(app, ep, Some(snapshot.profile));
+                } else {
+                    let out = PathBuf::from(format!("diag-{}.tar.gz", snapshot.profile));
+                    match export_diag_bundle(Some(&snapshot.profile), &out) {
+                        Ok(res) => {
+                            let short = &res.sha256[..12.min(res.sha256.len())];
+                            let msg = format!(
+                                "Paquete diag exportado: {} (SHA-256: {short}...)",
+                                res.out_path
+                            );
+                            app.set_toast(msg.clone(), Color::Green);
+                            app.push_app_log(msg);
+                        }
+                        Err(e) => {
+                            app.set_toast(format!("Error exportando diag: {e}"), Color::Red);
+                        }
+                    }
+                    app.modal = Some(ModalKind::DiagViewer {
+                        title,
+                        snapshot,
+                        remote_endpoint,
+                        active_tab,
+                        scroll,
+                    });
+                }
+            }
+            _ => {
+                app.modal = Some(ModalKind::DiagViewer {
+                    title,
+                    snapshot,
+                    remote_endpoint,
+                    active_tab,
+                    scroll,
+                });
+            }
+        },
         ModalKind::CommandPalette {
             mut query,
             mut selected,
@@ -1311,6 +1608,198 @@ fn handle_modal_key(app: &mut AppState, key: KeyEvent) -> bool {
                     method,
                     params,
                     summary,
+                });
+            }
+        },
+        ModalKind::ConfirmRemoteAdminBatch(batch) => match code {
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('s') => {
+                spawn_remote_admin_batch(app, batch);
+            }
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => {}
+            _ => app.modal = Some(ModalKind::ConfirmRemoteAdminBatch(batch)),
+        },
+        ModalKind::RemoteAdminEditor {
+            endpoint,
+            mut field_idx,
+            mut fields,
+            mut validation_err,
+        } => match code {
+            KeyCode::Esc => {}
+            KeyCode::Tab | KeyCode::Down => {
+                field_idx = (field_idx + 1) % fields.len();
+                app.modal = Some(ModalKind::RemoteAdminEditor {
+                    endpoint,
+                    field_idx,
+                    fields,
+                    validation_err,
+                });
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                field_idx = if field_idx == 0 {
+                    fields.len() - 1
+                } else {
+                    field_idx - 1
+                };
+                app.modal = Some(ModalKind::RemoteAdminEditor {
+                    endpoint,
+                    field_idx,
+                    fields,
+                    validation_err,
+                });
+            }
+            KeyCode::Enter => match prepare_remote_admin_batch(&endpoint, &fields) {
+                Ok(batch) => {
+                    app.modal = Some(ModalKind::ConfirmRemoteAdminBatch(batch));
+                }
+                Err(e) => {
+                    validation_err = Some(sanitize_text(&e.to_string()));
+                    app.modal = Some(ModalKind::RemoteAdminEditor {
+                        endpoint,
+                        field_idx,
+                        fields,
+                        validation_err,
+                    });
+                }
+            },
+            _ => {
+                if let Some((_, textarea)) = fields.get_mut(field_idx) {
+                    textarea.input(key);
+                }
+                app.modal = Some(ModalKind::RemoteAdminEditor {
+                    endpoint,
+                    field_idx,
+                    fields,
+                    validation_err: None,
+                });
+            }
+        },
+        ModalKind::ServiceWizard {
+            remote_endpoint,
+            profile,
+            mut kind,
+            mut system_scope,
+            mut preview_lines,
+            mut scroll,
+        } => match code {
+            KeyCode::Esc | KeyCode::Char('q') => {}
+            KeyCode::Char('t') => {
+                kind = match kind {
+                    ServiceKind::Tunnel => ServiceKind::Agent,
+                    ServiceKind::Agent => ServiceKind::Watchdog,
+                    ServiceKind::Watchdog => ServiceKind::Tunnel,
+                };
+                preview_lines = render_service_preview(
+                    &app.cfg,
+                    &app.config_path,
+                    &profile,
+                    kind,
+                    system_scope,
+                );
+                scroll = 0;
+                app.modal = Some(ModalKind::ServiceWizard {
+                    remote_endpoint,
+                    profile,
+                    kind,
+                    system_scope,
+                    preview_lines,
+                    scroll,
+                });
+            }
+            KeyCode::Char('m') => {
+                system_scope = !system_scope;
+                preview_lines = render_service_preview(
+                    &app.cfg,
+                    &app.config_path,
+                    &profile,
+                    kind,
+                    system_scope,
+                );
+                scroll = 0;
+                app.modal = Some(ModalKind::ServiceWizard {
+                    remote_endpoint,
+                    profile,
+                    kind,
+                    system_scope,
+                    preview_lines,
+                    scroll,
+                });
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                scroll = scroll
+                    .saturating_add(1)
+                    .min(preview_lines.len().saturating_sub(1));
+                app.modal = Some(ModalKind::ServiceWizard {
+                    remote_endpoint,
+                    profile,
+                    kind,
+                    system_scope,
+                    preview_lines,
+                    scroll,
+                });
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                scroll = scroll.saturating_sub(1);
+                app.modal = Some(ModalKind::ServiceWizard {
+                    remote_endpoint,
+                    profile,
+                    kind,
+                    system_scope,
+                    preview_lines,
+                    scroll,
+                });
+            }
+            KeyCode::Char('i') | KeyCode::Enter => {
+                if let Some(ep) = remote_endpoint {
+                    let is_agent = kind == ServiceKind::Agent;
+                    let role = if is_agent { "agent" } else { &profile };
+                    let scope_lbl = if system_scope { "system" } else { "user" };
+                    app.modal = Some(ModalKind::ConfirmRemoteAdmin {
+                        endpoint: ep.clone(),
+                        method: "install_service",
+                        params: serde_json::json!({
+                            "profile": profile,
+                            "agent": is_agent,
+                            "system": system_scope,
+                            "confirmed": true
+                        }),
+                        summary: format!(
+                            "Se instalará el servicio '{role}' ({scope_lbl}) en el endpoint remoto '{ep}'.\nRequiere allow_remote_admin = true."
+                        ),
+                    });
+                } else {
+                    spawn_local_service_op(app, profile, kind, system_scope, true);
+                }
+            }
+            KeyCode::Char('u') => {
+                if let Some(ep) = remote_endpoint {
+                    let is_agent = kind == ServiceKind::Agent;
+                    let role = if is_agent { "agent" } else { &profile };
+                    let scope_lbl = if system_scope { "system" } else { "user" };
+                    app.modal = Some(ModalKind::ConfirmRemoteAdmin {
+                        endpoint: ep.clone(),
+                        method: "uninstall_service",
+                        params: serde_json::json!({
+                            "profile": profile,
+                            "agent": is_agent,
+                            "system": system_scope,
+                            "confirmed": true
+                        }),
+                        summary: format!(
+                            "Se desinstalará el servicio '{role}' ({scope_lbl}) del endpoint remoto '{ep}'.\nRequiere allow_remote_admin = true."
+                        ),
+                    });
+                } else {
+                    spawn_local_service_op(app, profile, kind, system_scope, false);
+                }
+            }
+            _ => {
+                app.modal = Some(ModalKind::ServiceWizard {
+                    remote_endpoint,
+                    profile,
+                    kind,
+                    system_scope,
+                    preview_lines,
+                    scroll,
                 });
             }
         },
@@ -2115,6 +2604,11 @@ fn execute_palette_command(app: &mut AppState, id: &str) {
                 }
             }
         },
+        "attach" => {
+            if let Some(name) = app.selected_profile_name().map(str::to_string) {
+                spawn_attach_task(app, name);
+            }
+        }
         "stop" => match app.selected_endpoint() {
             EndpointSelection::Remote(ep) => {
                 let prof = app.selected_profile_name().map(str::to_string);
@@ -2201,6 +2695,26 @@ fn execute_palette_command(app: &mut AppState, id: &str) {
                 }
             }
         },
+        "remote-edit" => open_remote_admin_editor(app),
+        "remote-restart-agent" => match app.selected_endpoint() {
+            EndpointSelection::Remote(ep) => {
+                app.modal = Some(ModalKind::ConfirmRemoteAdmin {
+                    endpoint: ep.clone(),
+                    method: "restart_agent",
+                    params: serde_json::json!({"confirmed": true}),
+                    summary: format!(
+                        "Se ordenará a '{ep}' recargar y reconectar su canal de control.\nRequiere allow_remote_admin = true."
+                    ),
+                });
+            }
+            EndpointSelection::Local => {
+                app.modal = Some(ModalKind::Error {
+                    title: "Selecciona un endpoint remoto".to_string(),
+                    body: "Muévete al panel Endpoints (Tab) y elige un endpoint remoto para reiniciar su agente.".to_string(),
+                });
+            }
+        },
+        "service-manager" => open_service_wizard(app),
         "cloud-create" => {
             if let Some(view) = app.selected_profile() {
                 if app.cfg.cloud.is_none() {
@@ -2429,33 +2943,555 @@ fn format_doctor_lines(rep: &DoctorReport) -> Vec<(String, Color)> {
     lines
 }
 
-fn format_diag_lines(snap: &DiagSnapshot) -> Vec<(String, Color)> {
+fn build_diag_tab_lines(snap: &DiagSnapshot, tab: usize) -> Vec<(String, Color)> {
     let mut lines = Vec::new();
-    lines.push((
-        format!(
-            "Snapshot '{}' | Host: {} | {} | reason={}",
-            snap.profile, snap.host.hostname, snap.host.os, snap.reason
-        ),
-        Color::Cyan,
-    ));
-    lines.push((format!("Timestamp: {}", snap.timestamp), Color::Gray));
-    lines.push((String::new(), Color::Gray));
-    for chk in &snap.checks {
-        let (tag, col) = match chk.status {
-            CheckStatus::Pass => ("PASS", Color::Green),
-            CheckStatus::Warn => ("WARN", Color::Yellow),
-            CheckStatus::Fail => ("FAIL", Color::Red),
-        };
-        lines.push((format!("[{tag}] {:14} {}", chk.name, chk.detail), col));
-    }
-    if !snap.suggested_actions.is_empty() {
-        lines.push((String::new(), Color::Gray));
-        lines.push(("Acciones sugeridas:".to_string(), Color::Cyan));
-        for act in &snap.suggested_actions {
-            lines.push((format!("  • {act}"), Color::Yellow));
+    match tab {
+        0 => {
+            lines.push((
+                format!(
+                    "Snapshot '{}' | Host: {} | {} | reason={}",
+                    snap.profile, snap.host.hostname, snap.host.os, snap.reason
+                ),
+                Color::Cyan,
+            ));
+            lines.push((
+                format!(
+                    "Timestamp: {} | v{} | SHA-256: {}...",
+                    snap.timestamp,
+                    snap.tetherctl_version,
+                    &snap.snapshot_sha256[..16.min(snap.snapshot_sha256.len())]
+                ),
+                Color::Gray,
+            ));
+            lines.push((String::new(), Color::Gray));
+            for chk in &snap.checks {
+                let (tag, col) = match chk.status {
+                    CheckStatus::Pass => ("PASS", Color::Green),
+                    CheckStatus::Warn => ("WARN", Color::Yellow),
+                    CheckStatus::Fail => ("FAIL", Color::Red),
+                };
+                lines.push((format!("[{tag}] {:14} {}", chk.name, chk.detail), col));
+            }
+        }
+        1 => {
+            let push_section = |out: &mut Vec<(String, Color)>, title: &str, items: &[String]| {
+                out.push((format!("── {title} ──"), Color::Cyan));
+                if items.is_empty() {
+                    out.push(("  (sin datos capturados)".to_string(), Color::DarkGray));
+                } else {
+                    for it in items {
+                        out.push((format!("  {it}"), Color::White));
+                    }
+                }
+                out.push((String::new(), Color::Gray));
+            };
+            push_section(&mut lines, "Interfaces (links)", &snap.network.links);
+            push_section(&mut lines, "Direcciones (addrs)", &snap.network.addrs);
+            push_section(&mut lines, "Rutas (routes)", &snap.network.routes);
+            push_section(&mut lines, "DNS (resolv_conf)", &snap.network.resolv_conf);
+            push_section(&mut lines, "Enlace físico (ethtool)", &snap.network.ethtool);
+            push_section(&mut lines, "NetworkManager (nmcli)", &snap.network.nmcli);
+            push_section(&mut lines, "Pistas DHCP / 802.1X", &snap.network.dhcp_hints);
+            push_section(&mut lines, "Puertos locales LISTEN", &snap.network.listeners);
+        }
+        2 => {
+            lines.push(("── Estado del Agente y Perfil ──".to_string(), Color::Cyan));
+            if let Some(ag) = &snap.services.agent_state {
+                lines.push((
+                    format!(
+                        "  Agente '{}' | ssh_host={} | connected={} | err={}",
+                        ag.name,
+                        ag.ssh_host,
+                        ag.connected,
+                        ag.last_error.as_deref().unwrap_or("-")
+                    ),
+                    if ag.connected { Color::Green } else { Color::Yellow },
+                ));
+            } else {
+                lines.push(("  (sin state/agent.json)".to_string(), Color::DarkGray));
+            }
+            if let Some(pr) = &snap.services.profile_state {
+                lines.push((
+                    format!(
+                        "  Perfil '{}' ({}) | state={:?} | reconexiones={} | puerto_activo={:?}",
+                        pr.profile, pr.mode, pr.state, pr.restart_count, pr.active_tunnel_port
+                    ),
+                    Color::White,
+                ));
+            }
+            lines.push((String::new(), Color::Gray));
+            lines.push(("── Estado Servicio OS (systemd/schtasks) ──".to_string(), Color::Cyan));
+            if snap.services.service_status.is_empty() {
+                lines.push(("  (sin salida de servicio)".to_string(), Color::DarkGray));
+            } else {
+                for l in &snap.services.service_status {
+                    lines.push((format!("  {l}"), Color::White));
+                }
+            }
+            lines.push((String::new(), Color::Gray));
+            lines.push(("── Journal / Logs recientes sanitizados ──".to_string(), Color::Cyan));
+            for l in snap.services.journal_tail.iter().chain(snap.logs_tail.iter()) {
+                let col = if l.contains("ERROR") || l.contains("FAIL") {
+                    Color::Red
+                } else if l.contains("WARN") {
+                    Color::Yellow
+                } else {
+                    Color::Gray
+                };
+                lines.push((format!("  {l}"), col));
+            }
+        }
+        _ => {
+            lines.push(("── Acciones sugeridas ──".to_string(), Color::Cyan));
+            if snap.suggested_actions.is_empty() {
+                lines.push((
+                    "  Sin acciones pendientes: todas las sondas locales pasaron.".to_string(),
+                    Color::Green,
+                ));
+            } else {
+                for act in &snap.suggested_actions {
+                    lines.push((format!("  • {act}"), Color::Yellow));
+                }
+            }
+            lines.push((String::new(), Color::Gray));
+            lines.push(("── Prioridad de decisión (3 niveles) ──".to_string(), Color::Cyan));
+            lines.push((
+                "  1. Canal control vivo -> Usa [E] (Remediación remota) o `remote doctor`.".to_string(),
+                Color::White,
+            ));
+            lines.push((
+                "  2. Canal caído, VPS vivo -> Verifica en VPS `ss -tlnp | grep <control_port>`.".to_string(),
+                Color::White,
+            ));
+            lines.push((
+                "  3. Sin red (Salvavidas USB) -> Pulsa [e] para exportar .tar.gz con SHA256SUMS.".to_string(),
+                Color::Green,
+            ));
         }
     }
     lines
+}
+
+fn spawn_attach_task(app: &mut AppState, profile_name: String) {
+    if app.busy_label.is_some() {
+        return;
+    }
+    let Some(view) = app.profiles.iter().find(|v| v.name == profile_name) else {
+        return;
+    };
+    if view.config.mode != TunnelMode::Local {
+        app.modal = Some(ModalKind::Error {
+            title: "Modo incompatible para attach".to_string(),
+            body: format!(
+                "El perfil '{}' está en modo '{}'. 'attach' solo aplica a perfiles en modo 'local' (-L).",
+                view.name, view.config.mode
+            ),
+        });
+        return;
+    }
+    let prof = view.config.clone();
+    let cfg_path = app.config_path.clone();
+    let tx = app.tx.clone();
+    let health_url = prof.effective_health_url();
+    app.busy_label = Some(format!(
+        "attach '{profile_name}' esperando {} (máx 60s)...",
+        prof.remote_bind
+    ));
+    tokio::spawn(async move {
+        match wait_for_remote_bind(&profile_name, &prof, true, 60).await {
+            Ok((host, port)) => {
+                let _ = tx.send(TuiEvent::Progress(format!(
+                    "Remoto listo en {host}:{port}; abriendo salto local..."
+                )));
+                match spawn_detached_supervisor(&cfg_path, &profile_name) {
+                    Ok(pid) => {
+                        let _ = tx.send(TuiEvent::OpFinished {
+                            ok_msg: Some(format!(
+                                "attach '{profile_name}' activo (PID {pid}) -> URL lista: {health_url}"
+                            )),
+                            err_msg: None,
+                            refresh: true,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(TuiEvent::OpFinished {
+                            ok_msg: None,
+                            err_msg: Some(format!("No se pudo lanzar supervisor attach: {e:#}")),
+                            refresh: true,
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(TuiEvent::OpFinished {
+                    ok_msg: None,
+                    err_msg: Some(format!("{e:#}")),
+                    refresh: true,
+                });
+            }
+        }
+    });
+}
+
+fn open_remote_admin_editor(app: &mut AppState) {
+    match app.selected_endpoint() {
+        EndpointSelection::Remote(ep) => {
+            let prof_name = app
+                .selected_profile_name()
+                .unwrap_or("lab-remote-linux")
+                .to_string();
+            let prof_opt = app.selected_profile().map(|p| &p.config);
+            app.modal = Some(build_remote_admin_editor_modal(&ep, &prof_name, prof_opt));
+        }
+        EndpointSelection::Local => {
+            app.modal = Some(ModalKind::Error {
+                title: "Selecciona un endpoint remoto".to_string(),
+                body: "Muévete al panel Endpoints (Tab) y selecciona un endpoint remoto para remediarlo vía RPC.".to_string(),
+            });
+        }
+    }
+}
+
+fn build_remote_admin_editor_modal(
+    endpoint: &str,
+    profile_name: &str,
+    prof: Option<&ProfileConfig>,
+) -> ModalKind {
+    let make_field = |val: &str| -> TextArea<'static> {
+        let mut ta = TextArea::from([val.to_string()]);
+        ta.set_cursor_line_style(Style::default());
+        ta
+    };
+    let fields = vec![
+        ("Perfil remoto", make_field(profile_name)),
+        (
+            "local_bind",
+            make_field(prof.map(|p| p.local_bind.as_str()).unwrap_or("")),
+        ),
+        (
+            "health_url",
+            make_field(
+                prof.and_then(|p| p.health_url.as_deref())
+                    .unwrap_or(""),
+            ),
+        ),
+        ("tunnel_ports", make_field("")),
+        ("forget_host_key", make_field("")),
+    ];
+    ModalKind::RemoteAdminEditor {
+        endpoint: endpoint.to_string(),
+        field_idx: 1,
+        fields,
+        validation_err: None,
+    }
+}
+
+fn prepare_remote_admin_batch(
+    endpoint: &str,
+    fields: &[(&'static str, TextArea<'static>)],
+) -> Result<RemoteAdminBatch> {
+    let val = |i: usize| {
+        fields
+            .get(i)
+            .and_then(|(_, ta)| ta.lines().first())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
+    let profile = val(0);
+    if profile.is_empty() {
+        anyhow::bail!("El nombre de perfil remoto es obligatorio.");
+    }
+    let lb_raw = val(1);
+    let local_bind = if lb_raw.is_empty() {
+        None
+    } else {
+        parse_host_port(&lb_raw)?;
+        Some(lb_raw)
+    };
+    let hu_raw = val(2);
+    let health_url = if hu_raw.is_empty() {
+        None
+    } else if !hu_raw.starts_with("http://") && !hu_raw.starts_with("https://") {
+        anyhow::bail!("health_url debe empezar por http:// o https://");
+    } else {
+        Some(hu_raw)
+    };
+    let tp_raw = val(3);
+    let tunnel_ports_json = if tp_raw.is_empty() {
+        None
+    } else {
+        let mut parsed = Vec::new();
+        for tok in tp_raw.split(',') {
+            let trimmed = tok.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p: u16 = trimmed
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Puerto inválido en tunnel_ports: '{trimmed}'"))?;
+            if p == 0 {
+                anyhow::bail!("El puerto no puede ser 0.");
+            }
+            parsed.push(p);
+        }
+        if parsed.is_empty() {
+            anyhow::bail!("tunnel_ports debe contener al menos un puerto válido.");
+        }
+        Some(serde_json::to_string(&parsed)?)
+    };
+    let fhk_raw = val(4);
+    let forget_host_key = if fhk_raw.is_empty() { None } else { Some(fhk_raw) };
+
+    if local_bind.is_none()
+        && health_url.is_none()
+        && tunnel_ports_json.is_none()
+        && forget_host_key.is_none()
+    {
+        anyhow::bail!("Completa al menos un campo para aplicar en '{endpoint}'.");
+    }
+
+    let mut parts = Vec::new();
+    if let Some(lb) = &local_bind {
+        parts.push(format!("set_local_bind({lb})"));
+    }
+    if let Some(hu) = &health_url {
+        parts.push(format!("set_profile_option(health_url={hu})"));
+    }
+    if let Some(tp) = &tunnel_ports_json {
+        parts.push(format!("set_profile_option(tunnel_ports={tp})"));
+    }
+    if local_bind.is_some() || health_url.is_some() || tunnel_ports_json.is_some() {
+        parts.push("reload_config".to_string());
+    }
+    if let Some(hk) = &forget_host_key {
+        parts.push(format!("forget_host_key({hk})"));
+    }
+
+    Ok(RemoteAdminBatch {
+        endpoint: endpoint.to_string(),
+        profile: profile.clone(),
+        local_bind,
+        health_url,
+        tunnel_ports_json,
+        forget_host_key,
+        summary: format!(
+            "Se aplicarán sobre '{endpoint}' (perfil '{profile}'):\n• {}\nRequiere allow_remote_admin = true (se registra en audit.log).",
+            parts.join("\n• ")
+        ),
+    })
+}
+
+fn spawn_remote_admin_batch(app: &mut AppState, batch: RemoteAdminBatch) {
+    if app.busy_label.is_some() {
+        return;
+    }
+    let target = match resolve_remote_target(
+        &app.cfg,
+        Some(&batch.endpoint),
+        Some(&batch.profile),
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            app.modal = Some(ModalKind::Error {
+                title: "Endpoint inválido".to_string(),
+                body: sanitize_text(&e.to_string()),
+            });
+            return;
+        }
+    };
+    app.busy_label = Some(format!("Aplicando remediación en '{}'...", batch.endpoint));
+    let tx = app.tx.clone();
+    tokio::spawn(async move {
+        let mut applied = Vec::new();
+        let mut need_reload = false;
+        if let Some(lb) = batch.local_bind {
+            if let Err(e) = call_remote_rpc(
+                &target,
+                "set_local_bind",
+                serde_json::json!({"profile": batch.profile, "bind": lb, "confirmed": true}),
+            )
+            .await
+            {
+                let _ = tx.send(TuiEvent::OpFinished {
+                    ok_msg: None,
+                    err_msg: Some(format!("set_local_bind falló: {e:#}")),
+                    refresh: true,
+                });
+                return;
+            }
+            applied.push("set_local_bind");
+            need_reload = true;
+        }
+        if let Some(hu) = batch.health_url {
+            if let Err(e) = call_remote_rpc(
+                &target,
+                "set_profile_option",
+                serde_json::json!({"profile": batch.profile, "key": "health_url", "value": hu, "confirmed": true}),
+            )
+            .await
+            {
+                let _ = tx.send(TuiEvent::OpFinished {
+                    ok_msg: None,
+                    err_msg: Some(format!("set health_url falló: {e:#}")),
+                    refresh: true,
+                });
+                return;
+            }
+            applied.push("health_url");
+            need_reload = true;
+        }
+        if let Some(tp) = batch.tunnel_ports_json {
+            if let Err(e) = call_remote_rpc(
+                &target,
+                "set_profile_option",
+                serde_json::json!({"profile": batch.profile, "key": "tunnel_ports", "value": tp, "confirmed": true}),
+            )
+            .await
+            {
+                let _ = tx.send(TuiEvent::OpFinished {
+                    ok_msg: None,
+                    err_msg: Some(format!("set tunnel_ports falló: {e:#}")),
+                    refresh: true,
+                });
+                return;
+            }
+            applied.push("tunnel_ports");
+            need_reload = true;
+        }
+        if need_reload {
+            if let Err(e) = call_remote_rpc(
+                &target,
+                "reload_config",
+                serde_json::json!({"confirmed": true}),
+            )
+            .await
+            {
+                let _ = tx.send(TuiEvent::OpFinished {
+                    ok_msg: None,
+                    err_msg: Some(format!("reload_config falló: {e:#}")),
+                    refresh: true,
+                });
+                return;
+            }
+            applied.push("reload_config");
+        }
+        if let Some(host) = batch.forget_host_key {
+            if let Err(e) = call_remote_rpc(
+                &target,
+                "forget_host_key",
+                serde_json::json!({"host": host, "confirmed": true}),
+            )
+            .await
+            {
+                let _ = tx.send(TuiEvent::OpFinished {
+                    ok_msg: None,
+                    err_msg: Some(format!("forget_host_key falló: {e:#}")),
+                    refresh: true,
+                });
+                return;
+            }
+            applied.push("forget_host_key");
+        }
+        let _ = tx.send(TuiEvent::OpFinished {
+            ok_msg: Some(format!(
+                "Remediación aplicada en '{}': {}",
+                batch.endpoint,
+                applied.join(", ")
+            )),
+            err_msg: None,
+            refresh: true,
+        });
+    });
+}
+
+fn render_service_preview(
+    cfg: &Config,
+    cfg_path: &Path,
+    profile: &str,
+    kind: ServiceKind,
+    system_scope: bool,
+) -> Vec<String> {
+    let target_probe = match kind {
+        ServiceKind::Agent => cfg.agent.as_ref().map(|a| (a.ssh_host.clone(), a.ssh_port)),
+        ServiceKind::Tunnel => cfg
+            .profiles
+            .get(profile)
+            .map(|p| (p.ssh_host.clone(), p.ssh_port)),
+        ServiceKind::Watchdog => None,
+    };
+    match ServiceSpec::build(profile, cfg_path, system_scope, kind, target_probe) {
+        Ok(spec) => render_service_definition(&spec)
+            .lines()
+            .map(ToString::to_string)
+            .collect(),
+        Err(e) => vec![format!("Error generando vista previa: {e}")],
+    }
+}
+
+fn open_service_wizard(app: &mut AppState) {
+    let profile = app
+        .selected_profile_name()
+        .unwrap_or("lab-http")
+        .to_string();
+    let remote_endpoint = match app.selected_endpoint() {
+        EndpointSelection::Local => None,
+        EndpointSelection::Remote(ep) => Some(ep),
+    };
+    let kind = ServiceKind::Tunnel;
+    let system_scope = true;
+    let preview_lines =
+        render_service_preview(&app.cfg, &app.config_path, &profile, kind, system_scope);
+    app.modal = Some(ModalKind::ServiceWizard {
+        remote_endpoint,
+        profile,
+        kind,
+        system_scope,
+        preview_lines,
+        scroll: 0,
+    });
+}
+
+fn spawn_local_service_op(
+    app: &mut AppState,
+    profile: String,
+    kind: ServiceKind,
+    system_scope: bool,
+    install: bool,
+) {
+    let cfg_path = app.config_path.clone();
+    let probe = match kind {
+        ServiceKind::Agent => app.cfg.agent.as_ref().map(|a| (a.ssh_host.clone(), a.ssh_port)),
+        ServiceKind::Tunnel => app
+            .cfg
+            .profiles
+            .get(&profile)
+            .map(|p| (p.ssh_host.clone(), p.ssh_port)),
+        ServiceKind::Watchdog => None,
+    };
+    let res = if install {
+        install_service(&profile, &cfg_path, system_scope, kind, probe, false)
+    } else {
+        uninstall_service(&profile, system_scope, kind)
+    };
+    let label = match kind {
+        ServiceKind::Tunnel => format!("perfil '{profile}'"),
+        ServiceKind::Agent => "agente".to_string(),
+        ServiceKind::Watchdog => format!("watchdog '{profile}'"),
+    };
+    match res {
+        Ok(()) => {
+            let verb = if install { "instalado" } else { "desinstalado" };
+            let msg = format!("Servicio {label} {verb} correctamente.");
+            app.set_toast(msg.clone(), Color::Green);
+            app.push_app_log(msg);
+        }
+        Err(e) => {
+            app.modal = Some(ModalKind::Error {
+                title: "Error gestionando servicio".to_string(),
+                body: sanitize_text(&e.to_string()),
+            });
+        }
+    }
 }
 
 fn spawn_local_diag_task(app: &mut AppState, profile_name: String) {
@@ -2469,10 +3505,10 @@ fn spawn_local_diag_task(app: &mut AppState, profile_name: String) {
     tokio::spawn(async move {
         match collect_diag_snapshot(&cfg_path, &cfg, &profile_name, "manual", None).await {
             Ok(snap) => {
-                let lines = format_diag_lines(&snap);
-                let _ = tx.send(TuiEvent::ShowDoctor {
+                let _ = tx.send(TuiEvent::ShowDiag {
                     title: format!(" Snapshot Diag Local: {profile_name} "),
-                    lines,
+                    snapshot: Box::new(snap),
+                    remote_endpoint: None,
                 });
             }
             Err(e) => {
@@ -2571,10 +3607,10 @@ fn spawn_remote_diag_task(
         {
             Ok(val) => match serde_json::from_value::<DiagSnapshot>(val) {
                 Ok(snap) => {
-                    let lines = format_diag_lines(&snap);
-                    let _ = tx.send(TuiEvent::ShowDoctor {
+                    let _ = tx.send(TuiEvent::ShowDiag {
                         title: format!(" Diag Remoto ({endpoint_name}): {} ", snap.profile),
-                        lines,
+                        snapshot: Box::new(snap),
+                        remote_endpoint: Some(endpoint_name),
                     });
                 }
                 Err(e) => {
@@ -3432,10 +4468,10 @@ fn draw_bottom_bar(frame: &mut ratatui::Frame, app: &AppState, area: Rect) {
         " Escribiendo búsqueda en logs — [Enter/Esc] Fijar | [Backspace] Borrar".to_string()
     } else {
         let ctx_keys = match app.focus {
-            FocusPanel::Profiles => "[j/k] Nav [Enter] Detalle [n] Nuevo [e] Editar [S] Sesión [D] Doctor [g] Diag",
-            FocusPanel::Endpoints => "[j/k] Nav [s] Start [x] Stop [h] Health [D] Doctor [g] Diag [L] Logs [d] Destruir",
+            FocusPanel::Profiles => "[j/k] Nav [Enter] Detalle [a] Attach [n] Nuevo [e] Editar [S] Sesión [D] Doctor [g] Diag [I] Serv",
+            FocusPanel::Endpoints => "[j/k] Nav [s] Start [x] Stop [h] Health [D] Doctor [g] Diag [E] Remediar [L] Logs [I] Serv",
             FocusPanel::Cloud => "[c] Crear/Recrear [d] Destruir [u] DuckDNS [D] Doctor [P] Pánico",
-            FocusPanel::Tunnels => "[s] Start [x] Stop [S] Sesión [h] Health [R] Reporte [P] Pánico",
+            FocusPanel::Tunnels => "[s] Start [a] Attach [x] Stop [S] Sesión [h] Health [R] Reporte [P] Pánico",
             FocusPanel::Logs => "[j/k/Rueda] Scroll [l] Nivel [/] Buscar [Ctrl+L] Limpiar",
         };
         format!(
@@ -3502,6 +4538,145 @@ fn draw_modal(frame: &mut ratatui::Frame, app: &AppState) {
                 .border_style(Style::default().fg(Color::Cyan))
                 .title(format!("{title} [↑/↓ Scroll | Esc/Enter Cerrar] "));
             frame.render_widget(Paragraph::new(body).block(block).wrap(Wrap { trim: true }), area);
+        }
+        ModalKind::DiagViewer {
+            title,
+            snapshot,
+            remote_endpoint,
+            active_tab,
+            scroll,
+        } => {
+            let area = centered_rect(88, 84, frame.area());
+            frame.render_widget(Clear, area);
+            let export_hint = if remote_endpoint.is_some() {
+                "e Pull remoto"
+            } else {
+                "e Exportar .tar.gz"
+            };
+            let outer = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(format!(
+                    "{title} [1-4/Tab Pestaña | ↑/↓ Scroll | {export_hint} | y Copiar | Esc Cerrar] "
+                ));
+            let inner = outer.inner(area);
+            frame.render_widget(outer, area);
+
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(2), Constraint::Min(4)])
+                .split(inner);
+
+            let tabs = [
+                "[1] Checks",
+                "[2] Red & DNS",
+                "[3] Servicios & Logs",
+                "[4] Acciones sugeridas",
+            ];
+            let tab_spans: Vec<Span> = tabs
+                .iter()
+                .enumerate()
+                .flat_map(|(idx, lbl)| {
+                    let st = if idx == *active_tab {
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::Gray)
+                    };
+                    vec![Span::styled(format!(" {lbl} "), st), Span::raw("  ")]
+                })
+                .collect();
+            frame.render_widget(
+                Paragraph::new(Line::from(tab_spans)).block(
+                    Block::default()
+                        .borders(Borders::BOTTOM)
+                        .border_style(Style::default().fg(Color::DarkGray)),
+                ),
+                chunks[0],
+            );
+
+            let lines = build_diag_tab_lines(snapshot, *active_tab);
+            let visible_height = chunks[1].height as usize;
+            let safe_scroll = (*scroll).min(lines.len().saturating_sub(1));
+            let end = (safe_scroll + visible_height).min(lines.len());
+            let body: Vec<Line> = lines[safe_scroll..end]
+                .iter()
+                .map(|(txt, col)| Line::from(Span::styled(txt.as_str(), Style::default().fg(*col))))
+                .collect();
+            frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), chunks[1]);
+        }
+        ModalKind::RemoteAdminEditor {
+            endpoint,
+            field_idx,
+            fields,
+            validation_err,
+        } => {
+            let title = format!(
+                " Remediación remota '{endpoint}' (RPC seguro) [Tab/↑/↓ Campo | Enter Revisar | Esc Cancelar] "
+            );
+            render_form_modal(frame, &title, *field_idx, fields, validation_err.as_deref());
+        }
+        ModalKind::ServiceWizard {
+            remote_endpoint,
+            profile,
+            kind,
+            system_scope,
+            preview_lines,
+            scroll,
+        } => {
+            let area = centered_rect(86, 82, frame.area());
+            frame.render_widget(Clear, area);
+            let target_lbl = remote_endpoint
+                .as_deref()
+                .map(|e| format!("Remoto: {e}"))
+                .unwrap_or_else(|| "Local".to_string());
+            let kind_lbl = match kind {
+                ServiceKind::Tunnel => "Túnel (up)",
+                ServiceKind::Agent => "Agente (agent)",
+                ServiceKind::Watchdog => "Cloud Watchdog",
+            };
+            let scope_lbl = if *system_scope {
+                "Sistema (--system)"
+            } else {
+                "Usuario"
+            };
+            let outer = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(format!(
+                    " Asistente de Servicios ({target_lbl}) [t Tipo | m Ámbito | i/Enter Instalar | u Quitar | Esc Cerrar] "
+                ));
+            let inner = outer.inner(area);
+            frame.render_widget(outer, area);
+
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(3), Constraint::Min(4)])
+                .split(inner);
+
+            let hdr = Paragraph::new(format!(
+                "Perfil: {profile} | Tipo [t]: {kind_lbl} | Ámbito [m]: {scope_lbl}\nVista previa exacta del servicio que se instalará (equivalente a --dry-run):"
+            ))
+            .style(Style::default().fg(Color::Yellow))
+            .block(
+                Block::default()
+                    .borders(Borders::BOTTOM)
+                    .border_style(Style::default().fg(Color::DarkGray)),
+            );
+            frame.render_widget(hdr, chunks[0]);
+
+            let visible_height = chunks[1].height as usize;
+            let safe_scroll = (*scroll).min(preview_lines.len().saturating_sub(1));
+            let end = (safe_scroll + visible_height).min(preview_lines.len());
+            let body: Vec<Line> = preview_lines[safe_scroll..end]
+                .iter()
+                .map(|l| Line::from(Span::styled(l.as_str(), Style::default().fg(Color::White))))
+                .collect();
+            frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), chunks[1]);
         }
         ModalKind::CommandPalette { query, selected } => {
             let area = centered_rect(72, 68, frame.area());
@@ -3649,9 +4824,10 @@ fn draw_modal(frame: &mut ratatui::Frame, app: &AppState) {
                         "Tab / Shift+Tab : Cambiar panel (Perfiles/Endpoints/Cloud/Túneles/Logs)\n",
                         "↑/↓, j/k, Rueda : Navegar listas o hacer scroll en logs/modales\n",
                         "Enter           : Ver detalle completo del perfil seleccionado\n",
-                        "s / x / S / h   : Start / Stop / Sesión completa / Health (Local o Remoto)\n",
-                        "c / d / u / D   : Crear cloud / Destruir / DuckDNS / Doctor (Local/Remoto)\n",
-                        "g / L / R / P   : Diag snapshot / Logs remotos / Reporte (w=save) / Pánico\n",
+                        "s / a / x / S   : Start / Attach (-L) / Stop / Sesión completa\n",
+                        "h / c / d / u   : Health / Crear cloud / Destruir / DuckDNS\n",
+                        "D / g / E / I   : Doctor / Diag pestañas / Remediar remoto / Servicios\n",
+                        "L / R / P       : Logs remotos / Reporte (w=save) / Pánico\n",
                         "n / e / r / l   : Nuevo perfil / Editor / Refrescar / Nivel logs (/ buscar)\n",
                         "q               : Salir\n\n",
                         "[Esc / Enter] Cerrar"
@@ -3662,6 +4838,11 @@ fn draw_modal(frame: &mut ratatui::Frame, app: &AppState) {
                 ModalKind::ConfirmRemoteAdmin { summary, .. } => (
                     " Confirmar acción administrativa remota ",
                     format!("{summary}\n\n[Enter / y] Confirmar    [Esc / n] Cancelar"),
+                    Style::default().fg(Color::Black).bg(Color::Yellow),
+                ),
+                ModalKind::ConfirmRemoteAdminBatch(batch) => (
+                    " Confirmar remediación remota (audit.log) ",
+                    format!("{}\n\n[Enter / y] Aplicar    [Esc / n] Cancelar", batch.summary),
                     Style::default().fg(Color::Black).bg(Color::Yellow),
                 ),
                 ModalKind::ConfirmClean { profile } => (
@@ -3719,7 +4900,10 @@ fn draw_modal(frame: &mut ratatui::Frame, app: &AppState) {
                 }
                 ModalKind::ReportViewer { .. }
                 | ModalKind::DoctorResult { .. }
+                | ModalKind::DiagViewer { .. }
                 | ModalKind::CommandPalette { .. }
+                | ModalKind::RemoteAdminEditor { .. }
+                | ModalKind::ServiceWizard { .. }
                 | ModalKind::ProfileEditor { .. }
                 | ModalKind::NewProfileWizard { .. } => unreachable!(),
             };
@@ -3830,5 +5014,59 @@ mod tests {
         let dns = filter_palette_commands("duckdns");
         assert_eq!(dns.len(), 1);
         assert_eq!(dns[0].id, "cloud-dns");
+
+        assert_eq!(filter_palette_commands("attach")[0].id, "attach");
+        assert_eq!(filter_palette_commands("remote-edit")[0].id, "remote-edit");
+        assert_eq!(
+            filter_palette_commands("service-manager")[0].id,
+            "service-manager"
+        );
+    }
+
+    #[test]
+    fn build_diag_tab_lines_renders_all_four_tabs() {
+        use crate::diag::{HostInfo, NetworkSnapshot, ServiceSnapshot};
+        use crate::supervisor::DoctorCheck;
+
+        let snap = DiagSnapshot {
+            timestamp: "2026-12-17T00:00:00Z".to_string(),
+            profile: "lab-remote-linux".to_string(),
+            mode: TunnelMode::Reverse,
+            reason: "manual".to_string(),
+            tetherctl_version: env!("CARGO_PKG_VERSION").to_string(),
+            config_sha256: Some("abc".to_string()),
+            host: HostInfo {
+                hostname: "sede-01".to_string(),
+                os: "Linux".to_string(),
+                kernel: "6.8".to_string(),
+                uptime_secs: Some(600),
+            },
+            checks: vec![DoctorCheck {
+                name: "link".to_string(),
+                status: CheckStatus::Pass,
+                detail: "eth0 UP".to_string(),
+            }],
+            network: NetworkSnapshot {
+                links: vec!["eth0 UP".to_string()],
+                ..Default::default()
+            },
+            services: ServiceSnapshot {
+                service_status: vec!["active (running)".to_string()],
+                ..Default::default()
+            },
+            logs_tail: vec!["INFO started".to_string()],
+            suggested_actions: vec!["Ninguna".to_string()],
+            summary_sha256: "1234567890abcdef".to_string(),
+            snapshot_sha256: "fedcba0987654321".to_string(),
+        };
+
+        let t0 = build_diag_tab_lines(&snap, 0);
+        let t1 = build_diag_tab_lines(&snap, 1);
+        let t2 = build_diag_tab_lines(&snap, 2);
+        let t3 = build_diag_tab_lines(&snap, 3);
+        assert!(t0.iter().any(|(l, _)| l.contains("eth0 UP")));
+        assert!(t1.iter().any(|(l, _)| l.contains("Interfaces")));
+        assert!(t2.iter().any(|(l, _)| l.contains("active (running)")));
+        assert!(t3.iter().any(|(l, _)| l.contains("Salvavidas USB")));
     }
 }
