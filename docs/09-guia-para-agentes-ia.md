@@ -144,16 +144,15 @@ Parámetros de `install.ps1`:
 - `-NoPath`: no modifica `PATH`.
 
 #### PowerShell 5.1 / PowerShell 7 / Windows Terminal
+> **Regla crítica para agentes al generar comandos de PowerShell:** cuando el operador ya está dentro de `PS C:\...>`, **NUNCA** generes `powershell -Command "$var = ...; & $var ..."` con comillas dobles por fuera, porque el PowerShell padre expande `$var` a cadena vacía antes de pasarlo al hijo (`= : El término '=' no se reconoce`, `Falta un argumento para 'OutFile'`). Usa siempre rutas directas sin variables (`"$env:TEMP\install-tetherctl.ps1"`) o comillas simples `'...'` alrededor de `-Command`.
+
 ```powershell
 # 1. Instalación por usuario (%LOCALAPPDATA%\Programs\tetherctl):
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 irm https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1 | iex
 
-# 2. Instalación global en C:\tetherctl\ (PowerShell como Administrador — con -ExecutionPolicy Bypass):
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$s = Join-Path $env:TEMP "install-tetherctl.ps1"
-Invoke-WebRequest -UseBasicParsing "https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1" -OutFile $s
-powershell -NoProfile -ExecutionPolicy Bypass -File $s -System
+# 2. Instalación global en C:\tetherctl\ (PowerShell como Administrador — directa, sin variables $s ni comillas anidadas):
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing "https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1" -OutFile "$env:TEMP\install-tetherctl.ps1"; powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\install-tetherctl.ps1" -System
 
 # 3. Instalación offline USB (PowerShell como Administrador):
 powershell -NoProfile -ExecutionPolicy Bypass -File "E:\tetherctl\install.ps1" -FromDir "E:\tetherctl" -System

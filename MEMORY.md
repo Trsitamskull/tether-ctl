@@ -49,6 +49,7 @@
 - **Ubuntu 24.04/26.04 en VPS:** `ssh.socket` ignora puertos extra añadidos en `/etc/ssh/sshd_config.d/`; hay que ejecutar `systemctl disable --now ssh.socket && systemctl enable --now ssh.service`.
 - **`authorized_keys` restringido:** si falta `permitlisten="127.0.0.1:<control_port>"`, el túnel de datos `-R 9000` sube pero el agente `-R 9010` es rechazado silenciosamente.
 - **Servicios `SYSTEM` / `S4U` en Windows y Linux:** no usar `~` en `identity_file` o `known_hosts_file`; usar rutas absolutas (`/etc/tetherctl/keys/id_ed25519` o `C:\\tetherctl\\keys\\id_ed25519`) y variables de entorno de máquina (`setx /M` o drop-in `systemd`).
+- **Expansión de `$var` en `powershell -Command "..."` en Windows:** jamás generar `powershell -Command "$s = ...; & $s ..."` con comillas dobles cuando el usuario está ya en PowerShell (`PS C:\...>`), pues el PowerShell padre expande `$s` a vacío antes de invocar al hijo. Usar rutas directas (`"$env:TEMP\install-tetherctl.ps1"`) sin variables intermedias o comillas simples `'...'`.
 
 ---
 

@@ -28,13 +28,11 @@ El instalador oficial `install.ps1` descarga el ZIP, **verifica `SHA256SUMS.txt`
 
 #### Instalación global en `C:\tetherctl\` (OBLIGATORIA si usarás servicios en segundo plano sin sesión / `S4U`)
 1. Abre **PowerShell como Administrador** (clic derecho en el menú Inicio → *Terminal (Administrador)* o *Windows PowerShell (Administrador)*).
-2. Descarga y ejecuta con `-ExecutionPolicy Bypass` (evita bloqueos si Windows tiene la política de scripts en `Restricted`):
+2. Descarga y ejecuta con `-ExecutionPolicy Bypass` (sin variables intermedias ni comillas anidadas):
    ```powershell
-   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-   $script = Join-Path $env:TEMP "install-tetherctl.ps1"
-   Invoke-WebRequest -UseBasicParsing "https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1" -OutFile $script
-   powershell -NoProfile -ExecutionPolicy Bypass -File $script -System
+   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing "https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1" -OutFile "$env:TEMP\install-tetherctl.ps1"; powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\install-tetherctl.ps1" -System
    ```
+   > **Nota sobre PowerShell:** si ya estás dentro de `PS C:\...>`, **nunca** metas `$variable` dentro de `powershell -Command "..."` con comillas dobles, porque el PowerShell padre vacía `$variable` antes de pasarla (error `= : El término '=' no se reconoce`). Usa rutas directas como `"$env:TEMP\install-tetherctl.ps1"` o comillas simples `'...'`.
 3. Cierra o abre una ventana nueva de Windows Terminal y verifica:
    ```powershell
    C:\tetherctl\tetherctl.exe --version
@@ -72,7 +70,7 @@ El instalador oficial `install.ps1` descarga el ZIP, **verifica `SHA256SUMS.txt`
    tar.exe -xf "%TEMP%\tetherctl-dist\tetherctl-windows-x86_64.zip" -C C:\tetherctl
    C:\tetherctl\tetherctl.exe --version
    ```
-4. Añade `C:\tetherctl` al `PATH` **sin usar `setx PATH "%PATH%;..."`** *(en CMD `setx` trunca a 1024 caracteres y mezcla variables de sistema y usuario; añádelo limpiamente así)*:
+4. **Solo desde `cmd.exe`** (no ejecutar desde PowerShell), añade `C:\tetherctl` al `PATH` **sin usar `setx PATH "%PATH%;..."`** *(en CMD `setx` trunca a 1024 caracteres y mezcla variables de sistema y usuario; en PowerShell usa `[Environment]::SetEnvironmentVariable` directamente)*:
    ```bat
    powershell -NoProfile -Command "$p=[Environment]::GetEnvironmentVariable('Path','User'); if($p -notlike '*C:\tetherctl*'){[Environment]::SetEnvironmentVariable('Path',($p.TrimEnd(';')+';C:\tetherctl'),'User')}"
    ```
@@ -263,9 +261,8 @@ Descarga en un equipo con Internet el paquete de tu plataforma (`tetherctl-linux
      - **Linux (`.deb` / `.rpm`):** `sudo apt remove tetherctl` o `sudo dnf remove tetherctl`
      - **Windows PowerShell (usuario / `-System` como Admin):**
        ```powershell
-       $s = Join-Path $env:TEMP "uninstall-tetherctl.ps1"
-       Invoke-WebRequest -UseBasicParsing "https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1" -OutFile $s
-       powershell -NoProfile -ExecutionPolicy Bypass -File $s -Uninstall         # añade -System si instalaste en C:\tetherctl
+       [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing "https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1" -OutFile "$env:TEMP\uninstall-tetherctl.ps1"; powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\uninstall-tetherctl.ps1" -Uninstall
+       # Si instalaste en C:\tetherctl, añade -System al final de la línea en PowerShell Administrador.
        ```
 
 ---
