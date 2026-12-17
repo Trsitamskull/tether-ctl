@@ -3413,11 +3413,14 @@ fn render_service_preview(
     system_scope: bool,
 ) -> Vec<String> {
     let target_probe = match kind {
-        ServiceKind::Agent => cfg.agent.as_ref().map(|a| (a.ssh_host.clone(), a.ssh_port)),
+        ServiceKind::Agent => cfg
+            .agent
+            .as_ref()
+            .map(|a| (a.ssh_host.clone(), a.effective_tunnel_ports(&cfg.profiles))),
         ServiceKind::Tunnel => cfg
             .profiles
             .get(profile)
-            .map(|p| (p.ssh_host.clone(), p.ssh_port)),
+            .map(|p| (p.ssh_host.clone(), p.effective_tunnel_ports())),
         ServiceKind::Watchdog => None,
     };
     match ServiceSpec::build(profile, cfg_path, system_scope, kind, target_probe) {
@@ -3484,12 +3487,16 @@ fn spawn_local_service_op(
     }
     let cfg_path = app.config_path.clone();
     let probe = match kind {
-        ServiceKind::Agent => app.cfg.agent.as_ref().map(|a| (a.ssh_host.clone(), a.ssh_port)),
+        ServiceKind::Agent => app
+            .cfg
+            .agent
+            .as_ref()
+            .map(|a| (a.ssh_host.clone(), a.effective_tunnel_ports(&app.cfg.profiles))),
         ServiceKind::Tunnel => app
             .cfg
             .profiles
             .get(&profile)
-            .map(|p| (p.ssh_host.clone(), p.ssh_port)),
+            .map(|p| (p.ssh_host.clone(), p.effective_tunnel_ports())),
         ServiceKind::Watchdog => None,
     };
     let res = if install {

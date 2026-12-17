@@ -246,11 +246,9 @@ Todo bloque en [`src/config.rs`](../src/config.rs) usa `#[serde(deny_unknown_fie
 | `listen` | String | `"127.0.0.1:9010"` | `host:port` válido con puerto > 0 |
 | `control_port` | `u16` | `9010` | Puerto > 0 en `127.0.0.1` del VPS |
 | `token_env` | String | `"TETHER_AGENT_TOKEN"` | Var env / keyring con el token compartido |
-| `ssh_host` | String | `"auto"` | Host/IP del VPS o `"auto"` |
-| `ssh_port` | `u16` | `22` | Puerto SSH del VPS |
-| `ssh_user` | String | `"root"` | Usuario SSH en el VPS |
-| `identity_file` | `String?` | `None` | Llave privada (sin `~` en servicios SYSTEM) o `ssh-agent` |
-| `known_hosts_file` | `String?` | `~/.ssh/known_hosts` | Archivo `known_hosts` |
+| `ssh_host` / `ssh_port` / `ssh_user` | `"auto"` / `22` / `"root"` | Host/IP, puerto SSH y usuario del VPS |
+| `tunnel_ports` | `Vec<u16>` (`[]`, hereda de `profiles`) | Fallback SSH multi-puerto para el canal de control del agente (`v0.5.1`); si se omite, hereda los `tunnel_ports` de `[agent].profiles` |
+| `identity_file` / `known_hosts_file` | `String?` / `~/.ssh/known_hosts` | Llave privada (sin `~` en servicios SYSTEM) y archivo `known_hosts` |
 | `profiles` | `Vec<String>` | `[]` | Perfiles supervisados como hijos por `agent` |
 | `allow_remote_destroy` | `bool` | `false` | Habilita RPC `destroy_cloud` |
 | `allow_remote_admin` | `bool` | `false` | Habilita RPCs administrativos (`reload_config`, `set_*`, `restart_*`, `*service`, `forget_host_key`) |
@@ -294,7 +292,7 @@ Todo bloque en [`src/config.rs`](../src/config.rs) usa `#[serde(deny_unknown_fie
 | `tetherctl tui` | Lanza TUI interactiva completa | Uso humano interactivo. En scripts **nunca** invocar |
 | `tetherctl init [--out tether.toml]` | Wizard interactivo CLI que valida y escribe `tether.toml` | Crear config guiada sin TTY |
 | `tetherctl setup [-p <p>] [--token T \| --token-file f] [--key-from k] [--system] [--yes] [--json]` | Crea dirs (`keys/`), copia/asegura llave (`chmod 600`/`icacls`), inicializa `known_hosts`, persiste env (`override.conf`/`Machine`+Defender), corre `doctor --skip-network` e instala idempotente `--agent` o `--profile` | Despliegue completo en 1 comando en endpoint Linux/Windows |
-| `tetherctl setup-controller --endpoint E --vps H:P --identity K [--token T \| --token-file f] [--local-bind 127.0.0.1:8080] [--remote-bind 127.0.0.1:9000] [--health-url U] [--yes] [--json]` | Crea/actualiza `[endpoints.E]` + `[profiles.E-local]` (sin escribir token en TOML) y prueba `remote status` | Configurar controlador externo en 1 comando |
+| `tetherctl setup-controller --endpoint E --vps H:P --identity K [--token T \| --token-file f] [--local-bind 127.0.0.1:8080] [--remote-bind 127.0.0.1:9000] [--health-url U] [--web-only] [--yes] [--json]` | Crea/actualiza `[endpoints.E]` + `[profiles.E-local]` (o solo `[profiles.E-local]` con `--web-only`), imprime la línea `permitopen` para `/root/.ssh/authorized_keys` del VPS y prueba `remote status` si no es `--web-only` | Configurar controlador Admin o invitado Solo Web (`--web-only`) en 1 comando |
 | `tetherctl up -p <p> [--system] [--yes]` | Supervisa túnel `-L`/`-R` (`-N`) con `state/<p>.lock`, backoff `3..30s` ±20% jitter, watchdog `20s×3`, captura `stderr_tail` y dispara `diag`. Con `--system` instala si falta, inicia servicio OS y muestra tabla tras 5s | Uso directo, arranque en `--system` o `ExecStart` |
 | `tetherctl attach -p <p> [--wait] [--timeout 120]` | Verifica vía `direct-tcpip` que `<vps>:<remote_bind>` escucha antes de levantar `-L` | Controlador externo (`mode="local"`). Ej: `tetherctl attach -p lab-http --wait --timeout 120` |
 | `tetherctl status [-p <p>] [--json] [--tui] [--refresh-secs 2]` | JSON prioriza `profile`, `state`, `control_channel_connected` (con fallback a `state/agent.json`), `http_status`, `tunnel_pid`, `recent_errors` (incluyendo `stderr_tail`) y `restart_count` | Monitoreo periódico: `tetherctl status --json` |
@@ -412,6 +410,7 @@ Cuando un agente asista a un operador humano en consola (`tetherctl` o `tetherct
 ```bash
 cat <<'EOF' > /etc/ssh/sshd_config.d/99-tether.conf
 Port 22
+Port 443
 Port <SSH_PORT>
 AllowTcpForwarding yes
 GatewayPorts no
@@ -427,7 +426,7 @@ systemctl disable --now ssh.socket || true
 systemctl enable --now ssh.service
 sshd -t
 sshd -T | grep -iE 'clientalive|allowtcpforwarding'   # obligatorio: clientaliveinterval 15 (nunca 0)
-ufw allow <SSH_PORT>/tcp && ufw reload
+ufw allow <SSH_PORT>/tcp && ufw allow 443/tcp && ufw reload
 systemctl restart ssh || systemctl restart sshd
 ss -tlnp | grep sshd
 ```
@@ -519,6 +518,12 @@ remote_agent = "endpoint-interno"
 - **Caso 4 (Linux → Windows):**
   - Interno Linux: idéntico al Caso 1.
   - Externo Windows: idéntico al Caso 3.
+- **Patrón multi-cliente (`1 Interno → N Externos`, aislamiento Admin vs Solo Web):**
+  - El agente (`:9010`) y el reverse tunnel (`:9000`) admiten múltiples clientes concurrentes sobre el mismo VPS.
+  - **Admin:** usa `setup-controller` normal + `TETHER_AGENT_TOKEN` + llave en VPS con `restrict,port-forwarding,permitopen="127.0.0.1:<REMOTE_BIND_PORT>",permitopen="127.0.0.1:<CONTROL_PORT>"`.
+  - **Invitado Solo Web:** usa `setup-controller --web-only` (sin `TETHER_AGENT_TOKEN` ni `[endpoints.*]`) + llave propia en VPS con `restrict,port-forwarding,permitopen="127.0.0.1:<REMOTE_BIND_PORT>"`. Para revocar a un invitado basta eliminar su línea en `/root/.ssh/authorized_keys`.
+  - **Multi-sede en el mismo VPS:** usa `remote_bind`/`control_port` distintos por sede (ej. `9000/9010`, `9001/9011`) y `token_env` diferenciados (`TETHER_AGENT_TOKEN_<SEDE>`).
+  - **Despliegues a ciegas (`v0.5.1`):** `[agent].tunnel_ports` (ej. `[443, 8080, 22]`) da fallback también al canal de control y `ExecStartPre=-` nunca bloquea el arranque si falta `nc` o red (asegurando `[diag]` offline).
 
 ---
 
@@ -624,7 +629,7 @@ sudo systemctl daemon-reload && sudo systemctl restart tetherctl-agent.service
 | Agente rechazado `-R 9010` | Falta `permitlisten` para `control_port` | Añadir `permitlisten="127.0.0.1:9010"` en `authorized_keys` del VPS |
 | `KeyChanged` en `known_hosts` | VPS recreado con misma IP | Verificar huella y `remote forget-host-key --host <VPS_IP> --yes` |
 | `Permission denied` o `~` en `SYSTEM`/`S4U` | Permisos abiertos o expansión `~` en perfil sistema | Usar rutas absolutas (`/etc/tetherctl/...` o `C:\tetherctl\...`), `chmod 600` / `icacls` |
-| `ExecStartPre` falla en `systemd` | Falta binario `nc` | Instalar `netcat-openbsd` / `nmap-ncat` |
+| `ExecStartPre` falla en `systemd` | En `< 0.5.1`, falta `nc` o puerto único bloquea `agent` | En `v0.5.1+`, `ExecStartPre=-` es multi-puerto y no bloqueante (`[diag]` siempre corre); en `< 0.5.1`, instalar `netcat-openbsd` o añadir `ExecStartPre=` en drop-in |
 | `Timeout esperando handshake del agente` / `tcpip-forward rechazado` tras cambio Ethernet ↔ Wi-Fi | `ClientAliveInterval 0` en VPS mantuvo sesiones `sshd-session` zombis reteniendo `:9000`/`:9010` | En el VPS: añadir `ClientAliveInterval 15`, `ClientAliveCountMax 3` y `TCPKeepAlive yes`, validar `sshd -t && systemctl reload ssh`, y terminar solo los `sshd-session` zombis que retenían `ss -tlnp \| grep -E ':(9000\|9010)'` |
 
 ---

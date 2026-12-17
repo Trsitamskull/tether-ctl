@@ -5,8 +5,8 @@
 ---
 
 ## 1. Estado actual del proyecto
-- **Versión activa:** `0.5.0` en local ("Setup ergonómico", pendiente de commit/release; última tag publicada en GitHub: `v0.4.0` en `0bd584c`, con corrección de docs en `8949b1f`).
-- **Repositorio:** `Trsitamskull/tether-ctl` (rama principal `main`, licencia MIT).
+- **Versión activa:** `0.5.1` ("Despliegue a ciegas multi-puerto y aislamiento `1 Interno -> N Externos`").
+- **Releases publicados verificados en GitHub:** `v0.3.0`, `v0.3.1`, `v0.3.2`, `v0.4.0`, `v0.5.0` (run `50112348299` 5/5 jobs en verde en `ubuntu-latest` y `windows-latest`).
 - **CI verificado en `v0.4.0` (`0bd584c`, run `49980686947`):** verde 5/5 jobs en `ubuntu-latest` y `windows-latest` (`cargo fmt --check`, `clippy -D warnings`, `cargo test --locked`, builds estáticos, empaquetado `.deb`/`.rpm` y smoke tests de `scripts/install.sh` y `scripts/install.ps1`).
 - **Instaladores endurecidos:** `scripts/install.ps1` en ASCII puro (compatible PS 5.1 + PS 7, TLS 1.2, retry, reemplazo `.old` en caliente, `Unblock-File`, PATH Machine/User + sesión actual, test negativo de SHA-256) y `scripts/install.sh` con reemplazo atómico (`.new` + `mv -f`) y test negativo en CI.
 - **Manual autocontenido para agentes:** `docs/09-guia-para-agentes-ia.md` ampliado en profundidad con instalación Linux/Windows/USB, esquemas `tether.toml`/CLI (todos los subcomandos + `remote` + `cloud` + `diag`), guía completa de TUI (27 comandos de paleta y modales), JSON-RPC/disco y todos los playbooks de laboratorio (`2×2` OS + `PRU-005` + Apéndice).
@@ -26,16 +26,16 @@
 
 ---
 
-## 3. Mapa rápido de arquitectura (`v0.5.0`)
-- **`src/main.rs` + `src/cli.rs`:** entrada CLI/TUI; arranque zero-config en TUI si falta `tether.toml`; `setup`, `setup-controller`, `up --system`, `install-service --dry-run/--print-xml/--force`, y `StatusJsonEntry` con campos clave primero.
-- **`src/setup.rs`:** flujo idempotente `tetherctl setup` (dirs, copia de llaves + `chmod 600`/`icacls`, `known_hosts`, variables systemd `0600`/Windows `Machine`+Defender, `doctor --skip-network`, limpieza de duplicados y selección automática `--agent` vs `--profile`) y `tetherctl setup-controller`.
-- **`src/config.rs`:** parser estricto TOML (`deny_unknown_fields`), expansión `~`, validación de `remote_admin_allowlist` contra `HARD_REMOTE_ADMIN_ALLOWLIST`, soporte hostname en `local_bind`.
+## 3. Mapa rápido de arquitectura (`v0.5.1`)
+- **`src/main.rs` + `src/cli.rs`:** entrada CLI/TUI; arranque zero-config en TUI si falta `tether.toml`; `setup`, `setup-controller [--web-only]`, `up --system`, `install-service --dry-run/--print-xml/--force`, y `StatusJsonEntry` con campos clave primero.
+- **`src/setup.rs`:** flujo idempotente `tetherctl setup` (dirs, copia de llaves + `chmod 600`/`icacls`, `known_hosts`, variables systemd `0600`/Windows `Machine`+Defender, `doctor --skip-network`, limpieza de duplicados y selección automática `--agent` vs `--profile`), `tetherctl setup-controller [--web-only]`, y `format_vps_authorized_keys_line` (`permitopen` aislado por rol Admin vs Solo Web).
+- **`src/config.rs`:** parser estricto TOML (`deny_unknown_fields`), expansión `~`, validación de `remote_admin_allowlist`, `[agent].tunnel_ports` con herencia de `[agent].profiles`, soporte hostname en `local_bind`.
 - **`src/ssh.rs`:** sesiones `russh` `-N` + soporte `ssh-agent`, jitter en keepalive, timeouts en handshake (20 s) y `tcpip_forward` (15 s), diagnóstico explícito de sesiones `sshd` zombis en `ExitOnForwardFailure`, `ProxyCommand` opcional y selección por fallback de `tunnel_ports`.
 - **`src/supervisor.rs`:** lockfile `state/<p>.lock` + `check_existing_live_supervisor`, captura y drenaje `stderr_tail` (máx 20 líneas sanitizadas) en `SanitizedError`, `effective_control_channel_connected` con fallback a `state/agent.json`, backoff `3,5,10,20,30s` (±20% jitter), watchdog `20s×3`, `run_attach`, `run_doctor`, disparo no bloqueante de `diag`, logs rotativos `5 MiB × 3`, estado atómico `0600`.
-- **`src/agent.rs` + `src/remote.rs` + `src/rpc.rs`:** servidor JSON-RPC 2.0 (`MAX_RPC_LINE_BYTES = 4 MiB`, `err_with_data` con `hint`), diagnóstico de `ClientAliveInterval=0` en timeout de handshake, canal `-R` independiente en `control_port`, autenticación en tiempo constante (`hello`), guardia `-32002` + `hint` en `install_service`, rate limit 10/min y `state/audit.log` (`0600`).
+- **`src/agent.rs` + `src/remote.rs` + `src/rpc.rs`:** servidor JSON-RPC 2.0 (`MAX_RPC_LINE_BYTES = 4 MiB`, `err_with_data` con `hint`), canal `-R` con fallback multi-puerto y `active_ssh_port`, diagnóstico de `ClientAliveInterval=0` en timeout de handshake, autenticación en tiempo constante (`hello`), guardia `-32002` + `hint` en `install_service`, rate limit 10/min y `state/audit.log` (`0600`).
 - **`src/diag.rs`:** snapshots offline multiplataforma (Linux & Windows) en `state/diag/`, rotación (`max_snapshots = 5`), presupuesto (`256 KiB`), exportación/importación `.tar.gz` y `.zip` con `README.txt` y `SHA256SUMS.txt`.
 - **`src/cloud.rs`:** trait `Provider` + `VultrProvider`, `cloud-init` con `ssh.socket` deshabilitado y `permitlisten` para `tunnel_ports` + `remote_bind` + `control_port`, tags `owner`/`profile`/`purpose`, `max_cost_usd`, `cloud adopt`, `cloud reap`, DuckDNS.
-- **`src/service.rs`:** unidades `systemd` y Windows Task Scheduler XML, `render_service_summary`, `check_install_service_profile_conflict` (`-32002` + `hint`), `service_exists`, `start_service`, `cleanup_conflicting_agent_profile_services`.
+- **`src/service.rs`:** unidades `systemd` (`ExecStartPre=-` multi-puerto no bloqueante y seguro si falta `nc`) y Windows Task Scheduler XML (`BootTrigger` + `S4U`), `render_service_summary`, `check_install_service_profile_conflict` (`-32002` + `hint`), `service_exists`, `start_service`, `cleanup_conflicting_agent_profile_services`.
 - **`src/tui.rs`:** TUI completa (`:` paleta, `a` attach, `g` visor `diag` de 4 pestañas, `E` remediación remota, `I` gestor visual de servicios con default inteligente a `Agente` y resumen superior, `D` doctor local/remoto, `R` reporte, `n`/`e` formularios, `P` pánico).
 
 ---

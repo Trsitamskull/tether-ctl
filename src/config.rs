@@ -194,6 +194,8 @@ pub struct AgentConfig {
     pub ssh_host: String,
     #[serde(default = "default_ssh_port")]
     pub ssh_port: u16,
+    #[serde(default)]
+    pub tunnel_ports: Vec<u16>,
     #[serde(default = "default_agent_ssh_user")]
     pub ssh_user: String,
     #[serde(default)]
@@ -222,6 +224,7 @@ impl Default for AgentConfig {
             token_env: default_agent_token_env(),
             ssh_host: default_agent_ssh_host(),
             ssh_port: default_ssh_port(),
+            tunnel_ports: Vec::new(),
             ssh_user: default_agent_ssh_user(),
             identity_file: None,
             known_hosts_file: None,
@@ -249,6 +252,9 @@ impl AgentConfig {
         }
         if self.ssh_port == 0 {
             bail!("[agent].ssh_port debe ser >= 1");
+        }
+        if self.tunnel_ports.contains(&0) {
+            bail!("[agent].tunnel_ports no puede contener puerto 0");
         }
         if self.ssh_user.trim().is_empty() {
             bail!("[agent].ssh_user no puede estar vacío");
@@ -297,6 +303,36 @@ impl AgentConfig {
             .filter(|s| !s.is_empty())
             .unwrap_or("local-agent")
             .to_string()
+    }
+
+    /// Ordered deduplicated SSH ports for the control channel, inheriting `[agent].profiles`
+    /// fallback `tunnel_ports` when `[agent].tunnel_ports` is omitted.
+    pub fn effective_tunnel_ports(&self, profiles: &BTreeMap<String, ProfileConfig>) -> Vec<u16> {
+        let mut ports = Vec::new();
+        let mut push_unique = |p: u16| {
+            if p != 0 && !ports.contains(&p) {
+                ports.push(p);
+            }
+        };
+        if !self.tunnel_ports.is_empty() {
+            for &p in &self.tunnel_ports {
+                push_unique(p);
+            }
+            push_unique(self.ssh_port);
+        } else {
+            push_unique(self.ssh_port);
+            for pname in &self.profiles {
+                if let Some(prof) = profiles.get(pname) {
+                    for p in prof.effective_tunnel_ports() {
+                        push_unique(p);
+                    }
+                }
+            }
+        }
+        if ports.is_empty() {
+            ports.push(self.ssh_port.max(22));
+        }
+        ports
     }
 }
 
@@ -352,6 +388,8 @@ pub struct RemoteEndpointConfig {
     pub ssh_host: String,
     #[serde(default = "default_ssh_port")]
     pub ssh_port: u16,
+    #[serde(default)]
+    pub tunnel_ports: Vec<u16>,
     #[serde(default = "default_agent_ssh_user")]
     pub ssh_user: String,
     #[serde(default)]
@@ -1040,5 +1078,71 @@ remote_admin_allowlist = ["local_bind", "identity_file"]
 "#;
         let bad_cfg: Config = toml::from_str(bad_allowlist).unwrap();
         assert!(bad_cfg.validate().is_err());
+    }
+
+    #[test]
+    fn agent_effective_tunnel_ports_supports_explicit_list_and_profile_inheritance() {
+        let explicit_toml = r#"
+[agent]
+listen = "127.0.0.1:9010"
+control_port = 9010
+ssh_host = "203.0.113.10"
+ssh_port = 8080
+tunnel_ports = [443, 8080, 22]
+profiles = ["sede"]
+
+[profiles.sede]
+mode = "reverse"
+ssh_host = "203.0.113.10"
+ssh_port = 8080
+ssh_user = "root"
+local_bind = "198.51.100.20:80"
+remote_bind = "127.0.0.1:9000"
+"#;
+        let explicit_cfg: Config = toml::from_str(explicit_toml).unwrap();
+        explicit_cfg.validate().unwrap();
+        assert_eq!(
+            explicit_cfg
+                .agent
+                .as_ref()
+                .unwrap()
+                .effective_tunnel_ports(&explicit_cfg.profiles),
+            vec![443, 8080, 22]
+        );
+
+        let inherited_toml = r#"
+[agent]
+listen = "127.0.0.1:9010"
+control_port = 9010
+ssh_host = "203.0.113.10"
+ssh_port = 8080
+profiles = ["sede"]
+
+[profiles.sede]
+mode = "reverse"
+ssh_host = "203.0.113.10"
+ssh_port = 8080
+tunnel_ports = [8080, 443, 22]
+ssh_user = "root"
+local_bind = "198.51.100.20:80"
+remote_bind = "127.0.0.1:9000"
+"#;
+        let inherited_cfg: Config = toml::from_str(inherited_toml).unwrap();
+        assert_eq!(
+            inherited_cfg
+                .agent
+                .as_ref()
+                .unwrap()
+                .effective_tunnel_ports(&inherited_cfg.profiles),
+            vec![8080, 443, 22]
+        );
+
+        let zero_port = r#"
+[agent]
+listen = "127.0.0.1:9010"
+ssh_host = "203.0.113.10"
+tunnel_ports = [443, 0]
+"#;
+        assert!(toml::from_str::<Config>(zero_port).unwrap().validate().is_err());
     }
 }

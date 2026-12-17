@@ -276,10 +276,15 @@ pub fn collect_permit_listen_ports(
 /// Collect configured agent `control_port`s from `[agent]`, `[endpoints]`, and `[remote_endpoints]`.
 pub fn cfg_control_ports_for_profile(cfg: &Config, profile: &ProfileConfig) -> Vec<u16> {
     let mut ports = Vec::new();
-    if let Some(ag) = &cfg.agent
-        && ag.control_port != 0
-    {
-        ports.push(ag.control_port);
+    if let Some(ag) = &cfg.agent {
+        if ag.control_port != 0 {
+            ports.push(ag.control_port);
+        }
+        for &tp in &ag.tunnel_ports {
+            if tp != 0 && !ports.contains(&tp) {
+                ports.push(tp);
+            }
+        }
     }
     if let Some(ep_name) = profile.remote_agent.as_deref() {
         if let Some(ep) = cfg.endpoints.get(ep_name)

@@ -2,6 +2,18 @@
 
 Todos los cambios relevantes del proyecto se documentan en este archivo.
 
+## [0.5.1] - 2026-12-17 — Despliegue a ciegas multi-puerto y aislamiento `1 Interno -> N Externos`
+
+### Añadido y corregido
+- **Fallback multi-puerto en `[agent]` (`src/config.rs`, `src/agent.rs`, `src/cloud.rs`):** nuevo campo `[agent].tunnel_ports` (y herencia automática de `[agent].profiles` si se omite). El canal de control `-R` ahora sondea los puertos candidatos en orden (`select_reachable_tunnel_port`, ej. `[443, 8080, 22]`) y guarda `active_ssh_port` en `state/agent.json`.
+- **`systemd` `ExecStartPre=-` no bloqueante y multi-puerto (`src/service.rs`):** `ServiceSpec.ssh_ports` sondea todos los puertos configurados (`nc -z -w 2`), ignora el fallo si falta `nc` o todavía no hay red (`ExecStartPre=-` ... `exit 0`), garantizando que `tetherctl agent` arranque en despliegues a ciegas para ejecutar fallback real de puertos y capturar `[diag]` offline.
+- **Modo invitado solo-web en `setup-controller --web-only` (`src/cli.rs`, `src/setup.rs`, `src/main.rs`):** configura únicamente `[profiles.<e>-local]` sin `[endpoints.<e>]` ni `TETHER_AGENT_TOKEN`, e imprime la línea exacta endurecida para `/root/.ssh/authorized_keys` del VPS (`restrict,port-forwarding,permitopen="127.0.0.1:<REMOTE_BIND_PORT>"` para invitados, añadiendo `<CONTROL_PORT>` solo para administradores).
+
+### Documentación
+- Añadido en [`docs/06-runbooks-escenarios.md`](docs/06-runbooks-escenarios.md) y [`docs/09-guia-para-agentes-ia.md`](docs/09-guia-para-agentes-ia.md) el patrón **`1 Interno -> N Externos`** (Admin vs Solo Web con `permitopen` y revocación por llave), soporte multi-sede en VPS y `Port 443` recomendado en `sshd` del VPS. Actualizados [`README.md`](README.md), [`tether.toml.example`](tether.toml.example), [`docs/04-configuracion-tether-toml.md`](docs/04-configuracion-tether-toml.md), [`docs/05-referencia-comandos.md`](docs/05-referencia-comandos.md), [`docs/08-troubleshooting-y-faq.md`](docs/08-troubleshooting-y-faq.md) y [`MEMORY.md`](MEMORY.md).
+
+---
+
 ## [0.5.0] - 2026-12-17 — Setup ergonómico e idempotencia
 
 ### Las 8 fricciones de despliegue resueltas en `v0.5.0`

@@ -1,4 +1,4 @@
-# Configuración de ejemplo para tetherctl v0.4.0 (tether.toml)
+# Configuración de ejemplo para tetherctl v0.5.1 (tether.toml)
 # Todas las rutas con ~ se expanden al directorio HOME en Linux y Windows.
 # En servicios SYSTEM de Windows usa rutas absolutas (ej. C:\tetherctl\keys\id_ed25519).
 # NUNCA guardes contraseñas, tokens ni API keys aquí. Usa variables TETHER_* o el keyring del SO.
@@ -19,6 +19,7 @@ control_port = 9010
 token_env = "TETHER_AGENT_TOKEN"
 ssh_host = "auto"                # o IP/dominio del VPS (ej. 203.0.113.10 o mi-equipo.duckdns.org)
 ssh_port = 8080
+tunnel_ports = [443, 8080, 22]   # fallback multi-puerto para el canal de control del agente
 ssh_user = "root"
 identity_file = "~/.ssh/id_ed25519"
 profiles = ["lab-reverse", "lab-ethernet"]
@@ -84,6 +85,20 @@ identity_file = "~/.ssh/id_ed25519"
 local_bind = "198.51.100.20:80"
 remote_bind = "127.0.0.1:9000"
 health_url = "http://198.51.100.20/login.php"
+
+# Invitado externo "solo web" (--web-only en `setup-controller`):
+# sin [endpoints.*] ni token de agente; en el VPS su llave usa permitopen="127.0.0.1:9000".
+# [profiles.invitado-local]
+# mode = "local"
+# ssh_host = "203.0.113.10"
+# ssh_port = 8080
+# ssh_user = "root"
+# identity_file = "~/.ssh/id_ed25519_invitado"
+# local_bind = "127.0.0.1:8080"
+# remote_bind = "127.0.0.1:9000"
+# health_url = "http://127.0.0.1:8080/login.php"
+# cloud_ttl_hours = 0
+# auto_destroy_on_stop = false
 check_interval_secs = 20
 max_failures = 3
 keepalive_jitter_secs = 3
@@ -103,6 +118,20 @@ identity_file = "~/.ssh/id_ed25519"
 local_bind = "198.51.100.20:80"
 remote_bind = "127.0.0.1:9000"
 health_url = "http://198.51.100.20/login.php"
+
+# Invitado externo "solo web" (--web-only en `setup-controller`):
+# sin [endpoints.*] ni token de agente; en el VPS su llave usa permitopen="127.0.0.1:9000".
+# [profiles.invitado-local]
+# mode = "local"
+# ssh_host = "203.0.113.10"
+# ssh_port = 8080
+# ssh_user = "root"
+# identity_file = "~/.ssh/id_ed25519_invitado"
+# local_bind = "127.0.0.1:8080"
+# remote_bind = "127.0.0.1:9000"
+# health_url = "http://127.0.0.1:8080/login.php"
+# cloud_ttl_hours = 0
+# auto_destroy_on_stop = false
 check_interval_secs = 20
 max_failures = 3
 

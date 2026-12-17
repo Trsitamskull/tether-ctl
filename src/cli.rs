@@ -157,6 +157,10 @@ pub enum Commands {
         #[arg(long)]
         remote_agent: Option<String>,
 
+        /// Crea solo el perfil local (-L) sin [endpoints.<e>] ni acceso de control :9010 (invitados solo web)
+        #[arg(long)]
+        web_only: bool,
+
         /// Sobrescribe entradas existentes sin confirmación interactiva
         #[arg(long)]
         yes: bool,

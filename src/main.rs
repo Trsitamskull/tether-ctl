@@ -156,7 +156,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                                 &cli.config,
                                 true,
                                 ServiceKind::Agent,
-                                Some((ag.ssh_host.clone(), ag.ssh_port)),
+                                Some((
+                                    ag.ssh_host.clone(),
+                                    ag.effective_tunnel_ports(&cfg.profiles),
+                                )),
                                 false,
                             )?;
                         }
@@ -177,7 +180,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                                 &cli.config,
                                 true,
                                 ServiceKind::Tunnel,
-                                Some((prof.ssh_host.clone(), prof.effective_tunnel_port())),
+                                Some((prof.ssh_host.clone(), prof.effective_tunnel_ports())),
                                 false,
                             )?;
                         }
@@ -240,6 +243,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             remote_bind,
             health_url,
             remote_agent,
+            web_only,
             yes,
             json,
         } => {
@@ -257,6 +261,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 remote_bind,
                 health_url,
                 remote_agent,
+                web_only,
                 yes,
                 json,
             })
@@ -482,7 +487,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 (
                     ServiceKind::Agent,
                     "agent",
-                    Some((ag.ssh_host.clone(), ag.ssh_port)),
+                    Some((
+                        ag.ssh_host.clone(),
+                        ag.effective_tunnel_ports(&cfg.profiles),
+                    )),
                 )
             } else if watchdog {
                 let (n, _) = cfg.get_profile(profile.as_deref())?;
@@ -506,7 +514,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 (
                     ServiceKind::Tunnel,
                     n,
-                    Some((prof.ssh_host.clone(), prof.effective_tunnel_port())),
+                    Some((prof.ssh_host.clone(), prof.effective_tunnel_ports())),
                 )
             };
 
@@ -1872,6 +1880,7 @@ mod tests {
             listen: "127.0.0.1:9010".to_string(),
             control_port: 9010,
             ssh_host: "203.0.113.10".to_string(),
+            active_ssh_port: Some(8080),
             connected: true,
             pid: Some(99),
             last_error: None,

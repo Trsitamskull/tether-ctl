@@ -45,6 +45,7 @@ pub struct SetupControllerArgs {
     pub remote_bind: String,
     pub health_url: Option<String>,
     pub remote_agent: Option<String>,
+    pub web_only: bool,
     pub yes: bool,
     pub json: bool,
 }
@@ -460,7 +461,10 @@ pub async fn run_setup(args: SetupArgs) -> Result<ExitCode> {
                 &args.config_path,
                 args.system,
                 ServiceKind::Agent,
-                Some((ag.ssh_host.clone(), ag.ssh_port)),
+                Some((
+                    ag.ssh_host.clone(),
+                    ag.effective_tunnel_ports(&cfg.profiles),
+                )),
                 false,
             )?;
             actions.push("Servicio TetherCtl agent instalado y habilitado".to_string());
@@ -476,7 +480,7 @@ pub async fn run_setup(args: SetupArgs) -> Result<ExitCode> {
                 &args.config_path,
                 args.system,
                 ServiceKind::Tunnel,
-                Some((prof.ssh_host.clone(), prof.effective_tunnel_port())),
+                Some((prof.ssh_host.clone(), prof.effective_tunnel_ports())),
                 false,
             )?;
             actions.push(format!("Servicio para perfil '{p}' instalado y habilitado"));
@@ -517,8 +521,44 @@ pub async fn run_setup(args: SetupArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Render the exact hardened `/root/.ssh/authorized_keys` line to add on the VPS for an
+/// external client: web-only guests get only `permitopen="<remote_bind>"`, while admin controllers
+/// also get `permitopen="127.0.0.1:<control_port>"`.
+pub fn format_vps_authorized_keys_line(
+    remote_bind: &str,
+    control_port: Option<u16>,
+    identity_path: &str,
+) -> String {
+    let mut opts = format!("restrict,port-forwarding,permitopen=\"{remote_bind}\"");
+    if let Some(cp) = control_port {
+        opts.push_str(&format!(",permitopen=\"127.0.0.1:{cp}\""));
+    }
+
+    let pub_key = expand_tilde(identity_path)
+        .ok()
+        .map(|p| {
+            let s = p.to_string_lossy();
+            if s.ends_with(".pub") {
+                p
+            } else {
+                PathBuf::from(format!("{s}.pub"))
+            }
+        })
+        .and_then(|pub_path| fs::read_to_string(pub_path).ok())
+        .and_then(|content| {
+            content
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| "<PEGA_AQUI_TU_LLAVE_PUBLICA_ED25519>".to_string());
+
+    format!("{opts} {pub_key}")
+}
+
 /// Write/update `[endpoints.<e>]` and `[profiles.<e>-local]` cleanly without storing any token,
-/// and optionally probe `remote status` immediately.
+/// or only `[profiles.<e>-local]` when `args.web_only` is true.
 pub fn build_controller_config(
     existing: Config,
     args: &SetupControllerArgs,
@@ -550,18 +590,30 @@ pub fn build_controller_config(
         .or_else(|| Some(format!("http://127.0.0.1:{local_port}/")));
 
     let mut cfg = existing;
-    cfg.endpoints.insert(
-        endpoint_name.to_string(),
-        EndpointConfig {
-            vps_host: vps_host.clone(),
-            vps_port,
-            vps_user: args.vps_user.clone(),
-            identity_file: Some(args.identity.clone()),
-            control_port: args.control_port,
-            token_env: "TETHER_AGENT_TOKEN".to_string(),
-            known_hosts_file: args.known_hosts.clone(),
-        },
-    );
+    let remote_agent = if args.web_only {
+        None
+    } else {
+        cfg.endpoints.insert(
+            endpoint_name.to_string(),
+            EndpointConfig {
+                vps_host: vps_host.clone(),
+                vps_port,
+                vps_user: args.vps_user.clone(),
+                identity_file: Some(args.identity.clone()),
+                control_port: args.control_port,
+                token_env: "TETHER_AGENT_TOKEN".to_string(),
+                known_hosts_file: args.known_hosts.clone(),
+            },
+        );
+        Some(
+            args.remote_agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(endpoint_name)
+                .to_string(),
+        )
+    };
     cfg.profiles.insert(
         profile_name.clone(),
         ProfileConfig {
@@ -586,14 +638,7 @@ pub fn build_controller_config(
             cloud_plan: None,
             cloud_os: None,
             duckdns_domain: None,
-            remote_agent: Some(
-                args.remote_agent
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(endpoint_name)
-                    .to_string(),
-            ),
+            remote_agent,
             max_cost_usd: None,
             keepalive_jitter_secs: 3,
             proxy_command: None,
@@ -603,7 +648,8 @@ pub fn build_controller_config(
     Ok((cfg, profile_name))
 }
 
-/// Configure an external controller host (`[endpoints.<e>]` + `[profiles.<e>-local]`) in one command.
+/// Configure an external controller host (`[endpoints.<e>]` + `[profiles.<e>-local]`, or solo-web)
+/// in one command.
 pub async fn run_setup_controller(args: SetupControllerArgs) -> Result<ExitCode> {
     let existing = if args.config_path.exists() {
         Config::load(&args.config_path)?
@@ -618,30 +664,41 @@ pub async fn run_setup_controller(args: SetupControllerArgs) -> Result<ExitCode>
     };
     if expanded_cfg.exists() && !args.yes && std::io::stdin().is_terminal() {
         prompt_confirm(&format!(
-            "¿Actualizar [endpoints.{}] y [profiles.{profile_name}] en '{}'?",
+            "¿Actualizar configuracion de '{}' / [profiles.{profile_name}] en '{}'?",
             args.endpoint,
             expanded_cfg.display()
         ))?;
     }
     cfg.save(&expanded_cfg)?;
 
-    let tok = resolve_setup_token(
-        args.token.as_deref(),
-        args.token_file.as_deref(),
-        "TETHER_AGENT_TOKEN",
-    )?;
-
     let mut remote_status: Option<serde_json::Value> = None;
     let mut remote_error: Option<String> = None;
-    if let Some(token_val) = tok.as_deref() {
-        let target = resolve_remote_target(&cfg, Some(&args.endpoint), Some(&profile_name))?;
-        match call_remote_rpc_with_token(&target, "status", serde_json::json!({}), Some(token_val))
-            .await
-        {
-            Ok(val) => remote_status = Some(val),
-            Err(e) => remote_error = Some(sanitize_text(&e.to_string())),
+    if !args.web_only {
+        let tok = resolve_setup_token(
+            args.token.as_deref(),
+            args.token_file.as_deref(),
+            "TETHER_AGENT_TOKEN",
+        )?;
+        if let Some(token_val) = tok.as_deref() {
+            let target = resolve_remote_target(&cfg, Some(&args.endpoint), Some(&profile_name))?;
+            match call_remote_rpc_with_token(&target, "status", serde_json::json!({}), Some(token_val))
+                .await
+            {
+                Ok(val) => remote_status = Some(val),
+                Err(e) => remote_error = Some(sanitize_text(&e.to_string())),
+            }
         }
     }
+
+    let vps_auth_line = format_vps_authorized_keys_line(
+        &args.remote_bind,
+        if args.web_only {
+            None
+        } else {
+            Some(args.control_port)
+        },
+        &args.identity,
+    );
 
     let next_cmd = format!(
         "tetherctl --config {} attach --profile {} --wait",
@@ -657,22 +714,34 @@ pub async fn run_setup_controller(args: SetupControllerArgs) -> Result<ExitCode>
                 "config": expanded_cfg.display().to_string(),
                 "endpoint": args.endpoint,
                 "profile": profile_name,
+                "web_only": args.web_only,
+                "vps_authorized_keys_line": vps_auth_line,
                 "remote_status": remote_status,
                 "remote_error": remote_error,
                 "next_command": next_cmd,
             }))?
         );
     } else {
+        let role_label = if args.web_only {
+            "Invitado solo-web (sin acceso de control :9010 ni token)"
+        } else {
+            "Controlador administrador (web + control remoto :9010)"
+        };
         println!("Controlador configurado en: {}", expanded_cfg.display());
+        println!("  Rol: {role_label}");
         println!("  Endpoint: {}", args.endpoint);
         println!("  Perfil local (-L): {profile_name} ({} -> {})", args.local_bind, args.remote_bind);
-        if let Some(st) = remote_status {
-            println!("  [OK] Canal remoto respondió:\n{}", serde_json::to_string_pretty(&st)?);
-        } else if let Some(err) = remote_error {
-            println!("  [WARN] Canal remoto no respondió aún: {err}");
-        } else {
-            println!("  [INFO] Exporta TETHER_AGENT_TOKEN (o pasa --token) para probar `remote status`.");
+        if !args.web_only {
+            if let Some(st) = remote_status {
+                println!("  [OK] Canal remoto respondió:\n{}", serde_json::to_string_pretty(&st)?);
+            } else if let Some(err) = remote_error {
+                println!("  [WARN] Canal remoto no respondió aún: {err}");
+            } else {
+                println!("  [INFO] Exporta TETHER_AGENT_TOKEN (o pasa --token) para probar `remote status`.");
+            }
         }
+        println!("\nLínea endurecida sugerida para `/root/.ssh/authorized_keys` en el VPS:");
+        println!("  {vps_auth_line}");
         println!("\nSiguiente comando:\n  {next_cmd}");
     }
 
@@ -781,6 +850,7 @@ mod tests {
             remote_bind: "127.0.0.1:9000".to_string(),
             health_url: Some("http://127.0.0.1:8080/login.php".to_string()),
             remote_agent: None,
+            web_only: false,
             yes: true,
             json: false,
         };
@@ -797,6 +867,57 @@ mod tests {
             reloaded.profiles["sede-a-local"].remote_agent.as_deref(),
             Some("sede-a")
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn setup_controller_web_only_isolates_profile_and_renders_permitopen() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tetherctl-setup-webonly-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let key_priv = tmp.join("guest_key");
+        let key_pub = tmp.join("guest_key.pub");
+        fs::write(&key_pub, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestGuest guest@pc\n").unwrap();
+
+        let args = SetupControllerArgs {
+            config_path: tmp.join("guest.toml"),
+            endpoint: "valledupar".to_string(),
+            vps: "203.0.113.10:8080".to_string(),
+            vps_user: "root".to_string(),
+            identity: key_priv.display().to_string(),
+            known_hosts: None,
+            control_port: 9010,
+            token: None,
+            token_file: None,
+            local_bind: "127.0.0.1:8080".to_string(),
+            remote_bind: "127.0.0.1:9000".to_string(),
+            health_url: Some("http://127.0.0.1:8080/visionweb/login.php".to_string()),
+            remote_agent: None,
+            web_only: true,
+            yes: true,
+            json: false,
+        };
+
+        let (cfg, pname) = build_controller_config(Config::default(), &args).unwrap();
+        assert_eq!(pname, "valledupar-local");
+        assert!(cfg.endpoints.is_empty());
+        assert!(cfg.profiles["valledupar-local"].remote_agent.is_none());
+
+        let guest_line =
+            format_vps_authorized_keys_line("127.0.0.1:9000", None, &key_priv.display().to_string());
+        assert!(guest_line.starts_with("restrict,port-forwarding,permitopen=\"127.0.0.1:9000\" ssh-ed25519"));
+        assert!(!guest_line.contains("9010"));
+
+        let admin_line = format_vps_authorized_keys_line(
+            "127.0.0.1:9000",
+            Some(9010),
+            &key_priv.display().to_string(),
+        );
+        assert!(admin_line.contains("permitopen=\"127.0.0.1:9000\",permitopen=\"127.0.0.1:9010\""));
 
         let _ = fs::remove_dir_all(&tmp);
     }

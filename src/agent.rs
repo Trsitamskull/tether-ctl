@@ -34,7 +34,7 @@ use crate::service::{
     ServiceKind, check_install_service_profile_conflict,
     cleanup_conflicting_agent_profile_services, install_service, uninstall_service,
 };
-use crate::ssh::run_control_reverse_tunnel;
+use crate::ssh::{run_control_reverse_tunnel, select_reachable_tunnel_port};
 use crate::supervisor::{
     BackoffSchedule, StateStore, default_state_dir, effective_control_channel_connected,
     is_pid_alive, load_or_default_state, read_recent_log_lines, resolve_base_data_dir,
@@ -48,6 +48,8 @@ pub struct AgentRuntimeState {
     pub listen: String,
     pub control_port: u16,
     pub ssh_host: String,
+    #[serde(default)]
+    pub active_ssh_port: Option<u16>,
     pub connected: bool,
     pub pid: Option<u32>,
     pub last_error: Option<String>,
@@ -218,6 +220,7 @@ pub async fn run_agent(config_path: &Path, cfg: Config) -> Result<()> {
         listen: agent_cfg.listen.clone(),
         control_port: agent_cfg.control_port,
         ssh_host: agent_cfg.ssh_host.clone(),
+        active_ssh_port: Some(agent_cfg.ssh_port),
         connected: false,
         pid: Some(std::process::id()),
         last_error: None,
@@ -306,6 +309,8 @@ async fn run_control_channel_loop(ctx: AgentContext) {
         let attempt_reason = if first_attempt { "boot" } else { "fail" };
         first_attempt = false;
         let resolved_host = resolve_agent_ssh_host(&ctx).await;
+        let cfg_snapshot = ctx.cfg.lock().await.clone();
+        let candidate_ports = ctx.agent_cfg.effective_tunnel_ports(&cfg_snapshot.profiles);
         let identity = ctx.agent_cfg.expanded_identity_file().ok().flatten();
         let known_hosts = ctx
             .agent_cfg
@@ -317,6 +322,7 @@ async fn run_control_channel_loop(ctx: AgentContext) {
             listen: ctx.agent_cfg.listen.clone(),
             control_port: ctx.agent_cfg.control_port,
             ssh_host: resolved_host.clone().unwrap_or_else(|| ctx.agent_cfg.ssh_host.clone()),
+            active_ssh_port: None,
             connected: false,
             pid: Some(std::process::id()),
             last_error: None,
@@ -333,6 +339,18 @@ async fn run_control_channel_loop(ctx: AgentContext) {
             }
             continue;
         };
+
+        let selected_port = if candidate_ports.len() > 1 {
+            let (chosen, _) =
+                select_reachable_tunnel_port(&host, &candidate_ports, Duration::from_secs(3)).await;
+            chosen
+        } else {
+            candidate_ports
+                .first()
+                .copied()
+                .unwrap_or(ctx.agent_cfg.ssh_port)
+        };
+        st.active_ssh_port = Some(selected_port);
 
         let (ready_tx, ready_rx) = oneshot::channel();
         let store_clone = store.clone();
@@ -353,7 +371,7 @@ async fn run_control_channel_loop(ctx: AgentContext) {
         let res = tokio::select! {
             r = run_control_reverse_tunnel(
                 &host,
-                ctx.agent_cfg.ssh_port,
+                selected_port,
                 &ctx.agent_cfg.ssh_user,
                 identity.as_deref(),
                 &known_hosts,
@@ -1342,7 +1360,10 @@ async fn handle_install_service_rpc(
         (
             ServiceKind::Agent,
             "agent".to_string(),
-            Some((ag.ssh_host.clone(), ag.ssh_port)),
+            Some((
+                ag.ssh_host.clone(),
+                ag.effective_tunnel_ports(&cfg.profiles),
+            )),
         )
     } else {
         let Some(pname) = extract_profile_param(params, ctx) else {
@@ -1369,7 +1390,7 @@ async fn handle_install_service_rpc(
         (
             ServiceKind::Tunnel,
             pname,
-            Some((prof.ssh_host.clone(), prof.effective_tunnel_port())),
+            Some((prof.ssh_host.clone(), prof.effective_tunnel_ports())),
         )
     };
     match install_service(&name, &ctx.config_path, system, kind, probe, false) {
@@ -1558,6 +1579,7 @@ mod tests {
                 token_env: "TETHER_AGENT_TOKEN".to_string(),
                 ssh_host: "203.0.113.10".to_string(),
                 ssh_port: 22,
+                tunnel_ports: Vec::new(),
                 ssh_user: "root".to_string(),
                 identity_file: None,
                 known_hosts_file: None,

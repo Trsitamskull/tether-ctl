@@ -50,6 +50,7 @@ Solo la pones en el equipo que va a recibir órdenes remotas vía `tetherctl age
 | `control_port` | `9010` | Puerto en `127.0.0.1` del VPS que expone este canal con `-R` |
 | `token_env` | `"TETHER_AGENT_TOKEN"` | **Nombre** de la variable de entorno (o keyring) que guarda el secreto compartido (¡NO pongas aquí el secreto literal!) |
 | `ssh_host` / `ssh_port` / `ssh_user` | `"auto"` / `22` / `"root"` | Dónde vive el VPS por el que el agente mantiene su canal `-R` |
+| `tunnel_ports` | `[]` (hereda de `profiles`) | Lista ordenada de puertos SSH de fallback para el canal de control del agente (ej. `[443, 8080, 22]`). Si se omite, hereda `[profiles.<p>].tunnel_ports` (`v0.5.1`) |
 | `identity_file` / `known_hosts_file` | `None` / `~/.ssh/known_hosts` | Llave privada y `known_hosts` que usa el agente (ruta absoluta en servicios de sistema) |
 | `profiles` | `[]` | Lista de nombres de perfiles de datos que el agente puede supervisar/arrancar/parar |
 | `allow_remote_destroy` | `false` | Si es `true`, permite que desde el externo se ejecute `remote destroy-cloud` |

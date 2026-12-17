@@ -39,6 +39,7 @@ Ejecuta una sola vez como `root` en el VPS (Ubuntu 24.04/26.04 o Debian):
 ```bash
 cat <<'EOF' > /etc/ssh/sshd_config.d/99-tether.conf
 Port 22
+Port 443
 Port <SSH_PORT>
 AllowTcpForwarding yes
 GatewayPorts no
@@ -57,6 +58,7 @@ systemctl enable --now ssh.service
 sshd -t
 sshd -T | grep -iE 'clientalive|tcpkeepalive|allowtcpforwarding'
 ufw allow <SSH_PORT>/tcp
+ufw allow 443/tcp
 ufw reload
 systemctl restart ssh || systemctl restart sshd
 ss -tlnp | grep sshd
@@ -248,6 +250,37 @@ Exactamente igual al Paso 2 del Runbook 1 (tanto en TUI con `a`/`D`/`g`/`E` como
 
 - **Interno Linux:** sigue el Paso 1 del Runbook 1 (`install.sh --system`, `/etc/tetherctl/tether.toml`, `systemd` con drop-in de token).
 - **Externo Windows:** sigue el Paso 2 del Runbook 3 en Windows Terminal (`tetherctl.exe` TUI o PowerShell `remote` + `attach --wait`).
+
+---
+
+### Patrón 1 Endpoint Interno → Múltiples Equipos Externos (Linux y Windows, con separación Admin vs Solo Web)
+
+Un único equipo interno (Linux o Windows) atendiendo por `tetherctl agent` + perfil `reverse` puede dar acceso **simultáneo** a varios equipos externos a través del mismo VPS (`tokio::spawn` independiente por cada conexión TCP entrante en `-R`), separando estrictamente quién administra y quién solo navega el portal:
+
+```text
+                                                      ┌──► Externo 1 (Admin: TUI + remote :9010 + web :9000)
+  [1 Interno (Linux/Win)]                             │
+   ├── agent  -R 127.0.0.1:<CONTROL_PORT> ──► [VPS] ──┼──► Externo 2 (Windows --web-only: solo web :9000)
+   └── tunnel -R 127.0.0.1:<REMOTE_PORT>              │
+                                                      └──► Externo 3 (Linux --web-only: solo web :9000)
+```
+
+| Rol en equipo externo | Llave en `/root/.ssh/authorized_keys` del VPS | Tiene `TETHER_AGENT_TOKEN` | Qué puede hacer |
+| --- | --- | --- | --- |
+| **Administrador (tú)** | `restrict,port-forwarding,permitopen="127.0.0.1:<REMOTE_BIND_PORT>",permitopen="127.0.0.1:<CONTROL_PORT>" <PUBKEY_ADMIN>` | **Sí** | Abrir web (`attach`), TUI completa, `remote status/doctor/diag/set-local-bind/reload-config/restart` |
+| **Invitado Solo Web (`--web-only`)** | `restrict,port-forwarding,permitopen="127.0.0.1:<REMOTE_BIND_PORT>" <PUBKEY_GUEST>` | **No** | **Únicamente** abrir el portal local (`attach` → `http://127.0.0.1:<LOCAL_BIND_PORT>/...`); SSH bloquea cualquier acceso a `:9010` o shell |
+
+#### Alta de cada nuevo equipo externo en 3 pasos (Linux o Windows)
+1. **En el equipo externo nuevo:** instala `tetherctl` (`install.ps1` en Windows o `install.sh` en Linux) y genera una **llave exclusiva** para ese equipo (`ssh-keygen -t ed25519 -f ~/.ssh/id_tether_guest`).
+2. **Configura en 1 comando (`--web-only` para invitados o normal para Admin):**
+   ```bash
+   # Invitado Solo Web (Linux o Windows):
+   tetherctl setup-controller --endpoint sede-remota --vps <VPS_IP>:<SSH_PORT> --identity ~/.ssh/id_tether_guest --remote-bind 127.0.0.1:<REMOTE_BIND_PORT> --health-url "http://127.0.0.1:<LOCAL_BIND_PORT>/visionweb/login.php" --web-only --yes
+   ```
+   El comando imprime automáticamente la línea endurecida exacta con `permitopen` lista para pegar en `/root/.ssh/authorized_keys` del VPS.
+3. **Conectar y revocar:** el invitado ejecuta `tetherctl attach --profile sede-remota-local --wait`. Para revocarle el acceso sin afectar al interno ni a otros usuarios, **borra solo su línea** en `/root/.ssh/authorized_keys` del VPS.
+
+> **Nota si administras varias sedes internas a la vez desde un mismo VPS:** asigna puertos loopback distintos por sede (ej. Sede A `9000/9010` → local `8080`; Sede B `9001/9011` → local `8081`) y tokens distintos (`TETHER_AGENT_TOKEN_SEDEA`, `TETHER_AGENT_TOKEN_SEDEB`). En `tetherctl` (`[agent]` y `[profiles]`) usa `tunnel_ports = [443, 8080, 22]` (con `Port 443` habilitado en el VPS) para maximizar conectividad en redes restringidas.
 
 ---
 

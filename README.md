@@ -1,6 +1,6 @@
 # `tetherctl` (`tether-ctl`)
 
-> **Utilidad CLI/TUI multiplataforma en Rust (`v0.5.0`) para administrar túneles SSH locales (`-L`) e inversos (`-R`) en infraestructura autorizada — con consola visual interactiva completa, setup ergonómico en pocos comandos, instaladores verificados, control y remediación remota vía VPS, diagnóstico offline `diag` y ciclo de vida cloud automático.**
+> **Utilidad CLI/TUI multiplataforma en Rust (`v0.5.1`) para administrar túneles SSH locales (`-L`) e inversos (`-R`) en infraestructura autorizada — con consola visual interactiva completa, setup ergonómico en pocos comandos, modo `1 Interno -> N Externos` con aislamiento `--web-only`, fallback multi-puerto en `[agent]`, instaladores verificados, control remoto vía VPS y diagnóstico offline `diag`.**
 
 Funciona igual en **Linux (`x86_64`)** y **Windows (`x86_64`)** como **un único binario estático** sin Python, Node, Git Bash ni `ssh.exe` (lleva `russh` embebido).
 
@@ -41,9 +41,14 @@ También hay paquetes nativos **`.deb`** (Ubuntu/Debian) y **`.rpm`** (Fedora/RH
   ```bash
   tetherctl --config /etc/tetherctl/tether.toml setup --token-file /tmp/token.txt --key-from ~/.ssh/id_ed25519 --system --yes
   ```
-- **Controlador externo (Fedora / Ubuntu / Windows):** genera `[endpoints.<e>]` + `[profiles.<e>-local]`, valida `remote status` y conecta:
+- **Controlador externo Admin (Fedora / Ubuntu / Windows):** genera `[endpoints.<e>]` + `[profiles.<e>-local]`, valida `remote status` y conecta:
   ```bash
   tetherctl setup-controller --endpoint sede-a --vps <VPS_IP>:8080 --identity ~/.ssh/id_ed25519 --remote-bind 127.0.0.1:9000
+  tetherctl attach --profile sede-a-local --wait
+  ```
+- **Múltiples invitados externos solo-web (Windows / Linux sin control remoto):** un único endpoint interno soporta conexiones concurrentes desde varios PCs externos. Añade `--web-only` para no entregar `TETHER_AGENT_TOKEN` y restringir su llave en el VPS a `permitopen="127.0.0.1:9000"`:
+  ```bash
+  tetherctl setup-controller --endpoint sede-a --vps <VPS_IP>:8080 --identity ~/.ssh/id_guest --web-only
   tetherctl attach --profile sede-a-local --wait
   ```
 
@@ -55,7 +60,7 @@ Ejecuta `tetherctl` sin argumentos. Si todavía no existe `tether.toml`, abre au
 
 ```text
 ╭──────────────────────────────────────────────────────────────────╮╭────────────────────────────────────╮
-│ tetherctl v0.5.0 Perfil: lab-http | 2026-12-17 22:15:08 UTC      ││ ⠋ Conectando attach...             │
+│ tetherctl v0.5.1 Perfil: lab-http | 2026-12-17 22:15:08 UTC      ││ ⠋ Conectando attach...             │
 │                  Costo: $0.0140 | TTL: 46h 00m | Salud: OK 200   ││ (o Toast / Canal ctrl: OK | 2s)    │
 ╰──────────────────────────────────────────────────────────────────╯╰────────────────────────────────────╯
 ╭─ ▶ Perfiles ───────────────╮╭─ Instancia Cloud / Costo y TTL ──────────────────────────────────────────╮
@@ -111,12 +116,12 @@ tether-ctl/
 │   └── install.ps1                 # Instalador verificado SHA-256 para Windows x86_64 (PowerShell)
 ├── docs/                           # Manual por capítulos (01–09) para humanos y agentes de IA
 ├── src/                            # Código fuente Rust (cli, config, ssh, supervisor, agent, remote, rpc, diag, setup, cloud, health, report, service, tui)
-├── tether.toml.example             # Plantilla comentada v0.5.0 ([cloud], [agent], [diag], [endpoints], [profiles])
+├── tether.toml.example             # Plantilla comentada v0.5.1 ([cloud], [agent], [diag], [endpoints], [profiles])
 ├── AGENTS.md                       # Instrucciones y checklist obligatorio para agentes de IA
 ├── MEMORY.md                       # Memoria persistente de arquitectura, decisiones y pitfalls CI
-├── CHANGELOG.md                    # Historial de versiones (v0.1.0 – v0.5.0)
+├── CHANGELOG.md                    # Historial de versiones (v0.1.0 – v0.5.1)
 ├── LICENSE                         # Licencia MIT
-└── Cargo.toml                      # Crate binario tetherctl v0.5.0 (edición Rust 2024)
+└── Cargo.toml                      # Crate binario tetherctl v0.5.1 (edición Rust 2024)
 ```
 
 Distribuido bajo licencia **[MIT](LICENSE)**.
