@@ -136,14 +136,24 @@ jobs:
           rpm -qip "out/tetherctl-${PKG_VER}-1.x86_64.rpm"
           rpm -qlp "out/tetherctl-${PKG_VER}-1.x86_64.rpm"
 
-          # Verify install.sh syntax and full install/uninstall cycle
+          # Verify install.sh syntax and full install / upgrade / bad-SHA / uninstall cycle
           sh -n scripts/install.sh
           mkdir -p smoke-feed smoke-dest
           cp "out/${{ matrix.archive }}" smoke-feed/
           (cd smoke-feed && sha256sum "${{ matrix.archive }}" > SHA256SUMS.txt)
           sh scripts/install.sh --from-dir smoke-feed --dir "${PWD}/smoke-dest" --yes
           "${PWD}/smoke-dest/tetherctl" --version
+          # Verify atomic upgrade over existing binary
+          sh scripts/install.sh --from-dir smoke-feed --dir "${PWD}/smoke-dest" --yes
+          "${PWD}/smoke-dest/tetherctl" --version
+          # Negative test: corrupted SHA256SUMS must fail
+          echo "0000000000000000000000000000000000000000000000000000000000000000  ${{ matrix.archive }}" > smoke-feed/SHA256SUMS.txt
+          if sh scripts/install.sh --from-dir smoke-feed --dir "${PWD}/smoke-dest" --yes; then
+            echo "ERROR: install.sh should fail on corrupted SHA256" >&2
+            exit 1
+          fi
           sh scripts/install.sh --uninstall --dir "${PWD}/smoke-dest" --yes
+          test ! -e "${PWD}/smoke-dest/tetherctl"
       - name: Package Windows archive and test install.ps1
         if: ${{ !matrix.use_zigbuild }}
         shell: pwsh
@@ -154,14 +164,37 @@ jobs:
           Copy-Item -Recurse docs dist/
           Compress-Archive -Path dist/* -DestinationPath "out/${{ matrix.archive }}" -Force
 
-          # Verify install.ps1 full install/verify/uninstall cycle
+          # Verify install.ps1 under BOTH Windows PowerShell 5.1 and PowerShell 7:
+          # fresh install, upgrade over existing exe, bad-SHA rejection, and uninstall.
           Copy-Item "out/${{ matrix.archive }}" smoke-feed/
           $hash = (Get-FileHash "smoke-feed/${{ matrix.archive }}" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  ${{ matrix.archive }}" | Set-Content -Encoding Ascii "smoke-feed/SHA256SUMS.txt"
-          $smokeInstall = Join-Path $env:RUNNER_TEMP "tetherctl-smoke-win"
-          & "$PWD/scripts/install.ps1" -FromDir "$PWD/smoke-feed" -InstallDir $smokeInstall -NoPath
-          & "$smokeInstall/tetherctl.exe" --version
-          & "$PWD/scripts/install.ps1" -Uninstall -InstallDir $smokeInstall -NoPath
+
+          $smokePs7 = Join-Path $env:RUNNER_TEMP "tetherctl-smoke-ps7"
+          & "$PWD/scripts/install.ps1" -FromDir "$PWD/smoke-feed" -InstallDir $smokePs7 -NoPath
+          & "$smokePs7/tetherctl.exe" --version
+          # Upgrade over existing binary
+          & "$PWD/scripts/install.ps1" -FromDir "$PWD/smoke-feed" -InstallDir $smokePs7 -NoPath
+          & "$smokePs7/tetherctl.exe" --version
+          & "$PWD/scripts/install.ps1" -Uninstall -InstallDir $smokePs7 -NoPath
+          if (Test-Path "$smokePs7/tetherctl.exe") { throw "tetherctl.exe still exists after -Uninstall (PS7)" }
+
+          $smokePs5 = Join-Path $env:RUNNER_TEMP "tetherctl-smoke-ps51"
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PWD\scripts\install.ps1" -FromDir "$PWD\smoke-feed" -InstallDir $smokePs5 -NoPath
+          if ($LASTEXITCODE -ne 0) { throw "PS 5.1 install failed" }
+          & "$smokePs5\tetherctl.exe" --version
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PWD\scripts\install.ps1" -Uninstall -InstallDir $smokePs5 -NoPath
+          if ($LASTEXITCODE -ne 0) { throw "PS 5.1 uninstall failed" }
+
+          # Negative test: corrupted SHA256SUMS must fail in install.ps1
+          "0000000000000000000000000000000000000000000000000000000000000000  ${{ matrix.archive }}" | Set-Content -Encoding Ascii "smoke-feed/SHA256SUMS.txt"
+          $failedAsExpected = $false
+          try {
+            & "$PWD/scripts/install.ps1" -FromDir "$PWD/smoke-feed" -InstallDir $smokePs7 -NoPath
+          } catch {
+            $failedAsExpected = $true
+          }
+          if (-not $failedAsExpected) { throw "install.ps1 should reject corrupted SHA256" }
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.archive }}

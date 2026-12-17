@@ -166,7 +166,7 @@ compute_sha256() {
     fi
 }
 
-EXPECTED_SHA=$(awk -v f="$ARCHIVE" '$2 == f || $2 == ("*" f) || $2 ~ ("/" f "$") {print $1; exit}' "${TMPDIR_WORK}/SHA256SUMS.txt" | tr '[:upper:]' '[:lower:]')
+EXPECTED_SHA=$(awk -v f="$ARCHIVE" '{sub(/\r$/, ""); name=$2; sub(/^\*/, "", name); sub(/^\.\//, "", name); if (name == f || substr(name, length(name)-length(f)) == "/" f) {print $1; exit}}' "${TMPDIR_WORK}/SHA256SUMS.txt" | tr '[:upper:]' '[:lower:]')
 ACTUAL_SHA=$(compute_sha256 "${TMPDIR_WORK}/${ARCHIVE}" | tr '[:upper:]' '[:lower:]')
 
 if [ -z "$EXPECTED_SHA" ]; then
@@ -188,7 +188,12 @@ if [ ! -f "${TMPDIR_WORK}/tetherctl" ]; then
 fi
 
 run_priv mkdir -p "$INSTALL_DIR"
-run_priv install -m 0755 "${TMPDIR_WORK}/tetherctl" "${INSTALL_DIR}/tetherctl"
+if [ "$need_sudo" -eq 0 ] && [ ! -w "$INSTALL_DIR" ]; then
+    echo "Error: sin permisos de escritura en '${INSTALL_DIR}'. Usa --system o elige otro --dir." >&2
+    exit 1
+fi
+run_priv install -m 0755 "${TMPDIR_WORK}/tetherctl" "${INSTALL_DIR}/tetherctl.new"
+run_priv mv -f "${INSTALL_DIR}/tetherctl.new" "${INSTALL_DIR}/tetherctl"
 
 if [ -f "${TMPDIR_WORK}/tether.toml.example" ]; then
     if [ "$SYSTEM_SCOPE" -eq 1 ]; then

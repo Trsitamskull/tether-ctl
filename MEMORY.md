@@ -8,7 +8,8 @@
 - **Versión activa:** `0.4.0` (`Cargo.toml`, `CHANGELOG.md`, `README.md`, `tether.toml.example`).
 - **Repositorio:** `Trsitamskull/tether-ctl` (rama principal `main`, licencia MIT).
 - **CI verificado en `v0.4.0` (`bff26b7`, run `49977741434`):** verde en `ubuntu-latest` y `windows-latest` (`cargo fmt --check`, `clippy -D warnings`, `cargo test --locked`, builds estáticos, empaquetado `.deb`/`.rpm` y smoke tests de `scripts/install.sh` y `scripts/install.ps1`).
-- **Manual autocontenido para agentes:** `docs/09-guia-para-agentes-ia.md` ampliado con instalación completa, esquemas TOML/CLI/RPC/disco y todos los playbooks de laboratorio (`2×2` OS + `PRU-005` con Apéndice).
+- **Instaladores endurecidos:** `scripts/install.ps1` en ASCII puro (compatible PS 5.1 + PS 7, TLS 1.2, retry, reemplazo `.old` en caliente, `Unblock-File`, PATH Machine/User + sesión actual, test negativo de SHA-256) y `scripts/install.sh` con reemplazo atómico (`.new` + `mv -f`) y test negativo en CI.
+- **Manual autocontenido para agentes:** `docs/09-guia-para-agentes-ia.md` ampliado en profundidad con instalación Linux/Windows/USB, esquemas `tether.toml`/CLI (todos los subcomandos + `remote` + `cloud` + `diag`), guía completa de TUI (27 comandos de paleta y modales), JSON-RPC/disco y todos los playbooks de laboratorio (`2×2` OS + `PRU-005` + Apéndice).
 - **Releases previos verificados en GitHub:** `v0.3.0`, `v0.3.1`, `v0.3.2` (todos con binario estático Linux musl + Windows MSVC `+crt-static` + `SHA256SUMS.txt`). En `v0.4.0` se añaden paquetes `.deb` / `.rpm` e instaladores `install.sh` / `install.ps1`.
 
 ---
