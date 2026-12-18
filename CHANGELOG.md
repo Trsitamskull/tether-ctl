@@ -2,6 +2,18 @@
 
 Todos los cambios relevantes del proyecto se documentan en este archivo.
 
+## [0.5.3] - 2026-12-18 — Rediseño visual y de legibilidad de la TUI
+
+### Mejorado y corregido (`src/tui.rs`)
+- **Tarjeta contextual `Estado del Enlace y VPS` para VPS manuales (`draw_cloud_panel`, `build_link_diagnosis`):** cuando el perfil no usa instancia Vultr gestionada, reemplaza el mensaje confuso *"sin instancia cloud activa"* y la barra vacía por un mapa visual de ruta coloreado (`[Tu PC] ──► [VPS] ──► [Remoto]` o inversa), diagnóstico en español claro del estado real y acciones rápidas (`[h]`, `[D]`, `[g]`, `[e]`, `[c]`).
+- **Corrección de `Costo: $-0.0000` y barra superior inteligente (`sanitize_display_cost`, `draw_top_bar`):** elimina el negativo flotante (`-0.0`), oculta `Costo`/`TTL` cuando no hay instancias Vultr activas (mostrando `VPS: <host>:<puerto>`) y reemplaza *"Sin agente local"* en equipos controladores por **`Controlador · X/Y OK`**.
+- **Sin truncamientos ni abreviaturas opacas:** columna izquierda ampliada a `34` cols (en terminales `>= 115` cols), título de panel `Endpoints` limpio y items remotos compactos (`[OK] nombre · HTTP · uptime` / `[CAIDO] nombre · :puerto`), espaciado correcto tras `▶` en `panel_block`, perfiles etiquetados `(Local·Pers)`/`(Inv·Efím)` y tabla `Túneles SSH` con cabeceras en español (`PERFIL`, `MODO`, `LOCAL`, `REMOTO`, `SSH`, `PID`, `ESTADO`, `CHECK`, `HTTP`, `ACTIVO`).
+- **Sparkline coherente con fallos (`compute_latency_stats`, `draw_latency_sparkline`):** calcula `mín`/`prom`/`máx` y, si la última sonda HTTP falló, muestra `actual: SIN RESPUESTA · último OK: Xms` en amarillo en lugar de contradecir al indicador rojo de salud.
+- **Logs normalizados y sin prefijo duplicado (`format_log_line_for_tui`, `push_app_log_level`):** unifica marcas de tiempo a `[HH:MM:SS]` con nivel alineado (`INF`, `WRN`, `ERR`, `DBG`) y corrige la duplicación `INFO ERROR:` al registrar fallos internos de la TUI.
+- **Barra inferior de alto contraste (`draw_bottom_bar`):** fondo oscuro `Rgb(24, 28, 36)`, badge ` LOCAL ` (cian) o ` REMOTO ` (magenta) y atajos bicolores legibles.
+
+---
+
 ## [0.5.2] - 2026-12-17 — Estándares de instalación y hardening
 
 ### Añadido y mejorado

@@ -1,6 +1,6 @@
 # `tetherctl` (`tether-ctl`)
 
-> **Utilidad CLI/TUI multiplataforma en Rust (`v0.5.2`) para administrar túneles SSH locales (`-L`) e inversos (`-R`) en infraestructura autorizada — con consola visual interactiva completa, instalación estándar FHS/hardening (`setup --standard-paths --service-name`), modo `1 Interno -> N Externos` con aislamiento `--web-only`, fallback multi-puerto en `[agent]`, instaladores verificados, control remoto vía VPS y diagnóstico offline `diag`.**
+> **Utilidad CLI/TUI multiplataforma en Rust (`v0.5.3`) para administrar túneles SSH locales (`-L`) e inversos (`-R`) en infraestructura autorizada — con consola visual interactiva completa, tarjeta contextual de enlace/VPS, instalación estándar FHS/hardening (`setup --standard-paths --service-name`), modo `1 Interno -> N Externos` con aislamiento `--web-only`, fallback multi-puerto en `[agent]`, instaladores verificados, control remoto vía VPS y diagnóstico offline `diag`.**
 
 Funciona igual en **Linux (`x86_64`)** y **Windows (`x86_64`)** como **un único binario estático** sin Python, Node, Git Bash ni `ssh.exe` (lleva `russh` embebido).
 
@@ -106,28 +106,29 @@ Ejecuta `tetherctl` sin argumentos. Si todavía no existe `tether.toml`, abre au
 
 ```text
 ╭──────────────────────────────────────────────────────────────────╮╭────────────────────────────────────╮
-│ tetherctl v0.5.1 Perfil: lab-http | 2026-12-17 22:15:08 UTC      ││ ⠋ Conectando attach...             │
-│                  Costo: $0.0140 | TTL: 46h 00m | Salud: OK 200   ││ (o Toast / Canal ctrl: OK | 2s)    │
+│ tetherctl v0.5.3  Perfil: lab-http · 2026-12-18 14:20:08 UTC     ││ Controlador · 1/1 OK · 2s          │
+│                   · VPS: <VPS_IP>:8080 (pers.) · Salud:  OK 200  ││ (o ⠋ Conectando attach... / Toast) │
 ╰──────────────────────────────────────────────────────────────────╯╰────────────────────────────────────╯
-╭─ ▶ Perfiles ───────────────╮╭─ Instancia Cloud / Costo y TTL ──────────────────────────────────────────╮
-│ [RUN] lab-http (L/EFIM)    ││ ID: inst-99 | IP: <VPS_IP> | Región: mia | Plan: vc2-1c-1gb | Pto: 8080  │
-│ [RUN] lab-eth  (R/PERS)    ││ Estado: active | Uptime: 2h 00m | Tarifa: $0.0070/h | Modo: efímero      │
-│                            ││ AVISO: apagar NO detiene el cobro; solo destruir detiene el cobro.       │
-│                            ││ ██████████░░░░░░░░░░░░░░░░░░░░ Costo $0.0140 / max $2.00 | TTL 46h (4%)  │
-├────────────────────────────┤╰──────────────────────────────────────────────────────────────────────────╯
-├─ Endpoints (Local/Remotos) ┤╭─ Túneles SSH ────────────────────────────────────────────────────────────╮
-│ [CTRL-OK] Este equipo      ││ PROFILE   MODE  LOCAL_BIND      REMOTE_BIND    PORT PID   STATE   UPTIME │
-│ [OK] sede-remota (running  ││ lab-http  local 127.0.0.1:8080  127.0.0.1:9000 8080 18422 running 2h00m  │
-│   | PID 4120 | HTTP 200)   ││ lab-eth   rev   <TARGET_IP>:80  127.0.0.1:9000 8080 18510 running 18d4h  │
-│                            │╰──────────────────────────────────────────────────────────────────────────╯
-│                            │╭─ Latencia HTTP (últimos 60 checks, actual: 24 ms) ───────────────────────╮
-│                            ││ ▂▃▂▄▂▃▂▁▂▃▂▄▃▂▃▂▅▃▂▃▂▂▃▂▄▂▃▂▃▂▁▂▃▂▄▃▂▃▂▅▃▂▃▂▂▃▂▄▂▃▂▃▂▁▂▃▂▄▃▂▃▂▅▃▂▃   │
-╰────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────╯
-╭─ Logs [Nivel: TODOS] | Filtro: '' ─────────────────────────────────────────────────────────────────────╮
-│ 2026-12-16T22:15:02Z INFO  Health 'lab-http': HTTP 200 (24 ms)                                         │
+╭─ ▶ Perfiles ───────────────────╮╭─ Estado del Enlace y VPS ────────────────────────────────────────────╮
+│ [RUN] lab-http (Local·Pers)    ││ Ruta: [Tu PC 127.0.0.1:8080] ──► [VPS <VPS_IP>:8080] ──► [Remoto: OK]│
+│ [RUN] lab-eth  (Inv·Pers)      ││ Estado: Enlace operativo: destino web accesible (HTTP 200, 24 ms).   │
+│                                ││ Web: http://127.0.0.1:8080/login.php  ·  VPS manual (persistente)    │
+│                                ││ Acciones: [h] Probar web · [D] Doctor · [g] Diag · [e] Editar · [c]  │
+├────────────────────────────────┤╰──────────────────────────────────────────────────────────────────────╯
+├─ Endpoints ────────────────────┤╭─ Túneles SSH ────────────────────────────────────────────────────────╮
+│ [LOCAL] Este equipo            ││ PERFIL   MODO  LOCAL           REMOTO          SSH  PID   ESTADO     │
+│ [OK] sede-remota · 200 · 18h   ││ lab-http local 127.0.0.1:8080  127.0.0.1:9000  8080 18422 activo     │
+│                                ││ lab-eth  rev   <TARGET_IP>:80  127.0.0.1:9000  8080 18510 activo     │
+│                                │╰──────────────────────────────────────────────────────────────────────╯
+│                                │╭─ Latencia HTTP (60 checks · actual: 24ms · mín 18 · prom 26 · máx 83) ╮
+│                                ││ ▂▃▂▄▂▃▂▁▂▃▂▄▃▂▃▂▅▃▂▃▂▂▃▂▄▂▃▂▃▂▁▂▃▂▄▃▂▃▂▅▃▂▃▂▂▃▂▄▂▃▂▃▂▁▂▃▂▄▃▂▃▂▅▃▂▃ │
+╰────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────╯
+╭─ Registros [Nivel: TODOS] ─────────────────────────────────────────────────────────────────────────────╮
+│ [14:20:02] INF Health 'lab-http': HTTP 200 (24 ms)                                                     │
 ╰────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- [LOCAL] [:] Comandos | [Tab] Panel | [j/k] Nav [Enter] Detalle [a] Attach [n] Nuevo [e] Editar [I] Serv [?] Ayuda
+ LOCAL  [Tab] Panel · [:] Comandos · [j/k] Nav · [a] Attach · [h] Probar web · [D] Doctor · [?] Ayuda · [q] Salir
 ```
+*(Si el perfil usa Vultr Cloud gestionado, la tarjeta superior derecha cambia automáticamente a **Instancia Cloud / Costo y TTL** con barra `Gauge` amarilla al 75% y roja al 90%.)*
 
 Desde la TUI puedes: iniciar/parar túneles (`s`/`x`), lanzar `attach` (`a`), hacer `doctor` local o remoto (`D`), abrir el visor **`diag` de 4 pestañas** y exportar al USB (`g` → `e`), remediar configuraciones del endpoint remoto (`E`), previsualizar/instalar servicios del SO (`I`), generar reportes Markdown/JSON (`R` → `w`), o abrir cualquier comando con **`:`** / **`Ctrl+P`**.
 
@@ -166,9 +167,9 @@ tether-ctl/
 ├── tether.toml.example             # Plantilla comentada v0.5.2 ([cloud], [agent], [diag], [endpoints], [profiles])
 ├── AGENTS.md                       # Instrucciones y checklist obligatorio para agentes de IA
 ├── MEMORY.md                       # Memoria persistente de arquitectura, decisiones y pitfalls CI
-├── CHANGELOG.md                    # Historial de versiones (v0.1.0 – v0.5.2)
+├── CHANGELOG.md                    # Historial de versiones (v0.1.0 – v0.5.3)
 ├── LICENSE                         # Licencia MIT
-└── Cargo.toml                      # Crate binario tetherctl v0.5.2 (edición Rust 2024)
+└── Cargo.toml                      # Crate binario tetherctl v0.5.3 (edición Rust 2024)
 ```
 
 Distribuido bajo licencia **[MIT](LICENSE)**.

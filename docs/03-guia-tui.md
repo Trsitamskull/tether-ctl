@@ -6,49 +6,57 @@ Al ejecutar **`tetherctl`** sin argumentos (o **`tetherctl tui`**), entras en la
 
 ---
 
-## 1. Anatomía de la pantalla
+## 1. Anatomía de la pantalla (`v0.5.3`)
 
 ```text
 ╭──────────────────────────────────────────────────────────────────╮╭────────────────────────────────────╮
-│ tetherctl v0.4.0 Perfil: lab-http | 2026-12-16 22:15:08 UTC      ││ ⠋ Conectando attach...             │
-│                  Costo: $0.0140 | TTL: 46h 00m | Salud: OK 200   ││ (o Toast / Canal ctrl: OK | 2s)    │
+│ tetherctl v0.5.3  Perfil: lab-http · 2026-12-18 14:20:08 UTC     ││ Controlador · 1/1 OK · 2s          │
+│                   · VPS: <VPS_IP>:8080 (pers.) · Salud:  OK 200  ││ (o ⠋ Conectando attach... / Toast) │
 ╰──────────────────────────────────────────────────────────────────╯╰────────────────────────────────────╯
-╭─ ▶ Perfiles ───────────────╮╭─ Instancia Cloud / Costo y TTL ──────────────────────────────────────────╮
-│ [RUN] lab-http (L/EFIM)    ││ ID: inst-99 | IP: <VPS_IP> | Región: mia | Plan: vc2-1c-1gb | Pto: 8080  │
-│ [RUN] lab-eth  (R/PERS)    ││ Estado: active | Uptime: 2h 00m | Tarifa: $0.0070/h | Modo: efímero      │
-│                            ││ Tags: owner:sec-team,profile:lab-http,purpose:audit-tunnel               │
-│                            ││ AVISO: apagar NO detiene el cobro; solo destruir detiene el cobro.       │
-│                            ││ ██████████░░░░░░░░░░░░░░░░░░░░ Costo $0.0140 / max $2.00 | TTL 46h (4%)  │
-├────────────────────────────┤╰──────────────────────────────────────────────────────────────────────────╯
-├─ Endpoints (Local/Remotos) ┤╭─ Túneles SSH ────────────────────────────────────────────────────────────╮
-│ [CTRL-OK] Este equipo      ││ PROFILE   MODE  LOCAL_BIND      REMOTE_BIND    PORT PID   STATE   UPTIME │
-│ [OK] sede-remota (running  ││ lab-http  local 127.0.0.1:8080  127.0.0.1:9000 8080 18422 running 2h00m  │
-│   | PID 4120 | HTTP 200)   ││ lab-eth   rev   <TARGET_IP>:80  127.0.0.1:9000 8080 18510 running 18d4h  │
-│                            │╰──────────────────────────────────────────────────────────────────────────╯
-│ (si cae muestra [CAIDO]    │╭─ Latencia HTTP (últimos 60 checks, actual: 24 ms) ───────────────────────╮
-│  en rojo con puerto ctrl)  ││ ▂▃▂▄▂▃▂▁▂▃▂▄▃▂▃▂▅▃▂▃▂▂▃▂▄▂▃▂▃▂▁▂▃▂▄▃▂▃▂▅▃▂▃▂▂▃▂▄▂▃▂▃▂▁▂▃▂▄▃▂▃▂▅▃▂▃   │
-╰────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────╯
-╭─ Logs [Nivel: TODOS] | Filtro: '' ─────────────────────────────────────────────────────────────────────╮
-│ 2026-12-16T22:14:58Z INFO  Watchdog anti-zombi OK (puerto local 127.0.0.1:8080 alcanzable)             │
-│ 2026-12-16T22:15:02Z INFO  Health 'lab-http': HTTP 200 (24 ms)                                         │
+╭─ ▶ Perfiles ───────────────────╮╭─ Estado del Enlace y VPS ────────────────────────────────────────────╮
+│ [RUN] lab-http (Local·Pers)    ││ Ruta: [Tu PC 127.0.0.1:8080] ──► [VPS <VPS_IP>:8080] ──► [Remoto: OK]│
+│ [RUN] lab-eth  (Inv·Pers)      ││ Estado: Enlace operativo: destino web accesible (HTTP 200, 24 ms).   │
+│                                ││ Web: http://127.0.0.1:8080/login.php  ·  VPS manual (persistente)    │
+│                                ││ Acciones: [h] Probar web · [D] Doctor · [g] Diag · [e] Editar · [c]  │
+├────────────────────────────────┤╰──────────────────────────────────────────────────────────────────────╯
+├─ Endpoints ────────────────────┤╭─ Túneles SSH ────────────────────────────────────────────────────────╮
+│ [LOCAL] Este equipo            ││ PERFIL   MODO  LOCAL           REMOTO          SSH  PID   ESTADO     │
+│ [OK] sede-remota · 200 · 18h   ││ lab-http local 127.0.0.1:8080  127.0.0.1:9000  8080 18422 activo     │
+│                                ││ lab-eth  rev   <TARGET_IP>:80  127.0.0.1:9000  8080 18510 activo     │
+│                                │╰──────────────────────────────────────────────────────────────────────╯
+│ (si cae muestra [CAIDO] :9010) │╭─ Latencia HTTP (60 checks · actual: 24ms · mín 18 · prom 26 · máx 83) ╮
+│                                ││ ▂▃▂▄▂▃▂▁▂▃▂▄▃▂▃▂▅▃▂▃▂▂▃▂▄▂▃▂▃▂▁▂▃▂▄▃▂▃▂▅▃▂▃▂▂▃▂▄▂▃▂▃▂▁▂▃▂▄▃▂▃▂▅▃▂▃ │
+╰────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────╯
+╭─ Registros [Nivel: TODOS] ─────────────────────────────────────────────────────────────────────────────╮
+│ [14:20:02] INF Health 'lab-http': HTTP 200 (24 ms)                                                     │
 ╰────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- [LOCAL] [:] Comandos | [Tab] Panel | [j/k] Nav [Enter] Detalle [a] Attach [n] Nuevo [e] Editar [S] Sesión [?] Ayuda
+ LOCAL  [Tab] Panel · [:] Comandos · [j/k] Nav · [a] Attach · [h] Probar web · [D] Doctor · [?] Ayuda · [q] Salir
 ```
 
 ### Qué significa cada panel y cada indicador
 
-1. **Barra superior izquierda:** muestra versión, perfil elegido, hora UTC, costo acumulado, tiempo restante (TTL) y última salud (`OK 200` en verde, advertencias en amarillo, errores en rojo).
-2. **Barra superior derecha:** muestra **spinners animados** mientras ocurre una tarea larga (`attach`, crear VPS, `doctor`, RPC remoto) o notificaciones rápidas ("toast").
-3. **Panel izquierdo arriba (`Perfiles`):** lista tus perfiles.
-   - `(L/EFIM)` = modo `local` (`-L`), instancia efímera.
-   - `(R/PERS)` = modo `reverse` (`-R`), instancia persistente.
-   - `[RUN]` / `[REC]` / `[STP]` = corriendo / reconectando / detenido.
+1. **Barra superior izquierda:** muestra versión, perfil elegido, hora UTC y:
+   - Si usas **VPS manual**, muestra `VPS: <host>:<puerto> (pers./efím.)`.
+   - Si tienes instancias **Vultr Cloud gestionadas**, muestra `Costo: $... | TTL: ...`.
+   - A la derecha, el badge de salud (`OK 200` en verde, `WARN` en amarillo, `SIN RESPUESTA` en rojo, `SIN SONDA` en gris).
+2. **Barra superior derecha:** muestra **spinners animados** mientras ocurre una tarea larga (`attach`, crear VPS, `doctor`, RPC remoto), notificaciones rápidas ("toast"), o en reposo el estado de control:
+   - En un endpoint con agente: `Canal ctrl: OK` / `CAIDO`.
+   - En un controlador externo con `[endpoints.*]`: **`Controlador · X/Y OK`** (verde si todos responden, amarillo si parcial/sondeando, rojo si `0/Y`).
+3. **Panel izquierdo arriba (`Perfiles`):** lista tus perfiles con etiqueta clara de modo y vida:
+   - `(Local·Pers)` / `(Local·Efím)` = modo `local` (`-L`).
+   - `(Inv·Pers)` / `(Inv·Efím)` = modo `reverse` (`-R`).
+   - `[RUN]` / `[REC]` / `[OFF]` = activo / reconectando / detenido.
 4. **Panel izquierdo abajo (`Endpoints`):**
    - **`Este equipo`**: todas tus teclas (`s`, `x`, `h`, `D`, `g`, `I`) actúan en tu máquina local.
-   - **Cualquier endpoint remoto** (ej. `sede-remota`): al seleccionarlo, la barra inferior cambia a `[REMOTO]` y las teclas operan al equipo remoto a través del VPS.
-5. **Panel derecho arriba (`Cloud / Costo y TTL`):** muestra datos del VPS si usas Vultr API, con una barra visual que se vuelve **amarilla al 75%** y **roja al 90%** de TTL o costo máximo.
-6. **Panel derecho medio (`Túneles SSH` + `Latencia HTTP`):** tabla en vivo con el puerto fallback realmente conectado (`PORT`), PID, estado y gráfica **Sparkline** de los últimos 60 health checks.
-7. **Panel inferior (`Logs`):** logs sanitizados en vivo con scroll por teclado o rueda del ratón.
+   - **Cualquier endpoint remoto** (ej. `sede-remota`): muestra `[OK] nombre · HTTP · uptime` o `[CAIDO] nombre · :puerto`. Al seleccionarlo, el badge inferior cambia a **` REMOTO `** (magenta) y las teclas operan al equipo remoto a través del VPS.
+5. **Panel derecho arriba (tarjeta dual contextual):**
+   - **Con VPS manual:** título **`Estado del Enlace y VPS`** con mapa visual de ruta (`[Tu PC] ──► [VPS] ──► [Remoto]`), diagnóstico en español claro del problema o estado actual, URL objetivo y acciones sugeridas.
+   - **Con Vultr Cloud gestionado:** título **`Instancia Cloud / Costo y TTL`** con `instance_id`, IP, región, plan, tags, tarifa/hora, aviso de cobro y barra `Gauge` (amarilla al 75%, roja al 90%).
+6. **Panel derecho medio (`Túneles SSH` + `Latencia HTTP`):**
+   - Tabla con columnas en español (`PERFIL`, `MODO`, `LOCAL`, `REMOTO`, `SSH`, `PID`, `ESTADO`, `CHECK`, `HTTP`, `ACTIVO`).
+   - Gráfica **Sparkline** inteligente: si el último check falló, avisa **`actual: SIN RESPUESTA · último OK: Xms`** en amarillo en lugar de contradecir al badge rojo.
+7. **Panel inferior (`Registros`):** normaliza las marcas de hora a `[HH:MM:SS]`, alinea niveles (`INF`, `WRN`, `ERR`, `DBG`) con color diferenciando origen y permite scroll por teclado o rueda del ratón.
+8. **Barra inferior contextual:** fondo oscuro de alto contraste con badge ` LOCAL ` (cian) o ` REMOTO ` (magenta) y atajos en cian/gris según el panel enfocado.
 
 ---
 

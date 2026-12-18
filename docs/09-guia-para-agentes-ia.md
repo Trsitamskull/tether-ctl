@@ -1,4 +1,4 @@
-# Capítulo 9 — Manual Maestro para Agentes de IA y Automatización (`tetherctl v0.5.2`)
+# Capítulo 9 — Manual Maestro para Agentes de IA y Automatización (`tetherctl v0.5.3`)
 
 > **Propósito:** documento técnico autocontenido, determinista e inequívoco para que cualquier **agente de IA**, orquestador o ingeniero de operaciones pueda **instalar, preconfigurar, operar, diagnosticar, remediar, asistir en TUI, validar, auditar y desmontar** `tetherctl` en **Linux (`x86_64`)** y **Windows (`x86_64`)** — así como mantener su código fuente cumpliendo CI estricta — sin necesidad de inspeccionar `src/`.
 >
@@ -12,7 +12,7 @@
 2. [Instalación exhaustiva (`v0.5.2`) y estándares FHS/ProgramData (`setup --standard-paths`)](#2-instalación-exhaustiva-v052-y-estándares-fhsprogramdata-setup---standard-paths)
 3. [Esquema completo de `tether.toml` (`deny_unknown_fields`), variables `TETHER_*` y precedencia](#3-esquema-completo-de-tethertoml-deny_unknown_fields-variables-tether_-y-precedencia)
 4. [Catálogo completo de comandos CLI y contratos exactos `--json`](#4-catálogo-completo-de-comandos-cli-y-contratos-exactos---json)
-5. [Referencia completa de la TUI (`v0.5.2`) — Paneles, 27 comandos de Paleta y Modales](#5-referencia-completa-de-la-tui-v052--paneles-27-comandos-de-paleta-y-modales)
+5. [Referencia completa de la TUI (`v0.5.3`) — Paneles, 27 comandos de Paleta y Modales](#5-referencia-completa-de-la-tui-v053--paneles-27-comandos-de-paleta-y-modales)
 6. [Protocolo JSON-RPC 2.0 completo (22 métodos) y contratos en disco (`0600`)](#6-protocolo-json-rpc-20-completo-22-métodos-y-contratos-en-disco-0600)
 7. [Playbooks completos de laboratorio, despliegue a ciegas, `1 Interno -> N Externos` y troubleshooting](#7-playbooks-completos-de-laboratorio-despliegue-a-ciegas-1-interno---n-externos-y-troubleshooting)
 8. [Arquitectura de módulos (`src/` y `scripts/`), invariantes de seguridad y guía para agentes desarrolladores](#8-arquitectura-de-módulos-src-y-scripts-invariantes-de-seguridad-y-guía-para-agentes-desarrolladores)
@@ -438,18 +438,20 @@ Si omites `-e/--endpoint` en `remote`, resuelve `profile.remote_agent` (o el ún
 
 ---
 
-## 5. Referencia completa de la TUI (`v0.5.2`) — Paneles, 27 comandos de Paleta y Modales
+## 5. Referencia completa de la TUI (`v0.5.3`) — Paneles, 27 comandos de Paleta y Modales
 
 Especificación exacta de [`src/tui.rs`](../src/tui.rs) cuando un agente guía a un humano en terminal:
 
 ### 5.1 Disposición de pantalla (5 paneles + 2 barras)
-1. **Barra superior:** nombre/versión, perfil activo, reloj UTC, costo acumulado, TTL restante, estado HTTP (`OK`/`WARN`/`FAIL`), spinner (`throbber-widgets-tui`) + toast temporal.
-2. **Panel `Perfiles` (izq arriba):** `[RUN]`/`[REC]`/`[STP]`, modo `(L/EFIM)` vs `(R/PERS)`.
-3. **Panel `Endpoints (Local/Remotos)` (izq abajo):** `Este equipo` + cada entrada `[endpoints.*]` con `[OK]`/`[CAIDO]`, PID y HTTP remoto. Seleccionar un remoto cambia la barra a **`[REMOTO]`** y dirige las acciones por JSON-RPC.
-4. **Panel `Instancia Cloud / Costo y TTL` (der arriba):** `instance_id`, IP, región, plan, tags, tarifa/hora, advertencia de cobro y `Gauge` (amarillo 75%, rojo 90%).
-5. **Panel `Túneles SSH` + `Latencia HTTP` (der medio):** tabla con `active_tunnel_port` + `Sparkline` (60 checks).
-6. **Panel `Logs` (abajo):** stream sanitizado con filtro (`TODOS`/`INFO`/`WARN`/`ERROR`), búsqueda y scroll teclado/ratón.
-7. **Barra inferior contextual:** atajos según foco y modo (`[LOCAL]` vs `[REMOTO]`).
+1. **Barra superior:** nombre/versión, perfil activo, reloj UTC, si hay cloud activo muestra `Costo` (`sanitize_display_cost`, sin `-0.0000`) y `TTL`, sino muestra `VPS: <host>:<port> (pers./efím.)`, badge de salud (`OK`/`WARN`/`SIN RESPUESTA`/`SIN SONDA`), y a la derecha spinner / toast o estado del controlador (`Controlador · X/Y OK` cuando hay `[endpoints.*]`, o `Canal ctrl: OK/CAIDO` si hay `[agent]`).
+2. **Panel `Perfiles` (izq arriba, ancho responsivo `34` cols si `width >= 115`, sino `29`):** `[RUN]`/`[REC]`/`[OFF]`, `(Local·Pers)` / `(Local·Efím)` / `(Inv·Pers)` / `(Inv·Efím)`.
+3. **Panel `Endpoints` (izq abajo):** `[LOCAL]`/`[CTRL-OK]`/`[CTRL-ERR] Este equipo` + cada entrada `[endpoints.*]` con `[OK] nombre · HTTP · uptime` o `[CAIDO] nombre · :puerto`. Seleccionar un remoto cambia el badge inferior a **` REMOTO `** y dirige las acciones por JSON-RPC.
+4. **Panel contextual superior derecho:**
+   - **VPS manual (`cloud.is_none()`):** título **`Estado del Enlace y VPS`**, ruta visual coloreada (`[Tu PC] ──► [VPS] ──► [Remoto]`), diagnóstico en español claro (`build_link_diagnosis`), URL objetivo y acciones rápidas (`[h]`, `[D]`, `[g]`, `[e]`, `[c]`).
+   - **Vultr Cloud activo (`cloud.is_some()`):** título **`Instancia Cloud / Costo y TTL`**, `instance_id`, IP, región, plan, tags, tarifa/hora, advertencia de cobro y `Gauge` (amarillo 75%, rojo 90%).
+5. **Panel `Túneles SSH` + `Latencia HTTP` (der medio):** tabla con columnas en español (`PERFIL`, `MODO`, `LOCAL`, `REMOTO`, `SSH`, `PID`, `ESTADO`, `CHECK`, `HTTP`, `ACTIVO`), estado legible (`activo`/`reconect.`/`detenido`), y `Sparkline` con `mín`/`prom`/`máx` (cambia a `actual: SIN RESPUESTA · último OK: Xms` en amarillo si el último check falló).
+6. **Panel `Registros` (abajo):** stream sanitizado normalizado a `[HH:MM:SS]` + nivel alineado (`INF`/`WRN`/`ERR`/`DBG`) con filtro (`TODOS`/`INFO`/`WARN`/`ERROR`), búsqueda y scroll teclado/ratón.
+7. **Barra inferior contextual:** fondo oscuro de alto contraste con badge ` LOCAL ` (cian) o ` REMOTO ` (magenta) y atajos bicolores según foco.
 
 ### 5.2 Atajos globales y por panel
 - **Navegación:** `Tab`/`Shift+Tab`, `↑`/`↓` o `j`/`k` o rueda ratón, `Enter` (detalle), `:` o `Ctrl+P` (Paleta), `?` (Ayuda), `q` (salir).

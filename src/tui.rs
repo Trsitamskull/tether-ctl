@@ -561,9 +561,13 @@ impl AppState {
     }
 
     fn push_app_log(&mut self, msg: impl Into<String>) {
+        self.push_app_log_level("INFO", msg);
+    }
+
+    fn push_app_log_level(&mut self, level: &str, msg: impl Into<String>) {
         let ts = Utc::now().format("%H:%M:%S");
         let clean = sanitize_text(&msg.into());
-        self.app_logs.push(format!("[{ts}] INFO  {clean}"));
+        self.app_logs.push(format!("[{ts}] {level:<5} {clean}"));
         if self.app_logs.len() > 200 {
             let drain = self.app_logs.len() - 200;
             self.app_logs.drain(0..drain);
@@ -602,10 +606,12 @@ impl AppState {
 
     fn total_estimated_cost_usd(&self) -> f64 {
         let now = Utc::now();
-        self.profiles
+        let sum: f64 = self
+            .profiles
             .iter()
             .filter_map(|p| p.cloud.as_ref().map(|c| c.estimated_cost_usd(now)))
-            .sum()
+            .sum();
+        sanitize_display_cost(sum)
     }
 }
 
@@ -738,7 +744,7 @@ pub async fn run_tui(
                     if let Some(err) = err_msg {
                         let clean = sanitize_text(&err);
                         app.set_toast(clean.clone(), Color::Red);
-                        app.push_app_log(format!("ERROR: {clean}"));
+                        app.push_app_log_level("ERROR", clean.clone());
                         app.modal = Some(ModalKind::Error {
                             title: "Error en operación".to_string(),
                             body: clean,
@@ -3934,6 +3940,172 @@ fn spawn_remote_logs_viewer(app: &mut AppState, endpoint_name: String) {
     });
 }
 
+/// Normalize floating-point cost for UI display (avoids `-0.0000` on empty sums or NaN).
+fn sanitize_display_cost(cost: f64) -> f64 {
+    if !cost.is_finite() || cost <= 0.0 {
+        0.0
+    } else {
+        cost
+    }
+}
+
+/// Compute `(last, min, avg, max)` in milliseconds from non-empty latency samples.
+fn compute_latency_stats(samples: &[u64]) -> Option<(u64, u64, u64, u64)> {
+    let last = *samples.last()?;
+    let mut min_v = last;
+    let mut max_v = last;
+    let mut sum: u128 = 0;
+    for &v in samples {
+        min_v = min_v.min(v);
+        max_v = max_v.max(v);
+        sum += u128::from(v);
+    }
+    let avg = (sum / samples.len() as u128) as u64;
+    Some((last, min_v, avg, max_v))
+}
+
+fn strip_level_prefix(s: &str) -> Option<(&'static str, &str)> {
+    let trimmed = s.trim_start();
+    for (kw, canonical) in [
+        ("ERROR", "ERROR"),
+        ("WARN", "WARN"),
+        ("INFO", "INFO"),
+        ("DEBUG", "DEBUG"),
+        ("TRACE", "TRACE"),
+    ] {
+        let len = kw.len();
+        if trimmed.len() >= len && trimmed[..len].eq_ignore_ascii_case(kw) {
+            let after = &trimmed[len..];
+            if after.is_empty()
+                || after.starts_with(char::is_whitespace)
+                || after.starts_with(':')
+            {
+                let body = after.trim_start_matches(':').trim_start();
+                return Some((canonical, body));
+            }
+        }
+    }
+    None
+}
+
+/// Normalize raw file or in-memory log lines into `(HH:MM:SS, level, clean_message)`.
+fn format_log_line_for_tui(raw: &str) -> (Option<String>, &'static str, String) {
+    let clean = sanitize_text(raw);
+    let trimmed = clean.trim();
+    let mut ts: Option<String> = None;
+    let mut rest = trimmed;
+
+    if rest.starts_with('[')
+        && rest.len() >= 10
+        && rest.as_bytes().get(9) == Some(&b']')
+        && rest.as_bytes().get(3) == Some(&b':')
+        && rest.as_bytes().get(6) == Some(&b':')
+    {
+        ts = Some(rest[1..9].to_string());
+        rest = rest[10..].trim_start();
+    } else if let Some(split_idx) = rest.find(char::is_whitespace) {
+        let token = &rest[..split_idx];
+        let b = token.as_bytes();
+        if b.len() >= 19
+            && b.get(4) == Some(&b'-')
+            && b.get(7) == Some(&b'-')
+            && b.get(10) == Some(&b'T')
+            && b.get(13) == Some(&b':')
+            && b.get(16) == Some(&b':')
+        {
+            ts = Some(token[11..19].to_string());
+            rest = rest[split_idx..].trim_start();
+        }
+    }
+
+    let mut level = "INFO";
+    if let Some((lvl, body)) = strip_level_prefix(rest) {
+        level = lvl;
+        rest = body;
+    }
+    if level == "INFO"
+        && let Some((inner_lvl, body)) = strip_level_prefix(rest)
+        && matches!(inner_lvl, "ERROR" | "WARN")
+    {
+        level = inner_lvl;
+        rest = body;
+    }
+
+    (ts, level, rest.trim().to_string())
+}
+
+/// Build a beginner-friendly Spanish status sentence for manual-VPS profiles.
+fn build_link_diagnosis(
+    profile: &ProfileView,
+    remote_status: Option<&RemoteEndpointStatus>,
+) -> (String, Color) {
+    let st = &profile.runtime;
+    let port = st.active_tunnel_port.unwrap_or(st.ssh_port);
+    match st.state {
+        TunnelState::Stopped => {
+            let hint = if profile.config.mode == TunnelMode::Local {
+                "Pulsa 'a' (attach) o 's' (start) para conectarlo."
+            } else {
+                "Pulsa 's' (start) para iniciar el túnel inverso."
+            };
+            (format!("Túnel detenido. {hint}"), Color::DarkGray)
+        }
+        TunnelState::Reconnecting => (
+            format!(
+                "Reconectando automáticamente hacia {}:{} (intentos: {}).",
+                st.ssh_host, port, st.restart_count
+            ),
+            Color::Yellow,
+        ),
+        TunnelState::Running => {
+            if let Some(h) = &st.last_health {
+                if h.reachable && h.http_status.is_some_and(|c| (200..400).contains(&c)) {
+                    let code = h.http_status.unwrap_or(200);
+                    return (
+                        format!(
+                            "Enlace operativo: destino web accesible (HTTP {code}, {} ms).",
+                            h.latency_ms
+                        ),
+                        Color::Green,
+                    );
+                }
+                if profile.config.mode == TunnelMode::Local {
+                    if let Some(ep) = profile.config.remote_agent.as_deref()
+                        && remote_status.is_some_and(|r| !r.connected)
+                    {
+                        return (
+                            format!(
+                                "Salto local al VPS activo, pero el equipo remoto '{ep}' está desconectado (sin exponer {}).",
+                                profile.config.remote_bind
+                            ),
+                            Color::Yellow,
+                        );
+                    }
+                    return (
+                        format!(
+                            "Salto local al VPS activo, pero {} aún no responde (revisa que el equipo remoto empuje el túnel).",
+                            profile.config.remote_bind
+                        ),
+                        Color::Yellow,
+                    );
+                }
+                return (
+                    format!(
+                        "Túnel inverso conectado al VPS, pero la sonda HTTP interna falló (verifica {}).",
+                        profile.config.local_bind
+                    ),
+                    Color::Yellow,
+                );
+            }
+            (
+                "Túnel activo; esperando primera sonda HTTP (pulsa 'h' para probar ahora)."
+                    .to_string(),
+                Color::Cyan,
+            )
+        }
+    }
+}
+
 fn draw_ui(frame: &mut ratatui::Frame, app: &mut AppState) {
     let root = Layout::default()
         .direction(Direction::Vertical)
@@ -3947,9 +4119,10 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut AppState) {
 
     draw_top_bar(frame, app, root[0]);
 
+    let left_width = if root[1].width >= 115 { 34 } else { 29 };
     let main_cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(30), Constraint::Min(45)])
+        .constraints([Constraint::Length(left_width), Constraint::Min(45)])
         .split(root[1]);
 
     let left_rows = Layout::default()
@@ -3983,15 +4156,16 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut AppState) {
 
 fn panel_block(title: impl Into<String>, focused: bool) -> Block<'static> {
     let raw = title.into();
+    let trimmed = raw.trim();
     let title_span = if focused {
         Span::styled(
-            format!(" ▶{}", raw.trim_start()),
+            format!(" ▶ {trimmed} "),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         )
     } else {
-        Span::styled(raw, Style::default().fg(Color::Gray))
+        Span::styled(format!(" {trimmed} "), Style::default().fg(Color::Gray))
     };
     Block::default()
         .borders(Borders::ALL)
@@ -4011,28 +4185,47 @@ fn panel_border_style(focused: bool) -> Style {
 fn draw_top_bar(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
     let now = Utc::now();
     let utc_str = now.format("%Y-%m-%d %H:%M:%S UTC").to_string();
-    let total_cost = app.total_estimated_cost_usd();
+    let total_cost = sanitize_display_cost(app.total_estimated_cost_usd());
+    let has_cloud = app.profiles.iter().any(|p| p.cloud.is_some());
 
-    let (active_name, ttl_str, health_label, health_color) = match app.selected_profile() {
+    let (active_name, middle_summary, health_label, health_color) = match app.selected_profile() {
         Some(p) => {
-            let ttl = p
-                .cloud
-                .as_ref()
-                .map(|c| c.format_ttl_remaining(now))
-                .unwrap_or_else(|| p.config.lifecycle_mode_label().to_string());
+            let middle = if has_cloud {
+                let ttl = p
+                    .cloud
+                    .as_ref()
+                    .map(|c| c.format_ttl_remaining(now))
+                    .unwrap_or_else(|| p.config.lifecycle_mode_label().to_string());
+                format!("Costo: ${total_cost:.4} | TTL: {ttl}")
+            } else {
+                let life = if p.config.is_ephemeral() {
+                    "efím."
+                } else {
+                    "pers."
+                };
+                let port = p.runtime.active_tunnel_port.unwrap_or(p.config.ssh_port);
+                format!("VPS: {}:{} ({life})", p.config.ssh_host, port)
+            };
             let (hl, hc) = match &p.runtime.last_health {
-                Some(h) if h.reachable && h.http_status.is_some_and(|c| (200..400).contains(&c)) => {
+                Some(h)
+                    if h.reachable && h.http_status.is_some_and(|c| (200..400).contains(&c)) =>
+                {
                     (format!("OK {}", h.http_status.unwrap_or(200)), Color::Green)
                 }
                 Some(h) if h.reachable => {
                     (format!("WARN {}", h.http_status.unwrap_or(0)), Color::Yellow)
                 }
-                Some(_) => ("ERR".to_string(), Color::Red),
+                Some(_) => ("SIN RESPUESTA".to_string(), Color::Red),
                 None => ("SIN SONDA".to_string(), Color::DarkGray),
             };
-            (p.name.as_str(), ttl, hl, hc)
+            (p.name.as_str(), middle, hl, hc)
         }
-        None => ("-", "-".to_string(), "-".to_string(), Color::DarkGray),
+        None => (
+            "-",
+            "Sin perfiles".to_string(),
+            "-".to_string(),
+            Color::DarkGray,
+        ),
     };
 
     let cols = Layout::default()
@@ -4048,9 +4241,16 @@ fn draw_top_bar(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
                 .bg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(format!(
-            "  Perfil: {active_name} | {utc_str} | Costo: ${total_cost:.4} | TTL: {ttl_str} | Salud: "
-        )),
+        Span::styled("  Perfil: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            active_name,
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!(" · {utc_str} · "), Style::default().fg(Color::Gray)),
+        Span::styled(middle_summary, Style::default().fg(Color::Gray)),
+        Span::styled(" · Salud: ", Style::default().fg(Color::DarkGray)),
         Span::styled(
             format!(" {health_label} "),
             Style::default()
@@ -4098,18 +4298,38 @@ fn draw_top_bar(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
             inner,
         );
     } else {
-        let ctrl_txt = match &app.agent_state {
-            Some(a) if a.connected => "Canal ctrl: OK",
-            Some(_) => "Canal ctrl: CAIDO",
-            None => "Sin agente local",
-        };
-        let ctrl_color = match &app.agent_state {
-            Some(a) if a.connected => Color::Green,
-            Some(_) => Color::Red,
-            None => Color::DarkGray,
+        let eps = list_configured_endpoints(&app.cfg);
+        let (ctrl_txt, ctrl_color) = match &app.agent_state {
+            Some(a) if a.connected => ("Canal ctrl: OK".to_string(), Color::Green),
+            Some(_) => ("Canal ctrl: CAIDO".to_string(), Color::Red),
+            None if !eps.is_empty() => {
+                let total = eps.len();
+                let known = eps
+                    .iter()
+                    .filter(|e| app.remote_statuses.contains_key(&e.name))
+                    .count();
+                let ok = eps
+                    .iter()
+                    .filter(|e| {
+                        app.remote_statuses
+                            .get(&e.name)
+                            .is_some_and(|st| st.connected)
+                    })
+                    .count();
+                if known == 0 {
+                    ("Controlador · sondeando...".to_string(), Color::Yellow)
+                } else if ok == total {
+                    (format!("Controlador · {ok}/{total} OK"), Color::Green)
+                } else if ok > 0 {
+                    (format!("Controlador · {ok}/{total} OK"), Color::Yellow)
+                } else {
+                    (format!("Controlador · 0/{total} OK"), Color::Red)
+                }
+            }
+            None => ("Modo local".to_string(), Color::DarkGray),
         };
         frame.render_widget(
-            Paragraph::new(format!("{ctrl_txt} | {}s", app.refresh_secs))
+            Paragraph::new(format!(" {ctrl_txt} · {}s", app.refresh_secs))
                 .style(Style::default().fg(ctrl_color)),
             inner,
         );
@@ -4127,22 +4347,22 @@ fn draw_profiles_panel(frame: &mut ratatui::Frame, app: &mut AppState, area: Rec
                 TunnelState::Stopped => ("OFF", Color::DarkGray),
             };
             let mode_short = match p.config.mode {
-                crate::config::TunnelMode::Local => "L",
-                crate::config::TunnelMode::Reverse => "R",
+                TunnelMode::Local => "Local",
+                TunnelMode::Reverse => "Inv",
             };
             let life_short = if p.config.is_ephemeral() {
-                "EFIM"
+                "Efím"
             } else {
-                "PERS"
+                "Pers"
             };
             ListItem::new(Line::from(vec![
                 Span::styled(
                     format!("[{tag}] "),
                     Style::default().fg(color).add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(format!("{} ", p.name)),
+                Span::styled(format!("{} ", p.name), Style::default().fg(Color::White)),
                 Span::styled(
-                    format!("({mode_short}/{life_short})"),
+                    format!("({mode_short}·{life_short})"),
                     Style::default().fg(Color::DarkGray),
                 ),
             ]))
@@ -4153,7 +4373,7 @@ fn draw_profiles_panel(frame: &mut ratatui::Frame, app: &mut AppState, area: Rec
         .block(panel_block(" Perfiles ", app.focus == FocusPanel::Profiles))
         .highlight_style(
             Style::default()
-                .bg(Color::DarkGray)
+                .bg(Color::Rgb(36, 44, 58))
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
         );
@@ -4165,7 +4385,7 @@ fn draw_endpoints_panel(frame: &mut ratatui::Frame, app: &mut AppState, area: Re
     let mut items = Vec::new();
     let local_tag = match &app.agent_state {
         Some(a) if a.connected => ("[CTRL-OK]", Color::Green),
-        Some(_) => ("[CTRL-DOWN]", Color::Red),
+        Some(_) => ("[CTRL-ERR]", Color::Red),
         None => ("[LOCAL]", Color::Cyan),
     };
     items.push(ListItem::new(Line::from(vec![
@@ -4173,50 +4393,47 @@ fn draw_endpoints_panel(frame: &mut ratatui::Frame, app: &mut AppState, area: Re
             format!("{} ", local_tag.0),
             Style::default().fg(local_tag.1).add_modifier(Modifier::BOLD),
         ),
-        Span::raw("Este equipo"),
+        Span::styled("Este equipo", Style::default().fg(Color::White)),
     ])));
 
     for ep in list_configured_endpoints(&app.cfg) {
         let line = match app.remote_statuses.get(&ep.name) {
-            Some(st) if st.connected => {
-                let pid_txt = st
-                    .pid
-                    .map(|p| p.to_string())
-                    .unwrap_or_else(|| "-".to_string());
-                Line::from(vec![
-                    Span::styled(
-                        "[OK] ",
-                        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw(format!(
-                        "{} ({} | PID {} | HTTP {} | {})",
-                        ep.name, st.state_label, pid_txt, st.http_status, st.uptime
-                    )),
-                ])
-            }
+            Some(st) if st.connected => Line::from(vec![
+                Span::styled(
+                    "[OK] ",
+                    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(ep.name.clone(), Style::default().fg(Color::White)),
+                Span::styled(
+                    format!(" · {} · {}", st.http_status, st.uptime),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]),
             Some(_) => Line::from(vec![
                 Span::styled(
                     "[CAIDO] ",
                     Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(format!("{} (sin canal :{})", ep.name, ep.control_port)),
+                Span::styled(ep.name.clone(), Style::default().fg(Color::White)),
+                Span::styled(
+                    format!(" · :{}", ep.control_port),
+                    Style::default().fg(Color::DarkGray),
+                ),
             ]),
             None => Line::from(vec![
                 Span::styled("[...] ", Style::default().fg(Color::Yellow)),
-                Span::raw(format!("{} (consultando)", ep.name)),
+                Span::styled(ep.name.clone(), Style::default().fg(Color::White)),
+                Span::styled(" · consultando", Style::default().fg(Color::DarkGray)),
             ]),
         };
         items.push(ListItem::new(line));
     }
 
     let list = List::new(items)
-        .block(panel_block(
-            " Endpoints (Local / Remotos) ",
-            app.focus == FocusPanel::Endpoints,
-        ))
+        .block(panel_block(" Endpoints ", app.focus == FocusPanel::Endpoints))
         .highlight_style(
             Style::default()
-                .bg(Color::DarkGray)
+                .bg(Color::Rgb(36, 44, 58))
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
         );
@@ -4225,23 +4442,27 @@ fn draw_endpoints_panel(frame: &mut ratatui::Frame, app: &mut AppState, area: Re
 }
 
 fn draw_cloud_panel(frame: &mut ratatui::Frame, app: &AppState, area: Rect) {
-    let block = panel_block(
-        " Instancia Cloud / Costo y TTL ",
-        app.focus == FocusPanel::Cloud,
-    );
+    let now = Utc::now();
+    let selected = app.selected_profile();
+    let is_cloud = selected.is_some_and(|p| p.cloud.is_some());
+    let title = if is_cloud {
+        " Instancia Cloud / Costo y TTL "
+    } else {
+        " Estado del Enlace y VPS "
+    };
+    let block = panel_block(title, app.focus == FocusPanel::Cloud);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let split = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(4), Constraint::Length(1)])
-        .split(inner);
+    match selected {
+        Some(p) => {
+            if let Some(c) = &p.cloud {
+                let split = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Min(4), Constraint::Length(1)])
+                    .split(inner);
 
-    let now = Utc::now();
-    let (lines, ratio, gauge_label, gauge_color) = match app.selected_profile() {
-        Some(p) => match &p.cloud {
-            Some(c) => {
-                let cost = c.estimated_cost_usd(now);
+                let cost = sanitize_display_cost(c.estimated_cost_usd(now));
                 let ttl_pct = if c.ttl_hours > 0 {
                     let total = (c.ttl_hours as f64) * 3600.0;
                     let used = c.uptime_secs(now) as f64;
@@ -4286,63 +4507,156 @@ fn draw_cloud_panel(frame: &mut ratatui::Frame, app: &AppState, area: Rect) {
                         c.status,
                         format_duration(c.uptime_secs(now)),
                         c.hourly_rate_usd,
-                        if c.is_persistent() { "persistente" } else { "efímero" }
+                        if c.is_persistent() {
+                            "persistente"
+                        } else {
+                            "efímero"
+                        }
                     )),
                     Line::from(Span::styled(
                         BILLING_WARNING,
                         Style::default().fg(Color::Yellow),
                     )),
                 ];
-                (txt, pct, g_label, color)
-            }
-            None => (
-                vec![
-                    Line::from(format!(
-                        "Perfil '{}' sin instancia cloud activa (modo: {}, host: {}).",
-                        p.name,
-                        p.config.lifecycle_mode_label(),
-                        p.config.ssh_host
-                    )),
-                    Line::from("Presiona 'c' para crear en Vultr o 'e' para editar perfil."),
-                    Line::from(Span::styled(
-                        BILLING_WARNING,
-                        Style::default().fg(Color::DarkGray),
-                    )),
-                ],
-                0.0,
-                "Sin consumo cloud activo".to_string(),
-                Color::DarkGray,
-            ),
-        },
-        None => (
-            vec![Line::from("No hay perfiles cargados.")],
-            0.0,
-            "-".to_string(),
-            Color::DarkGray,
-        ),
-    };
+                frame.render_widget(Paragraph::new(txt).wrap(Wrap { trim: true }), split[0]);
+                let gauge = Gauge::default()
+                    .ratio(pct)
+                    .label(g_label)
+                    .gauge_style(Style::default().fg(color).bg(Color::Black));
+                frame.render_widget(gauge, split[1]);
+            } else {
+                let remote_st = p
+                    .config
+                    .remote_agent
+                    .as_deref()
+                    .and_then(|name| app.remote_statuses.get(name));
+                let port = p.runtime.active_tunnel_port.unwrap_or(p.config.ssh_port);
+                let vps_color = match p.runtime.state {
+                    TunnelState::Running => Color::Green,
+                    TunnelState::Reconnecting => Color::Yellow,
+                    TunnelState::Stopped => Color::DarkGray,
+                };
 
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), split[0]);
-    let gauge = Gauge::default()
-        .ratio(ratio)
-        .label(gauge_label)
-        .gauge_style(Style::default().fg(gauge_color).bg(Color::Black));
-    frame.render_widget(gauge, split[1]);
+                let route_line = match p.config.mode {
+                    TunnelMode::Local => {
+                        let (tail_label, tail_color) = match p.config.remote_agent.as_deref() {
+                            Some(ep) => match remote_st {
+                                Some(st) if st.connected => {
+                                    (format!("[Remoto: {ep} OK]"), Color::Green)
+                                }
+                                Some(_) => (format!("[Remoto: {ep} CAIDO]"), Color::Red),
+                                None => (format!("[Remoto: {ep} ...]"), Color::Yellow),
+                            },
+                            None => (format!("[VPS {}]", p.config.remote_bind), vps_color),
+                        };
+                        Line::from(vec![
+                            Span::styled("Ruta: ", Style::default().fg(Color::DarkGray)),
+                            Span::styled(
+                                format!("[Tu PC {}]", p.config.local_bind),
+                                Style::default()
+                                    .fg(Color::Cyan)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(" ──► ", Style::default().fg(Color::DarkGray)),
+                            Span::styled(
+                                format!("[VPS {}:{}]", p.config.ssh_host, port),
+                                Style::default().fg(vps_color).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(" ──► ", Style::default().fg(Color::DarkGray)),
+                            Span::styled(
+                                tail_label,
+                                Style::default().fg(tail_color).add_modifier(Modifier::BOLD),
+                            ),
+                        ])
+                    }
+                    TunnelMode::Reverse => Line::from(vec![
+                        Span::styled("Ruta: ", Style::default().fg(Color::DarkGray)),
+                        Span::styled(
+                            format!("[Destino {}]", p.config.local_bind),
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(" ──► ", Style::default().fg(Color::DarkGray)),
+                        Span::styled(
+                            "[Este equipo]",
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(" ──► ", Style::default().fg(Color::DarkGray)),
+                        Span::styled(
+                            format!(
+                                "[VPS {}:{} ({})]",
+                                p.config.ssh_host, port, p.config.remote_bind
+                            ),
+                            Style::default().fg(vps_color).add_modifier(Modifier::BOLD),
+                        ),
+                    ]),
+                };
+
+                let (diag_msg, diag_color) = build_link_diagnosis(p, remote_st);
+                let diag_line = Line::from(vec![
+                    Span::styled("Estado: ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(diag_msg, Style::default().fg(diag_color)),
+                ]);
+
+                let remote_detail = match remote_st {
+                    Some(st) if st.connected => {
+                        let pid_txt = st
+                            .pid
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "-".to_string());
+                        format!(" · Remoto: {} (PID {pid_txt})", st.state_label)
+                    }
+                    _ => String::new(),
+                };
+                let meta_line = Line::from(vec![
+                    Span::styled("Web: ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(p.config.effective_health_url(), Style::default().fg(Color::Gray)),
+                    Span::styled(
+                        format!(
+                            "  ·  VPS manual ({}){remote_detail}",
+                            p.config.lifecycle_mode_label()
+                        ),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]);
+
+                let hint_line = Line::from(vec![
+                    Span::styled("Acciones: ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("[h]", Style::default().fg(Color::Cyan)),
+                    Span::styled(" Probar web · ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("[D]", Style::default().fg(Color::Cyan)),
+                    Span::styled(" Doctor · ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("[g]", Style::default().fg(Color::Cyan)),
+                    Span::styled(" Diagnóstico · ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("[e]", Style::default().fg(Color::Cyan)),
+                    Span::styled(" Editar · ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("[c]", Style::default().fg(Color::Cyan)),
+                    Span::styled(" Crear VPS Vultr", Style::default().fg(Color::DarkGray)),
+                ]);
+
+                frame.render_widget(
+                    Paragraph::new(vec![route_line, diag_line, meta_line, hint_line])
+                        .wrap(Wrap { trim: true }),
+                    inner,
+                );
+            }
+        }
+        None => {
+            frame.render_widget(
+                Paragraph::new("No hay perfiles cargados. Pulsa 'n' para crear uno."),
+                inner,
+            );
+        }
+    }
 }
 
 fn draw_tunnels_panel(frame: &mut ratatui::Frame, app: &AppState, area: Rect) {
     let now = Utc::now();
     let header = Row::new([
-        "PROFILE",
-        "MODE",
-        "LOCAL_BIND",
-        "REMOTE_BIND",
-        "PORT",
-        "PID",
-        "STATE",
-        "LAST_HEALTH",
-        "HTTP_STATUS",
-        "UPTIME",
+        "PERFIL", "MODO", "LOCAL", "REMOTO", "SSH", "PID", "ESTADO", "CHECK", "HTTP", "ACTIVO",
     ])
     .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
 
@@ -4361,20 +4675,26 @@ fn draw_tunnels_panel(frame: &mut ratatui::Frame, app: &AppState, area: Rect) {
             .uptime_secs(now)
             .map(format_duration)
             .unwrap_or_else(|| "-".to_string());
-        let state_style = match st.state {
-            TunnelState::Running => Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
-            TunnelState::Reconnecting => {
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
-            }
-            TunnelState::Stopped => Style::default().fg(Color::Red),
+        let (state_txt, state_style) = match st.state {
+            TunnelState::Running => (
+                "activo",
+                Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+            ),
+            TunnelState::Reconnecting => (
+                "reconect.",
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            ),
+            TunnelState::Stopped => ("detenido", Style::default().fg(Color::Red)),
         };
         let (lh, hs, hstyle) = match &st.last_health {
             Some(h) => {
                 let ts = h.checked_at.format("%H:%M:%S").to_string();
                 match h.http_status {
-                    Some(c) if (200..400).contains(&c) => {
-                        (ts, format!("{c} ({}ms)", h.latency_ms), Style::default().fg(Color::Green))
-                    }
+                    Some(c) if (200..400).contains(&c) => (
+                        ts,
+                        format!("{c} ({}ms)", h.latency_ms),
+                        Style::default().fg(Color::Green),
+                    ),
                     Some(c) => (
                         ts,
                         format!("{c} ({}ms)", h.latency_ms),
@@ -4399,7 +4719,7 @@ fn draw_tunnels_panel(frame: &mut ratatui::Frame, app: &AppState, area: Rect) {
             Cell::from(st.remote_bind.clone()),
             Cell::from(port),
             Cell::from(pid),
-            Cell::from(st.state.to_string()).style(state_style),
+            Cell::from(state_txt).style(state_style),
             Cell::from(lh),
             Cell::from(hs).style(hstyle),
             Cell::from(uptime),
@@ -4416,8 +4736,8 @@ fn draw_tunnels_panel(frame: &mut ratatui::Frame, app: &AppState, area: Rect) {
             Constraint::Length(16),
             Constraint::Length(6),
             Constraint::Length(7),
-            Constraint::Length(12),
-            Constraint::Length(10),
+            Constraint::Length(11),
+            Constraint::Length(9),
             Constraint::Length(12),
             Constraint::Min(9),
         ],
@@ -4429,12 +4749,35 @@ fn draw_tunnels_panel(frame: &mut ratatui::Frame, app: &AppState, area: Rect) {
 }
 
 fn draw_latency_sparkline(frame: &mut ratatui::Frame, app: &AppState, area: Rect) {
-    let data: Vec<u64> = app
-        .selected_profile()
+    let selected = app.selected_profile();
+    let data: Vec<u64> = selected
         .map(|p| p.runtime.latency_history.clone())
         .unwrap_or_default();
-    let last_ms = data.last().copied().unwrap_or(0);
-    let title = format!(" Latencia HTTP (últimos {} checks, actual: {} ms) ", data.len(), last_ms);
+    let latest_ok = selected
+        .and_then(|p| p.runtime.last_health.as_ref())
+        .is_some_and(|h| h.reachable && h.http_status.is_some_and(|c| (200..400).contains(&c)));
+
+    let (title, spark_color) = match compute_latency_stats(&data) {
+        Some((last, min_v, avg, max_v)) if latest_ok => (
+            format!(
+                " Latencia HTTP ({} checks · actual: {last}ms · mín {min_v} · prom {avg} · máx {max_v}) ",
+                data.len()
+            ),
+            Color::Cyan,
+        ),
+        Some((last, _min_v, avg, _max_v)) => (
+            format!(
+                " Latencia HTTP ({} checks · actual: SIN RESPUESTA · último OK: {last}ms · prom {avg}ms) ",
+                data.len()
+            ),
+            Color::Yellow,
+        ),
+        None => (
+            " Latencia HTTP (sin mediciones aún — pulsa 'h' para probar) ".to_string(),
+            Color::DarkGray,
+        ),
+    };
+
     let spark = Sparkline::default()
         .block(
             Block::default()
@@ -4444,7 +4787,7 @@ fn draw_latency_sparkline(frame: &mut ratatui::Frame, app: &AppState, area: Rect
                 .title(title),
         )
         .data(&data)
-        .style(Style::default().fg(Color::Cyan));
+        .style(Style::default().fg(spark_color));
     frame.render_widget(spark, area);
 }
 
@@ -4465,51 +4808,184 @@ fn draw_logs_panel(frame: &mut ratatui::Frame, app: &AppState, area: Rect) {
         logs[start..end]
             .iter()
             .map(|l| {
-                let style = if l.contains("ERROR") {
-                    Style::default().fg(Color::Red)
-                } else if l.contains("WARN") {
-                    Style::default().fg(Color::Yellow)
-                } else {
-                    Style::default().fg(Color::Gray)
+                let (ts, level, msg) = format_log_line_for_tui(l);
+                let (lvl_tag, lvl_style, msg_color) = match level {
+                    "ERROR" => (
+                        "ERR",
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                        Color::Red,
+                    ),
+                    "WARN" => (
+                        "WRN",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                        Color::Yellow,
+                    ),
+                    "DEBUG" | "TRACE" => (
+                        "DBG",
+                        Style::default().fg(Color::DarkGray),
+                        Color::DarkGray,
+                    ),
+                    _ => ("INF", Style::default().fg(Color::Cyan), Color::Gray),
                 };
-                Line::from(Span::styled(l.clone(), style))
+                let mut spans = Vec::with_capacity(3);
+                if let Some(t) = ts {
+                    spans.push(Span::styled(
+                        format!("[{t}] "),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                spans.push(Span::styled(format!("{lvl_tag} "), lvl_style));
+                spans.push(Span::styled(msg, Style::default().fg(msg_color)));
+                Line::from(spans)
             })
             .collect()
     };
 
     let search_part = if app.searching_logs {
-        format!(" | Buscar: {}_", app.log_search)
+        format!(" · Buscar: {}_", app.log_search)
     } else if !app.log_search.is_empty() {
-        format!(" | Filtro: '{}'", app.log_search)
+        format!(" · Filtro: '{}'", app.log_search)
     } else {
         String::new()
     };
-    let title = format!(" Logs [Nivel: {}]{search_part} ", app.log_filter.label());
+    let scroll_part = if scroll_from_bottom > 0 {
+        format!(" · ↑{scroll_from_bottom}")
+    } else {
+        String::new()
+    };
+    let title = format!(
+        " Registros [Nivel: {}]{search_part}{scroll_part} ",
+        app.log_filter.label()
+    );
 
     let paragraph = Paragraph::new(lines).block(panel_block(title, app.focus == FocusPanel::Logs));
     frame.render_widget(paragraph, area);
 }
 
+fn push_shortcut_spans(spans: &mut Vec<Span<'static>>, pairs: &[(&'static str, &'static str)]) {
+    for (idx, (key, label)) in pairs.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        }
+        spans.push(Span::styled(
+            format!("[{key}]"),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            format!(" {label}"),
+            Style::default().fg(Color::Gray),
+        ));
+    }
+}
+
 fn draw_bottom_bar(frame: &mut ratatui::Frame, app: &AppState, area: Rect) {
-    let target_tag = match app.selected_endpoint() {
-        EndpointSelection::Local => "LOCAL",
-        EndpointSelection::Remote(_) => "REMOTO",
+    let bg = Color::Rgb(24, 28, 36);
+    if app.searching_logs {
+        let line = Line::from(vec![
+            Span::styled(
+                " BUSCAR ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " Escribiendo filtro en registros — ",
+                Style::default().fg(Color::White),
+            ),
+            Span::styled(
+                "[Enter/Esc]",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Fijar · ", Style::default().fg(Color::Gray)),
+            Span::styled(
+                "[Backspace]",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Borrar", Style::default().fg(Color::Gray)),
+        ]);
+        frame.render_widget(Paragraph::new(line).style(Style::default().bg(bg)), area);
+        return;
+    }
+
+    let (badge_txt, badge_style) = match app.selected_endpoint() {
+        EndpointSelection::Local => (
+            " LOCAL ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        EndpointSelection::Remote(_) => (
+            " REMOTO ",
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ),
     };
-    let text = if app.searching_logs {
-        " Escribiendo búsqueda en logs — [Enter/Esc] Fijar | [Backspace] Borrar".to_string()
-    } else {
-        let ctx_keys = match app.focus {
-            FocusPanel::Profiles => "[j/k] Nav [Enter] Detalle [a] Attach [n] Nuevo [e] Editar [S] Sesión [D] Doctor [g] Diag [I] Serv",
-            FocusPanel::Endpoints => "[j/k] Nav [s] Start [x] Stop [h] Health [D] Doctor [g] Diag [E] Remediar [L] Logs [I] Serv",
-            FocusPanel::Cloud => "[c] Crear/Recrear [d] Destruir [u] DuckDNS [D] Doctor [P] Pánico",
-            FocusPanel::Tunnels => "[s] Start [a] Attach [x] Stop [S] Sesión [h] Health [R] Reporte [P] Pánico",
-            FocusPanel::Logs => "[j/k/Rueda] Scroll [l] Nivel [/] Buscar [Ctrl+L] Limpiar",
-        };
-        format!(
-            " [{target_tag}] [:] Comandos | [Tab] Panel | {ctx_keys} | [?] Ayuda [q] Salir"
-        )
+
+    let mut spans = vec![Span::styled(badge_txt, badge_style), Span::raw(" ")];
+
+    let ctx: &[(&str, &str)] = match app.focus {
+        FocusPanel::Profiles => &[
+            ("j/k", "Nav"),
+            ("Enter", "Detalle"),
+            ("a", "Attach"),
+            ("n", "Nuevo"),
+            ("e", "Editar"),
+            ("D", "Doctor"),
+            ("g", "Diag"),
+            ("I", "Serv"),
+        ],
+        FocusPanel::Endpoints => &[
+            ("j/k", "Nav"),
+            ("s", "Start"),
+            ("x", "Stop"),
+            ("h", "Probar web"),
+            ("D", "Doctor"),
+            ("g", "Diag"),
+            ("E", "Remediar"),
+            ("L", "Logs"),
+        ],
+        FocusPanel::Cloud => &[
+            ("c", "Crear VPS"),
+            ("d", "Destruir"),
+            ("u", "DuckDNS"),
+            ("D", "Doctor"),
+            ("P", "Pánico"),
+        ],
+        FocusPanel::Tunnels => &[
+            ("s", "Start"),
+            ("a", "Attach"),
+            ("x", "Stop"),
+            ("h", "Probar web"),
+            ("R", "Reporte"),
+            ("P", "Pánico"),
+        ],
+        FocusPanel::Logs => &[
+            ("j/k", "Scroll"),
+            ("l", "Nivel"),
+            ("/", "Buscar"),
+            ("Ctrl+L", "Limpiar"),
+        ],
     };
-    let bar = Paragraph::new(text).style(Style::default().fg(Color::Black).bg(Color::Gray));
+
+    push_shortcut_spans(&mut spans, &[("Tab", "Panel"), (":", "Comandos")]);
+    spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+    push_shortcut_spans(&mut spans, ctx);
+    spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+    push_shortcut_spans(&mut spans, &[("?", "Ayuda"), ("q", "Salir")]);
+
+    let bar = Paragraph::new(Line::from(spans)).style(Style::default().bg(bg));
     frame.render_widget(bar, area);
 }
 
@@ -4852,7 +5328,7 @@ fn draw_modal(frame: &mut ratatui::Frame, app: &AppState) {
                     concat!(" Ayuda — Atajos tetherctl v", env!("CARGO_PKG_VERSION"), " "),
                     concat!(
                         ": o Ctrl+P      : Abrir Paleta de Comandos (todas las acciones)\n",
-                        "Tab / Shift+Tab : Cambiar panel (Perfiles/Endpoints/Cloud/Túneles/Logs)\n",
+                        "Tab / Shift+Tab : Cambiar panel (Perfiles/Endpoints/Enlace-Cloud/Túneles/Registros)\n",
                         "↑/↓, j/k, Rueda : Navegar listas o hacer scroll en logs/modales\n",
                         "Enter           : Ver detalle completo del perfil seleccionado\n",
                         "s / a / x / S   : Start / Attach (-L) / Stop / Sesión completa\n",
@@ -5099,5 +5575,166 @@ mod tests {
         assert!(t1.iter().any(|(l, _)| l.contains("Interfaces")));
         assert!(t2.iter().any(|(l, _)| l.contains("active (running)")));
         assert!(t3.iter().any(|(l, _)| l.contains("Salvavidas USB")));
+    }
+
+    #[test]
+    fn sanitize_display_cost_eliminates_negative_zero_and_nan() {
+        let neg_zero: f64 = -0.0;
+        assert!(neg_zero.is_sign_negative());
+        let cleaned = sanitize_display_cost(neg_zero);
+        assert_eq!(cleaned, 0.0);
+        assert!(!cleaned.is_sign_negative());
+        assert_eq!(format!("${cleaned:.4}"), "$0.0000");
+        assert_eq!(sanitize_display_cost(f64::NAN), 0.0);
+        assert_eq!(sanitize_display_cost(-1.25), 0.0);
+        assert_eq!(sanitize_display_cost(0.0125), 0.0125);
+    }
+
+    #[test]
+    fn compute_latency_stats_calculates_min_avg_max_and_last() {
+        assert_eq!(compute_latency_stats(&[]), None);
+        assert_eq!(
+            compute_latency_stats(&[45, 70, 50, 83]),
+            Some((83, 45, 62, 83))
+        );
+    }
+
+    #[test]
+    fn format_log_line_for_tui_normalizes_iso_and_deduplicates_error_level() {
+        let (ts1, lvl1, msg1) =
+            format_log_line_for_tui("2026-12-18T14:00:10.508648Z  INFO Esperando túnel...");
+        assert_eq!(ts1.as_deref(), Some("14:00:10"));
+        assert_eq!(lvl1, "INFO");
+        assert_eq!(msg1, "Esperando túnel...");
+
+        let (ts2, lvl2, msg2) = format_log_line_for_tui(
+            "[14:00:14] INFO  ERROR: Timeout (60s): el endpoint remoto no expuso 127.0.0.1:9000",
+        );
+        assert_eq!(ts2.as_deref(), Some("14:00:14"));
+        assert_eq!(lvl2, "ERROR");
+        assert_eq!(
+            msg2,
+            "Timeout (60s): el endpoint remoto no expuso 127.0.0.1:9000"
+        );
+
+        let (ts3, lvl3, msg3) = format_log_line_for_tui("[09:05:00] WARN  Reintentando conexión");
+        assert_eq!(ts3.as_deref(), Some("09:05:00"));
+        assert_eq!(lvl3, "WARN");
+        assert_eq!(msg3, "Reintentando conexión");
+    }
+
+    #[test]
+    fn build_link_diagnosis_reports_clear_spanish_messages() {
+        use crate::health::HealthResult;
+        use chrono::Utc;
+
+        let mut cfg = ProfileConfig {
+            mode: TunnelMode::Local,
+            ssh_host: "203.0.113.10".to_string(),
+            ssh_port: 8080,
+            tunnel_port: None,
+            tunnel_ports: vec![],
+            ssh_user: "root".to_string(),
+            identity_file: Some("~/.ssh/id_ed25519".to_string()),
+            local_bind: "127.0.0.1:8080".to_string(),
+            remote_bind: "127.0.0.1:9000".to_string(),
+            health_url: Some("http://127.0.0.1:8080/login.php".to_string()),
+            check_interval_secs: 20,
+            max_failures: 3,
+            keepalive_jitter_secs: 0,
+            proxy_command: None,
+            backend: SshBackend::Russh,
+            known_hosts_file: None,
+            cloud_ttl_hours: 0,
+            auto_destroy_on_stop: false,
+            max_cost_usd: None,
+            label_prefix: "tether".to_string(),
+            cloud_region: None,
+            cloud_plan: None,
+            cloud_os: None,
+            remote_agent: Some("guajira".to_string()),
+            duckdns_domain: None,
+        };
+        let now = Utc::now();
+        let mut runtime = ProfileRuntimeState {
+            profile: "lab".to_string(),
+            mode: TunnelMode::Local,
+            local_bind: cfg.local_bind.clone(),
+            remote_bind: cfg.remote_bind.clone(),
+            ssh_host: cfg.ssh_host.clone(),
+            ssh_port: cfg.ssh_port,
+            active_tunnel_port: Some(8080),
+            control_channel_connected: false,
+            remote_endpoint_name: Some("guajira".to_string()),
+            state: TunnelState::Running,
+            supervisor_pid: Some(100),
+            tunnel_pid: Some(101),
+            started_at: Some(now),
+            session_ended_at: None,
+            updated_at: now,
+            restart_count: 0,
+            consecutive_failures: 0,
+            last_health: Some(HealthResult {
+                checked_at: now,
+                url: "http://127.0.0.1:8080/login.php".to_string(),
+                reachable: false,
+                http_status: None,
+                status_text: None,
+                latency_ms: 15,
+                headers: BTreeMap::new(),
+                error: Some("connection refused".to_string()),
+            }),
+            latency_history: vec![45, 50],
+            recent_errors: Vec::new(),
+        };
+        let view = ProfileView {
+            name: "lab".to_string(),
+            config: cfg.clone(),
+            runtime: runtime.clone(),
+            cloud: None,
+        };
+        let down_ep = RemoteEndpointStatus {
+            connected: false,
+            state_label: "DOWN".to_string(),
+            pid: None,
+            uptime: "-".to_string(),
+            http_status: "-".to_string(),
+        };
+        let (msg_down, color_down) = build_link_diagnosis(&view, Some(&down_ep));
+        assert!(msg_down.contains("guajira"));
+        assert!(msg_down.contains("desconectado"));
+        assert_eq!(color_down, Color::Yellow);
+
+        runtime.last_health = Some(HealthResult {
+            checked_at: now,
+            url: "http://127.0.0.1:8080/login.php".to_string(),
+            reachable: true,
+            http_status: Some(200),
+            status_text: Some("OK".to_string()),
+            latency_ms: 42,
+            headers: BTreeMap::new(),
+            error: None,
+        });
+        let view_ok = ProfileView {
+            name: "lab".to_string(),
+            config: cfg.clone(),
+            runtime: runtime.clone(),
+            cloud: None,
+        };
+        let (msg_ok, color_ok) = build_link_diagnosis(&view_ok, None);
+        assert!(msg_ok.contains("HTTP 200"));
+        assert_eq!(color_ok, Color::Green);
+
+        cfg.mode = TunnelMode::Reverse;
+        runtime.state = TunnelState::Stopped;
+        let view_stopped = ProfileView {
+            name: "lab".to_string(),
+            config: cfg,
+            runtime,
+            cloud: None,
+        };
+        let (msg_stop, color_stop) = build_link_diagnosis(&view_stopped, None);
+        assert!(msg_stop.contains("detenido"));
+        assert_eq!(color_stop, Color::DarkGray);
     }
 }

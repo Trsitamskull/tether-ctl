@@ -1,7 +1,14 @@
 /target/
 *.log
 *.tmp
+*.token
 report.md
+report-*.md
+report-*.json
 out.json
 tether.toml
 .env
+BITACORA-*.md
+PLAN-*.md
+*-ctrl/
+local-notes/
