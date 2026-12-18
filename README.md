@@ -121,9 +121,9 @@ sudo bash scripts/setup_maint_ssh.sh \
 | --- | --- |
 | `systemctl status/is-active/restart/stop/start <svc>.service` y `journalctl -u <svc>.service` | `sudo bash`, `sudo su`, `sudo -i`, shell `root` libre |
 | `ip`, `ss -tlnp`, `nmcli device status`, `tetherctl doctor/status/diag/repair/rotate-log` | `ls`/`cat`/`grep`/`tail` sobre `/home/*`, `/root/*` o `/etc/passwd` |
-| `ls -la`, `stat`, `du -sh` solo sobre `state/`, `state/diag/`, `logs/`, `keys/`, `/run/tetherctl/` | Editores directos (`nano`, `vim`, `vi`, `visudo`) que permiten `:!sh` |
-| `mv` solo de `known_hosts`, `state/*.json`, `state/diag/*.json`, `*.lock` a `.bak` | `rm -rf` sobre directorios completos (ej. `rm -rf /var/lib/*/state/`) |
-| `rm -f` solo de `*.lock`, `*.json.bak`, `known_hosts(.bak)`, `tetherctl.log.1..3`, `diag/*.json` | `apt`, `dnf`, `pip`, `systemctl edit`, `daemon-reload`, `ssh`/`scp` |
+| `ls -la`, `stat`, `du -sh` solo sobre `state/`, `state/diag/`, `logs/`, `keys/`, `/run/tetherctl/` y archivos fijos (`tether.toml`, `known_hosts`, `agent.token`, `agent.json`, `tetherctl.log`, `audit.log`) | Editores directos (`nano`, `vim`, `vi`, `visudo`) que permiten `:!sh` |
+| `mv` solo de `known_hosts` y `state/agent.json` a `.bak` (y `tetherctl repair --yes` para `*.json`/`*.lock` por perfil) | `rm -rf` sobre directorios completos (ej. `rm -rf /var/lib/*/state/`) |
+| `rm -f` solo de `known_hosts(.bak)`, `state/agent.json.bak` y `tetherctl.log.1..3` (sin wildcards `*`, compatible con `sudo` y `sudo-rs`) | `apt`, `dnf`, `pip`, `systemctl edit`, `daemon-reload`, `ssh`/`scp` |
 | Edición validada solo de `tether.toml` y `override.conf` vía `sudo tetherctl-edit-config` | Modificar directivas `ExecStart=` / `User=` en `override.conf` |
 
 #### Casos de uso concretos (recuperación paso a paso)
@@ -137,12 +137,13 @@ sudo bash scripts/setup_maint_ssh.sh \
 2. **Un `lockfile` huérfano impide arrancar tras un corte de energía:**
    ```bash
    sudo tetherctl --config /var/lib/tetherctl-lab1/tether.toml repair --yes
-   # o manualmente: sudo rm -f /run/tetherctl/*.lock /var/lib/tetherctl-lab1/state/*.lock
    sudo systemctl restart tetherctl-lab1.service
    ```
 3. **El estado JSON quedó corrupto:**
    ```bash
-   sudo mv /var/lib/tetherctl-lab1/state/<perfil>.json /var/lib/tetherctl-lab1/state/<perfil>.json.bak
+   sudo tetherctl --config /var/lib/tetherctl-lab1/tether.toml repair --yes
+   # o si falló agent.json:
+   sudo mv /var/lib/tetherctl-lab1/state/agent.json /var/lib/tetherctl-lab1/state/agent.json.bak
    sudo systemctl restart tetherctl-lab1.service
    ```
 4. **Los logs crecieron más de lo previsto:**

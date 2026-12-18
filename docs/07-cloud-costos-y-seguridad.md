@@ -57,8 +57,8 @@ Cuando un laboratorio autorizado exige diagnosticar y reparar archivos de estado
 ### Defensa en profundidad en Linux (`scripts/setup_maint_ssh.sh` + `scripts/tetherctl-edit-config.sh`)
 1. **Aislamiento SSH (`98-tether-maint.conf`):** `Match User maint` prohíbe contraseñas, `AllowTcpForwarding no`, `X11Forwarding no`, `PermitTunnel no` y `AllowAgentForwarding no`.
 2. **Allowlist estricta en `/etc/sudoers.d/tether-maint` (`0440`):**
-   - Usa rutas exactas de `${DATA_DIR}` (ej. `/var/lib/tetherctl-lab1/`) y `/run/tetherctl/` en lugar de comodines amplios sobre `/var/lib/*/` o `/home/*`.
-   - Prohíbe `rm -rf` sobre directorios; únicamente permite `rm -f` sobre `.lock`, `.json.bak`, `known_hosts(.bak)`, `tetherctl.log.1..3` y `diag/*.json`.
+   - Usa rutas exactas sin comodines `*` (ej. `/var/lib/tetherctl-lab1/`) para garantizar compatibilidad total tanto con `sudo` clásico como con **`sudo-rs`** (Ubuntu 25.10+/26.04+), evitando comodines amplios sobre `/var/lib/*/` o `/home/*`.
+   - Prohíbe `rm -rf` sobre directorios; únicamente permite `rm -f` sobre archivos concretos (`known_hosts(.bak)`, `state/agent.json.bak`, `tetherctl.log.1..3`) y delega la limpieza de `*.lock`/`*.json` dinámicos al comando nativo `tetherctl repair --yes`.
    - Cada regla lleva un comentario que documenta exactamente qué falla de conexión resuelve.
 3. **Por qué NO se permiten `nano`/`vim`/`vi`/`visudo` directos en `sudoers`:** un editor interactivo corriendo como `root` permite escapar a una shell completa (`:!sh` en `vim`, variables `EDITOR`/`BASH_ENV`).
    - En su lugar, `/usr/local/bin/tetherctl-edit-config` verifica ruta canónica (`realpath -m`) contra exactamente `tether.toml` y `override.conf`, rechaza symlinks, ignora variables de entorno cuando corre como `root`, **baja privilegios con `runuser` a `maint` para abrir `nano --restricted`**, valida `tether.toml` con `doctor --skip-network --json` (rechazando si falla o preservando `.bak`) e impide cambiar `ExecStart`/`User`/`Group` en `override.conf`.

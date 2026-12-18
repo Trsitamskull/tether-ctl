@@ -1881,10 +1881,13 @@ exit 0
             .filter(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(active_rules.contains("/usr/bin/rm -f /run/tetherctl/*.lock"));
+        assert!(active_rules.contains("/usr/bin/ls -la /run/tetherctl/"));
+        assert!(active_rules.contains("/usr/bin/rm -f /var/lib/tetherctl-lab1/known_hosts.bak"));
         assert!(active_rules.contains(
             "/usr/bin/mv /var/lib/tetherctl-lab1/known_hosts /var/lib/tetherctl-lab1/known_hosts.bak"
         ));
+        assert!(!active_rules.contains('*'), "sudoers no debe usar wildcards para compatibilidad con sudo-rs");
+        assert!(!active_rules.contains("requiretty"), "sudoers no debe emitir requiretty (incompatible con sudo-rs)");
         assert!(
             active_rules.contains(
                 "/usr/local/bin/tetherctl-edit-config /var/lib/tetherctl-lab1/tether.toml"

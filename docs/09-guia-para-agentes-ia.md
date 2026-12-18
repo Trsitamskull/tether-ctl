@@ -699,8 +699,8 @@ sudo scripts/validate_deployment.sh --service-name tetherctl-lab1 --json
    - **Instalación en Linux Mint:** `sudo bash scripts/setup_maint_ssh.sh --service-name <N> [--authorized-key <pub>]`. Crea usuario `maint` sin shell root, `/etc/sudoers.d/tether-maint` (`0440`, validado con `visudo -c`), `98-tether-maint.conf` (`sshd`) y wrapper `/usr/local/bin/tetherctl-edit-config`. Desinstalación: `--uninstall [--remove-user]`.
    - **Contratos para agentes operando vía `maint`:**
      - Inspección: `sudo ls -la /var/lib/<N>/state/` | `logs/` | `keys/`, `sudo stat ...`, `sudo du -sh ...`, `sudo journalctl -u <N>.service -n 100 --no-pager`.
-     - Reparación atómica nativa: `sudo tetherctl --config /var/lib/<N>/tether.toml repair [--reset-known-hosts] --yes` (o `--dry-run --json`), `sudo tetherctl --config /var/lib/<N>/tether.toml rotate-log`.
-     - Backup/borrado manual acotado: `sudo mv /var/lib/<N>/known_hosts ...bak`, `sudo mv /var/lib/<N>/state/<p>.json ...bak`, `sudo rm -f /run/tetherctl/*.lock`, `sudo rm -f /var/lib/<N>/logs/tetherctl.log.1`.
+     - Reparación atómica nativa: `sudo tetherctl --config /var/lib/<N>/tether.toml repair [--reset-known-hosts] --yes` (o `--dry-run --json`), `sudo tetherctl --config /var/lib/<N>/tether.toml rotate-log` (cubre también `*.lock` y `*.json` dinámicos por perfil sin necesitar comodines en `sudoers`).
+     - Backup/borrado manual acotado (sin wildcards `*`, compatible con `sudo` y `sudo-rs`): `sudo mv /var/lib/<N>/known_hosts ...bak`, `sudo mv /var/lib/<N>/state/agent.json ...bak`, `sudo rm -f /var/lib/<N>/logs/tetherctl.log.1`.
      - Edición de `tether.toml` / `override.conf`: **únicamente** `sudo tetherctl-edit-config <ruta>` (valida con `doctor --skip-network --json` y revierte si falla). Nunca intentar `nano`/`vim` directos ni rutas fuera de `${DATA_DIR}/tether.toml`.
    - **Equivalente Windows:** priorizar RPC `tetherctl remote *`; como fallback de archivos usar JEA (`scripts/setup_maint_jea.ps1 -ServiceName TetherCtl-Agent`, modo `ConstrainedLanguage`).
 4. **Nivel 3 — Sin canal ni salida (Salvavidas físico USB al recuperar el equipo):**

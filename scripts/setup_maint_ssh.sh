@@ -164,9 +164,9 @@ render_sudoers() {
   cat <<EOF
 # /etc/sudoers.d/tether-maint — Acceso de mantenimiento acotado a la conexión (${SERVICE_BASE})
 # Principio: "Just enough administration" para diagnosticar y reparar el túnel de tetherctl.
-# Excluye explícitamente acceso a datos de usuario, borrado recursivo de directorios y editores interactivos directos.
+# Excluye explícitamente datos de usuario, borrado recursivo, editores interactivos y wildcards (*)
+# para mantener compatibilidad total tanto con sudo clásico como con sudo-rs (Ubuntu 25.10+/26.04+).
 
-Defaults:${MAINT_USER} !requiretty
 Defaults:${MAINT_USER} env_reset
 Defaults:${MAINT_USER} secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
@@ -210,38 +210,32 @@ ${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/ls -la ${DATA_DIR}/logs/
 ${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/ls -la ${DATA_DIR}/keys/
 ${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/ls -la /etc/systemd/system/${SERVICE_BASE}.service
 ${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/ls -la /run/tetherctl/
-${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/ls -la /tmp/tetherctl-*
-${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/stat ${DATA_DIR}/state/*
-${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/stat ${DATA_DIR}/logs/*
-${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/stat ${DATA_DIR}/keys/*
-${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/stat /run/tetherctl/*
-${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/stat /tmp/tetherctl-*
+${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/stat ${DATA_DIR}/tether.toml
+${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/stat ${DATA_DIR}/known_hosts
+${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/stat ${DATA_DIR}/agent.token
+${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/stat ${DATA_DIR}/keys/id_ed25519
+${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/stat ${DATA_DIR}/state/agent.json
+${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/stat ${DATA_DIR}/logs/tetherctl.log
+${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/stat ${DATA_DIR}/state/audit.log
 ${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/du -sh ${DATA_DIR}/logs/
 ${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/du -sh ${DATA_DIR}/state/
 ${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/du -sh ${DATA_DIR}/state/diag/
 
-# --- 5. Respaldo acotado (mv a .bak) para recuperar estados dañados sin perder evidencia ---
-# Si known_hosts cambió tras recrear el VPS o el JSON de estado quedó corrupto, mueve a .bak y reinicia.
+# --- 5. Respaldo acotado (mv a .bak) de archivos fijos de conexión ---
+# Si known_hosts cambió tras recrear el VPS o agent.json quedó corrupto, mueve a .bak antes de reiniciar.
+# Para respaldar *.json y limpiar *.lock por nombre de perfil dinámico se usa `tetherctl repair --yes`.
 ${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/mv ${DATA_DIR}/known_hosts ${DATA_DIR}/known_hosts.bak
-${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/mv ${DATA_DIR}/state/*.json ${DATA_DIR}/state/*.json.bak
-${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/mv ${DATA_DIR}/state/diag/*.json ${DATA_DIR}/state/diag/*.json.bak
-${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/mv ${DATA_DIR}/state/*.lock ${DATA_DIR}/state/*.lock.bak
-${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/mv /run/tetherctl/*.lock /run/tetherctl/*.lock.bak
-${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/mv /tmp/tetherctl-* /tmp/tetherctl-*.bak
+${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/mv ${DATA_DIR}/state/agent.json ${DATA_DIR}/state/agent.json.bak
 
-# --- 6. Borrado acotado de lockfiles huérfanos, backups viejos y logs rotados ---
-# Nunca permite borrado recursivo de directorios; limpia archivos concretos que bloquean arranque o llenan disco.
-${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/rm -f /run/tetherctl/*.lock
-${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/rm -f ${DATA_DIR}/state/*.lock
-${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/rm -f ${DATA_DIR}/state/*.json.bak
+# --- 6. Borrado acotado de archivos fijos obsoletos y logs rotados (sin rm -rf ni wildcards) ---
+# Nunca permite borrado recursivo de directorios; limpia archivos concretos que bloquean o llenan disco.
 ${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/rm -f ${DATA_DIR}/known_hosts
 ${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/rm -f ${DATA_DIR}/known_hosts.bak
-${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/rm -f /tmp/tetherctl-*
+${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/rm -f ${DATA_DIR}/state/agent.json.bak
 ${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/rm -f ${DATA_DIR}/logs/tetherctl.log.1
 ${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/rm -f ${DATA_DIR}/logs/tetherctl.log.2
 ${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/rm -f ${DATA_DIR}/logs/tetherctl.log.3
 ${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/rm -f ${DATA_DIR}/logs/tetherctl.log.1 ${DATA_DIR}/logs/tetherctl.log.2 ${DATA_DIR}/logs/tetherctl.log.3
-${MAINT_USER} ALL=(root) NOPASSWD: /usr/bin/rm -f ${DATA_DIR}/state/diag/*.json
 
 # --- 7. Edición validada de configuración únicamente vía wrapper restringido ---
 # Permite ajustar local_bind, health_url o tunnel_ports sin exponer editores con escape de shell.
