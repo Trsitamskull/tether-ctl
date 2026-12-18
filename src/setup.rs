@@ -1779,4 +1779,222 @@ exit 0
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn setup_maint_ssh_and_edit_config_enforce_least_privilege() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "tetherctl-maint-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let root_dir = tmp.join("root");
+        let bin_dir = tmp.join("bin");
+        let data_dir = root_dir.join("var/lib/tetherctl-lab1");
+        let sys_dir = root_dir.join("etc/systemd/system/tetherctl-lab1.service.d");
+        fs::create_dir_all(&root_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&sys_dir).unwrap();
+
+        let tether_stub = bin_dir.join("tetherctl");
+        fs::write(
+            &tether_stub,
+            r#"#!/usr/bin/env bash
+cfg=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--config" ]; then cfg="$2"; shift 2; continue; fi
+  if [ "$1" = "doctor" ]; then
+    if grep -q "INVALID_TOML_SENTINEL" "$cfg" 2>/dev/null; then
+      echo '{"ok":false}'
+      exit 2
+    fi
+    echo '{"ok":true}'
+    exit 0
+  fi
+  shift
+done
+exit 0
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&tether_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let setup_script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/setup_maint_ssh.sh");
+        let run_setup_maint = |extra_args: &[&str]| {
+            let mut cmd = std::process::Command::new("bash");
+            cmd.arg(&setup_script).args([
+                "--service-name",
+                "tetherctl-lab1",
+                "--tether-bin",
+                &tether_stub.to_string_lossy(),
+                "--root-dir",
+                &root_dir.to_string_lossy(),
+            ]);
+            cmd.args(extra_args);
+            cmd.output().unwrap()
+        };
+
+        // First + second invocation: verify idempotency.
+        let out1 = run_setup_maint(&[]);
+        assert!(
+            out1.status.success(),
+            "setup_maint_ssh 1 failed: {}",
+            String::from_utf8_lossy(&out1.stderr)
+        );
+        let out2 = run_setup_maint(&[]);
+        assert!(
+            out2.status.success(),
+            "setup_maint_ssh 2 failed: {}",
+            String::from_utf8_lossy(&out2.stderr)
+        );
+
+        let sudoers_file = root_dir.join("etc/sudoers.d/tether-maint");
+        let helper_file = root_dir.join("usr/local/bin/tetherctl-edit-config");
+        let conf_file = root_dir.join("etc/tetherctl-maint.conf");
+        let sshd_file = root_dir.join("etc/ssh/sshd_config.d/98-tether-maint.conf");
+        assert!(sudoers_file.exists());
+        assert!(helper_file.exists());
+        assert!(conf_file.exists());
+        assert!(sshd_file.exists());
+
+        // Validate sudoers syntax using visudo if installed.
+        if let Ok(vout) = std::process::Command::new("visudo")
+            .args(["-c", "-f"])
+            .arg(&sudoers_file)
+            .output()
+        {
+            assert!(
+                vout.status.success(),
+                "visudo failed: {}",
+                String::from_utf8_lossy(&vout.stderr)
+            );
+        }
+
+        // Positive & negative checks on active rules of tether-maint.
+        let raw_sudoers = fs::read_to_string(&sudoers_file).unwrap();
+        let active_rules: String = raw_sudoers
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(active_rules.contains("/usr/bin/rm -f /run/tetherctl/*.lock"));
+        assert!(active_rules.contains(
+            "/usr/bin/mv /var/lib/tetherctl-lab1/known_hosts /var/lib/tetherctl-lab1/known_hosts.bak"
+        ));
+        assert!(
+            active_rules.contains(
+                "/usr/local/bin/tetherctl-edit-config /var/lib/tetherctl-lab1/tether.toml"
+            )
+        );
+        assert!(active_rules.contains("repair --yes"));
+        assert!(active_rules.contains("rotate-log"));
+        for forbidden in [
+            "rm -rf",
+            "/home/",
+            "nano",
+            "vim",
+            "visudo",
+            "apt",
+            "dnf",
+            "bash",
+            "su ",
+            "cat ",
+            "grep ",
+            "systemctl edit",
+            "daemon-reload",
+        ] {
+            assert!(
+                !active_rules.contains(forbidden),
+                "Regla prohibida encontrada en sudoers: '{forbidden}'"
+            );
+        }
+
+        // Configure sandbox conf for tetherctl-edit-config tests.
+        let toml_path = data_dir.join("tether.toml");
+        fs::write(&toml_path, "initial = true\n").unwrap();
+        let sandbox_conf = tmp.join("maint-sandbox.conf");
+        fs::write(
+            &sandbox_conf,
+            format!(
+                "SERVICE_NAME=\"tetherctl-lab1\"\nDATA_DIR=\"{}\"\nSYSTEMD_DIR=\"{}\"\nMAINT_USER=\"maint\"\nTETHER_BIN=\"{}\"\n",
+                data_dir.display(),
+                root_dir.join("etc/systemd/system").display(),
+                tether_stub.display()
+            ),
+        )
+        .unwrap();
+
+        // Negative 1: /etc/passwd rejected with code 2.
+        let reject_passwd = std::process::Command::new("bash")
+            .arg(&helper_file)
+            .arg("/etc/passwd")
+            .env("TETHER_MAINT_CONF", &sandbox_conf)
+            .env("TETHER_EDIT_CMD", "true")
+            .output()
+            .unwrap();
+        assert_eq!(reject_passwd.status.code(), Some(2));
+
+        // Negative 2: symlink target rejected.
+        let outside_target = tmp.join("outside.txt");
+        fs::write(&outside_target, "secret").unwrap();
+        let sym_path = data_dir.join("symlink.toml");
+        symlink(&outside_target, &sym_path).unwrap();
+        let reject_sym = std::process::Command::new("bash")
+            .arg(&helper_file)
+            .arg(&sym_path)
+            .env("TETHER_MAINT_CONF", &sandbox_conf)
+            .env("TETHER_EDIT_CMD", "true")
+            .output()
+            .unwrap();
+        assert_eq!(reject_sym.status.code(), Some(2));
+
+        // Negative 3: failed doctor --skip-network triggers rollback (original untouched).
+        let fail_edit = std::process::Command::new("bash")
+            .arg(&helper_file)
+            .arg(&toml_path)
+            .env("TETHER_MAINT_CONF", &sandbox_conf)
+            .env("TETHER_EDIT_CMD", "echo INVALID_TOML_SENTINEL > \"$1\"")
+            .output()
+            .unwrap();
+        assert!(!fail_edit.status.success());
+        assert_eq!(fs::read_to_string(&toml_path).unwrap(), "initial = true\n");
+
+        // Positive: valid edit updates atomically with 0600 and preserves .bak.
+        let ok_edit = std::process::Command::new("bash")
+            .arg(&helper_file)
+            .arg(&toml_path)
+            .env("TETHER_MAINT_CONF", &sandbox_conf)
+            .env("TETHER_EDIT_CMD", "echo valid_updated = true > \"$1\"")
+            .output()
+            .unwrap();
+        assert!(
+            ok_edit.status.success(),
+            "valid edit failed: {}",
+            String::from_utf8_lossy(&ok_edit.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&toml_path).unwrap(),
+            "valid_updated = true\n"
+        );
+        assert_eq!(
+            fs::read_to_string(data_dir.join("tether.toml.bak")).unwrap(),
+            "initial = true\n"
+        );
+        let toml_mode = fs::metadata(&toml_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(toml_mode, 0o600);
+
+        // Uninstall removes all installed maintenance files cleanly.
+        let uninst = run_setup_maint(&["--uninstall"]);
+        assert!(uninst.status.success());
+        assert!(!sudoers_file.exists());
+        assert!(!helper_file.exists());
+        assert!(!conf_file.exists());
+        assert!(!sshd_file.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

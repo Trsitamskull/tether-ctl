@@ -136,8 +136,9 @@ jobs:
           rpm -qip "out/tetherctl-${PKG_VER}-1.x86_64.rpm"
           rpm -qlp "out/tetherctl-${PKG_VER}-1.x86_64.rpm"
 
-          # Verify install.sh syntax and full install / upgrade / bad-SHA / uninstall cycle
+          # Verify install.sh & maintenance scripts syntax and full install / upgrade / bad-SHA / uninstall cycle
           sh -n scripts/install.sh
+          bash -n scripts/validate_deployment.sh scripts/setup_maint_ssh.sh scripts/tetherctl-edit-config.sh
           mkdir -p smoke-feed smoke-dest
           cp "out/${{ matrix.archive }}" smoke-feed/
           (cd smoke-feed && sha256sum "${{ matrix.archive }}" > SHA256SUMS.txt)

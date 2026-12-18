@@ -2,6 +2,29 @@
 
 Todos los cambios relevantes del proyecto se documentan en este archivo.
 
+## [0.5.6] - 2026-12-18 — Acceso de mantenimiento acotado a la conexión, `repair` y `rotate-log`
+
+### Añadido y mejorado
+- **Subcomandos locales de reparación (`src/cli.rs`, `src/supervisor.rs`, `src/main.rs`):**
+  - `tetherctl repair [--profile <p>] [--reset-known-hosts] [--dry-run] [--yes] [--json]`: limpia `state/<p>.lock` huérfanos cuyo PID murió (respetando locks vivos), respalda `state/<p>.json` corruptos a `.json.bak` (`0600`), reconcilia inconsistencias entre `state/<p>.json` y `state/agent.json` (`dead_pid_state_drift`, `agent_channel_drift`) y opcionalmente respalda y limpia entradas de `known_hosts`.
+  - `tetherctl rotate-log [--json]`: fuerza la rotación inmediata de `logs/tetherctl.log` (`log -> .log.1..3`) creando un archivo nuevo con permisos `0600`.
+  - `strip_host_from_known_hosts` extraído como helper compartido en `src/supervisor.rs` (reutilizado en `src/agent.rs`).
+- **Acceso de mantenimiento acotado en Linux (`scripts/setup_maint_ssh.sh`, `scripts/tetherctl-edit-config.sh`):**
+  - Usuario local `maint` sin contraseña ni forwarding SSH (`Match User maint` en `/etc/ssh/sshd_config.d/98-tether-maint.conf`).
+  - Allowlist auditable `/etc/sudoers.d/tether-maint` (`0440`, validada con `visudo -c -f`) comentada regla por regla: lectura acotada (`ls`/`stat`/`du` solo sobre `state/`, `logs/`, `keys/`, `/run/tetherctl/`, `/tmp/tetherctl-*`), `mv` a `.bak`, `rm -f` de archivos concretos (sin `rm -rf`, sin `/home/*`, sin `nano`/`vim`/`visudo` directos, sin `apt`/`dnf`/`bash`/`su`).
+  - Helper `/usr/local/bin/tetherctl-edit-config` que resuelve rutas canónicas (`realpath -m`), rechaza symlinks, baja privilegios con `runuser` a `maint` para `nano --restricted`, valida `tether.toml` con `doctor --skip-network --json` y revierte si hay errores; soporte completo `--uninstall` e idempotencia.
+- **Equivalente Windows JEA (`scripts/setup_maint_jea.ps1`):**
+  - Registra endpoint PowerShell JEA (`ConstrainedLanguage` + `RunAsVirtualAccount`) para `maint` con 8 funciones acotadas a `C:\ProgramData\<service-name>\` (`Get-TetherStateFiles`, `Get-TetherLogTail`, `Backup-TetherFile`, `Remove-TetherTempFile` sin `-Recurse`, `Invoke-TetherRepair`, `Invoke-TetherRotateLog`, `Get-TetherServiceStatus`, `Restart-TetherServiceTask`).
+- **Tests y documentación:**
+  - Nuevas pruebas unitarias para `rotate_log_file_now`, `repair_profile_in_dir` y `setup_maint_ssh.sh` + `tetherctl-edit-config.sh` (incluyendo `visudo -c`, tests positivos/negativos, symlinks, rollback e idempotencia), más comprobación `bash -n` en CI.
+  - Documentación completa actualizada en [`README.md`](README.md), [`docs/05-referencia-comandos.md`](docs/05-referencia-comandos.md), [`docs/06-runbooks-escenarios.md`](docs/06-runbooks-escenarios.md), [`docs/07-cloud-costos-y-seguridad.md`](docs/07-cloud-costos-y-seguridad.md) y [`docs/09-guia-para-agentes-ia.md`](docs/09-guia-para-agentes-ia.md).
+
+### Propuestas técnicas documentadas para `v0.6.0`
+- Verbos JSON-RPC acotados a `resolve_base_data_dir()` (sin shell, con `--yes` y `state/audit.log`): `files_ls`, `file_show` (sanitizado, nunca `keys/` ni `agent.token`), `file_backup`, `file_restore`, `file_delete` (solo `.bak` y `.lock` huérfanos), `remote repair` y `remote rotate-log`.
+- Indicador de *drift* `state/<p>.json` vs `state/agent.json` visible en el panel **`Estado del Enlace y VPS`** de la TUI.
+
+---
+
 ## [0.5.5] - 2026-12-18 — Hotfix panic UTF-8 en parser de logs de la TUI
 
 ### Corregido

@@ -58,6 +58,17 @@ Si prefieres la interfaz visual usa **`tetherctl`** (o **`tetherctl tui`**). Si 
 ### `tetherctl clean [--profile <nombre> | --all] [--yes]`
 - **Para qué sirve:** borra archivos locales de estado (`state/<perfil>.json`, `state/cloud-<perfil>.json`) y logs rotados antiguos sin tocar **ningún servidor cloud**.
 
+### `tetherctl repair [--profile <nombre>] [--reset-known-hosts] [--dry-run] [--yes] [--json]`
+- **Para qué sirve:** reparación local en un paso cuando una conexión queda bloqueada tras un corte de red o energía. Inspecciona y repara de forma segura:
+  1. **Lockfiles huérfanos (`state/<perfil>.lock`):** si el PID grabado ya no existe, borra el `.lock`; si el PID sigue vivo, **no lo toca**.
+  2. **Estado JSON corrupto (`state/<perfil>.json`):** lo respalda atómicamente a `.json.bak` (`0600`) para que el servicio lo regenere limpio.
+  3. **Inconsistencias (`drift`) entre estado del perfil y `state/agent.json`:** normaliza PIDs muertos a `stopped` y sincroniza `control_channel_connected`.
+  4. **`known_hosts` (solo con `--reset-known-hosts`):** crea respaldo `known_hosts.bak` y borra la entrada vieja del `ssh_host` del perfil.
+- **Modo seguro:** sin `--yes` o con `--dry-run`, únicamente muestra lo encontrado sin modificar archivos.
+
+### `tetherctl rotate-log [--json]`
+- **Para qué sirve:** fuerza la rotación inmediata del log activo (`logs/tetherctl.log` → `.log.1` → `.log.2` → `.log.3`) creando un archivo nuevo con permisos `0600` (útil en mantenimiento acotado si un log creció antes de alcanzar `5 MiB`).
+
 ---
 
 ## 2. Diagnóstico preflight y snapshots offline (`doctor` y `diag`)

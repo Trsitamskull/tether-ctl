@@ -1,6 +1,6 @@
 # `tetherctl` (`tether-ctl`)
 
-> **Utilidad CLI/TUI multiplataforma en Rust (`v0.5.5`) para administrar túneles SSH locales (`-L`) e inversos (`-R`) en infraestructura autorizada — con consola visual interactiva completa, registros estilo consola con auto-scroll inteligente, visor `diag` en español, instalación estándar FHS/hardening (`setup --standard-paths --service-name`), modo `1 Interno -> N Externos` con aislamiento `--web-only`, fallback multi-puerto en `[agent]`, instaladores verificados y control remoto vía VPS.**
+> **Utilidad CLI/TUI multiplataforma en Rust (`v0.5.6`) para administrar túneles SSH locales (`-L`) e inversos (`-R`) en infraestructura autorizada — con consola visual interactiva completa, registros estilo consola con auto-scroll inteligente, visor `diag` en español, instalación estándar FHS/hardening (`setup --standard-paths --service-name`), reparación local (`repair`/`rotate-log`), acceso de mantenimiento acotado (`maint`/JEA), modo `1 Interno -> N Externos` con aislamiento `--web-only`, fallback multi-puerto en `[agent]`, instaladores verificados y control remoto vía VPS.**
 
 Funciona igual en **Linux (`x86_64`)** y **Windows (`x86_64`)** como **un único binario estático** sin Python, Node, Git Bash ni `ssh.exe` (lleva `russh` embebido).
 
@@ -96,7 +96,78 @@ sudo tetherctl --config ./tether.toml setup \
 | **Protocolo en el cable (SSH `russh`)** | **NO** | **El tráfico sigue siendo SSH.** Cualquier firewall o DPI con inspección de aplicación clasifica el flujo como SSH aunque use el puerto `443`. `--standard-paths` es higiene/convención de instalación, **no ofuscación de protocolo**. |
 | **Inventario, NAC/802.1X, EDR y cuenta web** | **NO** | Un equipo nuevo en la red sigue requiriendo puerto habilitado/802.1X/NAC según la política de TI, el EDR registra procesos y las credenciales del portal objetivo deben ser legítimas y autorizadas. |
 
-> **Advertencia y trabajo futuro:** `--standard-paths` ordena y endurece la instalación conforme a estándares del SO; no convierte al endpoint en invisible ni elude controles corporativos. Capacidades fuera de alcance en `v0.5.2`: capa de transporte TLS/WebSocket (`stunnel`/`wstunnel`, denominada opcionalmente *"Nivel 2 — TLS wrapping"*), renombrado del binario compilado en `Cargo.toml`, y `auto_disconnect_minutes`.
+> **Advertencia y trabajo futuro:** `--standard-paths` ordena y endurece la instalación conforme a estándares del SO; no convierte al endpoint en invisible ni elude controles corporativos. Capacidades fuera de alcance en `v0.5.6`: capa de transporte TLS/WebSocket (`stunnel`/`wstunnel`), renombrado del binario compilado en `Cargo.toml`, y `auto_disconnect_minutes`.
+
+---
+
+## Acceso de mantenimiento acotado a la conexión (principio de mínimo privilegio)
+
+Cuando un equipo remoto del laboratorio (como Linux Mint en sede remota o Windows en campo) sufre un problema local que impide levantar el túnel o el canal de control (por ejemplo un `lockfile` huérfano, `state/<perfil>.json` corrupto, `known_hosts` desactualizado o disco lleno de logs), **no necesitas darle acceso `root` completo ni abrir shell en JSON-RPC**.
+
+El patrón sigue la filosofía **"Just enough administration para reparar la conexión"**: `tetherctl` continúa siendo exclusivamente `-N` sin shell ni exec en RPC, y el mantenimiento del equipo queda aislado por el sistema operativo:
+
+### 1. En Linux Mint (`scripts/setup_maint_ssh.sh` + `tetherctl-edit-config`)
+```bash
+sudo bash scripts/setup_maint_ssh.sh \
+  --service-name tetherctl-lab1 \
+  --authorized-key /tmp/maint_admin.pub
+```
+- Crea un usuario sin contraseña **`maint`** (fuera de `sudo`/`wheel`), endurecido en `sshd` (`PasswordAuthentication no`, `AllowTcpForwarding no`, `X11Forwarding no`, `PermitTunnel no`).
+- Instala **`/etc/sudoers.d/tether-maint`** (`0440`, validado con `visudo -c`) con reglas explícitamente acotadas por ruta exacta de `${DATA_DIR}` y `/run/tetherctl/`, comentadas una por una.
+- Instala el wrapper **`/usr/local/bin/tetherctl-edit-config`** que baja privilegios durante la edición (`nano --restricted` sin escape a shell), crea `.bak` y **valida automáticamente con `tetherctl doctor --skip-network --json`** antes de aceptar el cambio.
+- Para desinstalar dejando el sistema limpio: `sudo bash scripts/setup_maint_ssh.sh --uninstall --remove-user`.
+
+| Qué SÍ permite a `maint` | Qué EXCLUYE explícitamente |
+| --- | --- |
+| `systemctl status/is-active/restart/stop/start <svc>.service` y `journalctl -u <svc>.service` | `sudo bash`, `sudo su`, `sudo -i`, shell `root` libre |
+| `ip`, `ss -tlnp`, `nmcli device status`, `tetherctl doctor/status/diag/repair/rotate-log` | `ls`/`cat`/`grep`/`tail` sobre `/home/*`, `/root/*` o `/etc/passwd` |
+| `ls -la`, `stat`, `du -sh` solo sobre `state/`, `state/diag/`, `logs/`, `keys/`, `/run/tetherctl/` | Editores directos (`nano`, `vim`, `vi`, `visudo`) que permiten `:!sh` |
+| `mv` solo de `known_hosts`, `state/*.json`, `state/diag/*.json`, `*.lock` a `.bak` | `rm -rf` sobre directorios completos (ej. `rm -rf /var/lib/*/state/`) |
+| `rm -f` solo de `*.lock`, `*.json.bak`, `known_hosts(.bak)`, `tetherctl.log.1..3`, `diag/*.json` | `apt`, `dnf`, `pip`, `systemctl edit`, `daemon-reload`, `ssh`/`scp` |
+| Edición validada solo de `tether.toml` y `override.conf` vía `sudo tetherctl-edit-config` | Modificar directivas `ExecStart=` / `User=` en `override.conf` |
+
+#### Casos de uso concretos (recuperación paso a paso)
+1. **Cambió la huella SSH del VPS tras recrearlo (`known_hosts`):**
+   ```bash
+   sudo mv /var/lib/tetherctl-lab1/known_hosts /var/lib/tetherctl-lab1/known_hosts.bak
+   # o bien usando el comando nativo:
+   sudo tetherctl --config /var/lib/tetherctl-lab1/tether.toml repair --reset-known-hosts --yes
+   sudo systemctl restart tetherctl-lab1.service
+   ```
+2. **Un `lockfile` huérfano impide arrancar tras un corte de energía:**
+   ```bash
+   sudo tetherctl --config /var/lib/tetherctl-lab1/tether.toml repair --yes
+   # o manualmente: sudo rm -f /run/tetherctl/*.lock /var/lib/tetherctl-lab1/state/*.lock
+   sudo systemctl restart tetherctl-lab1.service
+   ```
+3. **El estado JSON quedó corrupto:**
+   ```bash
+   sudo mv /var/lib/tetherctl-lab1/state/<perfil>.json /var/lib/tetherctl-lab1/state/<perfil>.json.bak
+   sudo systemctl restart tetherctl-lab1.service
+   ```
+4. **Los logs crecieron más de lo previsto:**
+   ```bash
+   sudo tetherctl --config /var/lib/tetherctl-lab1/tether.toml rotate-log
+   sudo rm -f /var/lib/tetherctl-lab1/logs/tetherctl.log.1 /var/lib/tetherctl-lab1/logs/tetherctl.log.2 /var/lib/tetherctl-lab1/logs/tetherctl.log.3
+   ```
+5. **Necesitas cambiar `local_bind` o `health_url` sin riesgo de romper `tether.toml`:**
+   ```bash
+   sudo tetherctl-edit-config /var/lib/tetherctl-lab1/tether.toml
+   sudo systemctl restart tetherctl-lab1.service
+   ```
+
+### 2. En Windows (`tetherctl remote` + JEA `scripts/setup_maint_jea.ps1`)
+- **Vía principal:** usar los verbos nativos sin shell de `tetherctl` (`remote doctor`, `remote diag`, `remote network`, `remote probe-target`, `remote logs`, `remote set-local-bind`, `remote forget-host-key`, `remote restart-profile`), que funcionan de forma nativa sobre el canal `:9010`.
+- **Fallback para archivos locales acotados (JEA — Just Enough Administration):** Windows no tiene `sudo`; `scripts/setup_maint_jea.ps1` registra una sesión PowerShell en modo **`ConstrainedLanguage`** (`RunAsVirtualAccount`) para la cuenta local `maint` con solo 8 cmdlets acotados a `C:\ProgramData\<service-name>\` (`Get-TetherStateFiles`, `Get-TetherLogTail`, `Backup-TetherFile`, `Remove-TetherTempFile` sin `-Recurse`, `Invoke-TetherRepair`, `Invoke-TetherRotateLog`, `Get-TetherServiceStatus`, `Restart-TetherServiceTask`). Ver [Capítulo 6](docs/06-runbooks-escenarios.md) y [Capítulo 7](docs/07-cloud-costos-y-seguridad.md).
+
+### 3. Comandos nuevos (`v0.5.6`) y propuestas técnicas para `v0.6.0`
+- **Ya implementados en `v0.5.6`:**
+  - `tetherctl repair [--profile <p>] [--reset-known-hosts] [--dry-run] [--yes] [--json]`: reparación local en 1 paso (elimina `.lock` de PIDs muertos, respalda `.json` corruptos a `.json.bak`, corrige inconsistencias entre `state/<p>.json` y `state/agent.json`, y opcionalmente resetea `known_hosts` con `.bak`).
+  - `tetherctl rotate-log [--json]`: fuerza rotación inmediata de `logs/tetherctl.log` con permisos `0600`.
+- **Propuestas documentadas para `v0.6.0` (sobre el canal RPC de `tetherctl`, sin shell):**
+  - Verbos RPC acotados exclusivamente a `resolve_base_data_dir()`: `remote files-ls`, `remote file-show`, `remote file-backup`, `remote file-restore` y `remote file-delete` (solo `.bak` y `.lock` huérfanos).
+  - Verbos RPC `remote repair` y `remote rotate-log` para ejecutar la reparación de estado/logs desde la TUI con doble confirmación y registro en `audit.log`.
+  - Indicador visual de *drift* en el panel **`Estado del Enlace y VPS`** cuando `state/<perfil>.json` y `state/agent.json` difieran.
 
 ---
 
@@ -106,7 +177,7 @@ Ejecuta `tetherctl` sin argumentos. Si todavía no existe `tether.toml`, abre au
 
 ```text
 ╭──────────────────────────────────────────────────────────────────╮╭────────────────────────────────────╮
-│ tetherctl v0.5.5  Perfil: lab-http · 2026-12-18 14:20:08 UTC     ││ Controlador · 1/1 OK · 2s          │
+│ tetherctl v0.5.6  Perfil: lab-http · 2026-12-18 14:20:08 UTC     ││ Controlador · 1/1 OK · 2s          │
 │                   · VPS: <VPS_IP>:8080 (pers.) · Salud:  OK 200  ││ (o ⠋ Conectando attach... / Toast) │
 ╰──────────────────────────────────────────────────────────────────╯╰────────────────────────────────────╯
 ╭─ ▶ Perfiles ───────────────────╮╭─ Estado del Enlace y VPS ────────────────────────────────────────────╮
@@ -162,15 +233,18 @@ tether-ctl/
 ├── scripts/
 │   ├── install.sh                  # Instalador verificado SHA-256 para Linux x86_64
 │   ├── install.ps1                 # Instalador verificado SHA-256 para Windows x86_64 (PowerShell)
+│   ├── setup_maint_ssh.sh          # Configura usuario maint acotado + /etc/sudoers.d/tether-maint (Linux)
+│   ├── tetherctl-edit-config.sh    # Wrapper restringido que valida tether.toml con doctor antes de guardar
+│   ├── setup_maint_jea.ps1         # Endpoint PowerShell JEA ConstrainedLanguage para mantenimiento (Windows)
 │   └── validate_deployment.sh      # Checklist pre-despliegue de 12 puntos (--standard-paths, Linux)
 ├── docs/                           # Manual por capítulos (01–09) para humanos y agentes de IA
 ├── src/                            # Código fuente Rust (cli, config, ssh, supervisor, agent, remote, rpc, diag, setup, cloud, health, report, service, tui)
-├── tether.toml.example             # Plantilla comentada v0.5.2 ([cloud], [agent], [diag], [endpoints], [profiles])
+├── tether.toml.example             # Plantilla comentada ([cloud], [agent], [diag], [endpoints], [profiles])
 ├── AGENTS.md                       # Instrucciones y checklist obligatorio para agentes de IA
 ├── MEMORY.md                       # Memoria persistente de arquitectura, decisiones y pitfalls CI
-├── CHANGELOG.md                    # Historial de versiones (v0.1.0 – v0.5.5)
+├── CHANGELOG.md                    # Historial de versiones (v0.1.0 – v0.5.6)
 ├── LICENSE                         # Licencia MIT
-└── Cargo.toml                      # Crate binario tetherctl v0.5.5 (edición Rust 2024)
+└── Cargo.toml                      # Crate binario tetherctl v0.5.6 (edición Rust 2024)
 ```
 
 Distribuido bajo licencia **[MIT](LICENSE)**.

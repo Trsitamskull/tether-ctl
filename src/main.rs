@@ -59,7 +59,8 @@ use crate::setup::{
 use crate::supervisor::{
     CheckStatus, ProfileRuntimeState, RotatingLogWriter, SanitizedError, StateStore, TunnelState,
     clean_local_state, effective_control_channel_connected, format_duration, load_or_default_state,
-    resolve_effective_profile, run_attach, run_doctor, run_supervisor, validate_profile_for_up,
+    repair_profile, resolve_effective_profile, rotate_default_log_now, run_attach, run_doctor,
+    run_supervisor, validate_profile_for_up,
 };
 
 #[tokio::main]
@@ -372,6 +373,68 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 println!("Archivos locales eliminados ({}):", removed.len());
                 for p in removed {
                     println!("  - {}", p.display());
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::RotateLog { json } => {
+            let rep = rotate_default_log_now()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else if rep.rotated {
+                println!(
+                    "Log rotado: {} ({} bytes) -> {}",
+                    rep.log_path,
+                    rep.previous_bytes,
+                    rep.backup_path.as_deref().unwrap_or("-")
+                );
+            } else {
+                println!(
+                    "No había archivo de log activo en {}; no se rotó nada.",
+                    rep.log_path
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Repair {
+            profile,
+            reset_known_hosts,
+            dry_run,
+            yes,
+            json,
+        } => {
+            let cfg = Config::load(&cli.config)?;
+            let (name, prof) = cfg.get_profile(profile.as_deref())?;
+            let apply = !dry_run && yes;
+            let rep = repair_profile(name, prof, reset_known_hosts, apply)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                let mode_lbl = if rep.dry_run {
+                    "VISTA PREVIA (sin cambios)"
+                } else {
+                    "APLICADO"
+                };
+                println!("Reparación local para '{}' [{mode_lbl}]:", rep.profile);
+                if rep.findings.is_empty() {
+                    println!("  [OK] No se encontraron anomalías en estado, lockfiles ni agente.");
+                } else {
+                    for f in &rep.findings {
+                        println!("  [{}] {}: {}", f.severity.to_uppercase(), f.kind, f.detail);
+                    }
+                }
+                if !rep.actions_taken.is_empty() {
+                    println!("Acciones aplicadas:");
+                    for a in &rep.actions_taken {
+                        println!("  - {a}");
+                    }
+                } else if rep.dry_run && !rep.findings.is_empty() {
+                    println!("Nota: pasa `--yes` (sin `--dry-run`) para aplicar las correcciones.");
+                }
+                for step in &rep.suggested_next_steps {
+                    println!("Siguiente paso: {step}");
                 }
             }
             Ok(ExitCode::SUCCESS)

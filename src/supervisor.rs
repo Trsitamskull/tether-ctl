@@ -395,7 +395,6 @@ impl StateStore {
         }
     }
 
-    #[cfg(test)]
     pub fn with_dir(dir: PathBuf) -> Self {
         Self { dir }
     }
@@ -1949,6 +1948,331 @@ pub fn clean_local_state_in_dir(
     Ok(removed)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogRotateReport {
+    pub rotated: bool,
+    pub log_path: String,
+    pub previous_bytes: u64,
+    pub backup_path: Option<String>,
+}
+
+/// Immediately rotate `path` (`log -> log.1 -> log.2 -> log.3`) and create a fresh `0600` file.
+pub fn rotate_log_file_now(path: &Path) -> Result<LogRotateReport> {
+    if !path.exists() {
+        return Ok(LogRotateReport {
+            rotated: false,
+            log_path: path.display().to_string(),
+            previous_bytes: 0,
+            backup_path: None,
+        });
+    }
+    let previous_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    for idx in (1..=MAX_LOG_ROTATIONS).rev() {
+        let src = if idx == 1 {
+            path.to_path_buf()
+        } else {
+            PathBuf::from(format!("{}.{}", path.display(), idx - 1))
+        };
+        let dst = PathBuf::from(format!("{}.{}", path.display(), idx));
+        if src.exists() {
+            fs::rename(&src, &dst).with_context(|| {
+                format!("No se pudo rotar {} -> {}", src.display(), dst.display())
+            })?;
+        }
+    }
+    crate::diag::atomic_write_0600(path, b"")?;
+    Ok(LogRotateReport {
+        rotated: true,
+        log_path: path.display().to_string(),
+        previous_bytes,
+        backup_path: Some(format!("{}.1", path.display())),
+    })
+}
+
+/// Immediately rotate the active `logs/tetherctl.log` file.
+pub fn rotate_default_log_now() -> Result<LogRotateReport> {
+    rotate_log_file_now(&log_file_path())
+}
+
+/// Remove entries matching `host` (or `[host]:port`) from `kh_path`, optionally writing `.bak`.
+pub fn strip_host_from_known_hosts(
+    kh_path: &Path,
+    host: &str,
+    write_backup: bool,
+) -> Result<usize> {
+    if !kh_path.exists() {
+        return Ok(0);
+    }
+    let raw = fs::read_to_string(kh_path)
+        .with_context(|| format!("No se pudo leer {}", kh_path.display()))?;
+    let bracket_prefix = format!("[{host}]:");
+    let mut kept = Vec::new();
+    let mut removed = 0usize;
+    for line in raw.lines() {
+        let first_field = line.split_whitespace().next().unwrap_or("");
+        let matches = first_field
+            .split(',')
+            .any(|tok| tok.eq_ignore_ascii_case(host) || tok.starts_with(&bracket_prefix));
+        if matches {
+            removed += 1;
+        } else {
+            kept.push(line);
+        }
+    }
+    if removed == 0 {
+        return Ok(0);
+    }
+    if write_backup {
+        let bak_path = PathBuf::from(format!("{}.bak", kh_path.display()));
+        crate::diag::atomic_write_0600(&bak_path, raw.as_bytes())?;
+    }
+    let next_body = if kept.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", kept.join("\n"))
+    };
+    crate::diag::atomic_write_0600(kh_path, next_body.as_bytes())?;
+    Ok(removed)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepairFinding {
+    pub kind: String,
+    pub severity: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepairReport {
+    pub profile: String,
+    pub dry_run: bool,
+    pub healthy_after: bool,
+    pub findings: Vec<RepairFinding>,
+    pub actions_taken: Vec<String>,
+    pub suggested_next_steps: Vec<String>,
+}
+
+/// Diagnose and optionally repair local connection state for `profile_name` inside `base_dir`:
+/// - stale lockfiles (`state/<p>.lock` whose PID is dead)
+/// - corrupt runtime JSON (`state/<p>.json` -> backed up to `.json.bak`)
+/// - state drift against live PIDs and `state/agent.json`
+/// - optional `known_hosts` reset (with `.bak`)
+pub fn repair_profile_in_dir(
+    base_dir: &Path,
+    profile_name: &str,
+    profile: &ProfileConfig,
+    reset_known_hosts: bool,
+    apply: bool,
+) -> Result<RepairReport> {
+    let state_dir = base_dir.join("state");
+    let store = StateStore::with_dir(state_dir.clone());
+    let lock_path = store.lock_path(profile_name);
+    let state_path = store.state_path(profile_name);
+
+    let mut findings = Vec::new();
+    let mut actions_taken = Vec::new();
+    let mut suggested_next_steps = Vec::new();
+
+    // 1. Stale PID lockfile detection.
+    if lock_path.exists() {
+        let raw_pid = fs::read_to_string(&lock_path).unwrap_or_default();
+        let pid_opt = raw_pid.trim().parse::<u32>().ok();
+        match pid_opt {
+            Some(pid) if is_pid_alive(pid) => {
+                findings.push(RepairFinding {
+                    kind: "live_lockfile".to_string(),
+                    severity: "info".to_string(),
+                    detail: format!(
+                        "Lockfile activo {} pertenece a PID vivo {pid}; no se toca.",
+                        lock_path.display()
+                    ),
+                });
+            }
+            _ => {
+                findings.push(RepairFinding {
+                    kind: "stale_lockfile".to_string(),
+                    severity: "warn".to_string(),
+                    detail: format!(
+                        "Lockfile huérfano detectado en {} (PID muerto o inválido).",
+                        lock_path.display()
+                    ),
+                });
+                if apply {
+                    fs::remove_file(&lock_path).with_context(|| {
+                        format!("No se pudo eliminar lockfile {}", lock_path.display())
+                    })?;
+                    actions_taken.push(format!(
+                        "Eliminado lockfile huérfano {}",
+                        lock_path.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. Corrupt JSON detection & atomic backup, plus state-vs-agent drift checks.
+    let agent_state = crate::agent::AgentStateStore::new(state_dir).load_state();
+    if state_path.exists() {
+        match fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<ProfileRuntimeState>(&s).ok())
+        {
+            None => {
+                let bak_path = PathBuf::from(format!("{}.bak", state_path.display()));
+                findings.push(RepairFinding {
+                    kind: "corrupt_profile_state".to_string(),
+                    severity: "error".to_string(),
+                    detail: format!(
+                        "Archivo de estado corrupto o ilegible: {}",
+                        state_path.display()
+                    ),
+                });
+                if apply {
+                    fs::rename(&state_path, &bak_path).with_context(|| {
+                        format!(
+                            "No se pudo respaldar {} -> {}",
+                            state_path.display(),
+                            bak_path.display()
+                        )
+                    })?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&bak_path, fs::Permissions::from_mode(0o600));
+                    }
+                    actions_taken.push(format!(
+                        "Respaldado estado corrupto a {} para reinicialización limpia",
+                        bak_path.display()
+                    ));
+                }
+            }
+            Some(mut st) => {
+                let mut needs_save = false;
+                let any_alive = st.supervisor_pid.is_some_and(is_pid_alive)
+                    || st.tunnel_pid.is_some_and(is_pid_alive);
+                if st.state != TunnelState::Stopped && !any_alive {
+                    findings.push(RepairFinding {
+                        kind: "dead_pid_state_drift".to_string(),
+                        severity: "warn".to_string(),
+                        detail: format!(
+                            "Estado marcaba '{}' pero sus PIDs ({:?}/{:?}) ya no viven.",
+                            st.state, st.supervisor_pid, st.tunnel_pid
+                        ),
+                    });
+                    if apply {
+                        st.state = TunnelState::Stopped;
+                        st.supervisor_pid = None;
+                        st.tunnel_pid = None;
+                        st.updated_at = Utc::now();
+                        needs_save = true;
+                        actions_taken.push(format!(
+                            "Normalizado estado de '{profile_name}' a 'stopped' sin PIDs huérfanos"
+                        ));
+                    }
+                }
+                if let Some(ref ag) = agent_state
+                    && st.control_channel_connected != ag.connected
+                {
+                    findings.push(RepairFinding {
+                        kind: "agent_channel_drift".to_string(),
+                        severity: "warn".to_string(),
+                        detail: format!(
+                            "Inconsistencia: perfil reportaba control_channel_connected={} pero agent.json tiene {}.",
+                            st.control_channel_connected, ag.connected
+                        ),
+                    });
+                    if apply {
+                        st.control_channel_connected = ag.connected;
+                        st.updated_at = Utc::now();
+                        needs_save = true;
+                        actions_taken.push(format!(
+                            "Sincronizado control_channel_connected={} con state/agent.json",
+                            ag.connected
+                        ));
+                    }
+                }
+                if st.restart_count >= 5 {
+                    findings.push(RepairFinding {
+                        kind: "high_restart_count".to_string(),
+                        severity: "warn".to_string(),
+                        detail: format!(
+                            "Reintentos acumulados altos (restart_count={}); revisa conectividad o VPS.",
+                            st.restart_count
+                        ),
+                    });
+                    suggested_next_steps.push(format!(
+                        "Ejecuta `tetherctl doctor --profile {profile_name}` y revisa logs recientes."
+                    ));
+                }
+                if apply && needs_save {
+                    store.save_state(&st)?;
+                }
+            }
+        }
+    }
+
+    // 3. Optional known_hosts reset for this profile's SSH host.
+    if reset_known_hosts {
+        let kh_path = profile.expanded_known_hosts()?;
+        if kh_path.exists() {
+            findings.push(RepairFinding {
+                kind: "known_hosts_reset".to_string(),
+                severity: "info".to_string(),
+                detail: format!(
+                    "Se limpiarán entradas de '{}' en {} (con respaldo .bak).",
+                    profile.ssh_host,
+                    kh_path.display()
+                ),
+            });
+            if apply {
+                let removed = strip_host_from_known_hosts(&kh_path, &profile.ssh_host, true)?;
+                actions_taken.push(format!(
+                    "Eliminadas {removed} entrada(s) de '{}' en {} (backup .bak creado)",
+                    profile.ssh_host,
+                    kh_path.display()
+                ));
+            }
+        }
+    }
+
+    if !actions_taken.is_empty() {
+        suggested_next_steps.push(
+            "Reinicia el servicio (ej. `sudo systemctl restart <servicio>.service` o `Restart-ScheduledTask`)."
+                .to_string(),
+        );
+    }
+
+    let unresolved_problems = findings
+        .iter()
+        .any(|f| f.severity == "error" || (f.severity == "warn" && f.kind != "high_restart_count"));
+    let healthy_after = apply || !unresolved_problems;
+
+    Ok(RepairReport {
+        profile: profile_name.to_string(),
+        dry_run: !apply,
+        healthy_after,
+        findings,
+        actions_taken,
+        suggested_next_steps,
+    })
+}
+
+/// Diagnose and repair local connection state in the configured base data directory.
+pub fn repair_profile(
+    profile_name: &str,
+    profile: &ProfileConfig,
+    reset_known_hosts: bool,
+    apply: bool,
+) -> Result<RepairReport> {
+    repair_profile_in_dir(
+        &resolve_base_data_dir(),
+        profile_name,
+        profile,
+        reset_known_hosts,
+        apply,
+    )
+}
+
 /// Validate SSH key existence (when `identity_file` is explicitly configured) before launching supervisor.
 pub fn validate_profile_for_up(profile: &ProfileConfig) -> Result<()> {
     if let Some(identity) = profile.expanded_identity_file()?
@@ -2503,6 +2827,125 @@ mod tests {
         assert_eq!(tok_chk_ok.status, CheckStatus::Pass);
         assert!(!tok_chk_ok.detail.contains(secret));
         assert!(rep_ok.checks.iter().any(|c| c.name == "known_hosts"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rotate_log_file_now_rotates_and_sets_0600() {
+        let tmp = std::env::temp_dir().join(format!("tetherctl-rotnow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let log_path = tmp.join("tetherctl.log");
+        fs::write(&log_path, "linea log vieja\n").unwrap();
+        let rep = rotate_log_file_now(&log_path).unwrap();
+        assert!(rep.rotated);
+        assert!(rep.previous_bytes > 0);
+        assert!(tmp.join("tetherctl.log.1").exists());
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), "");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn repair_profile_cleans_stale_lock_backs_up_corrupt_state_and_reconciles_dead_pid() {
+        let tmp = std::env::temp_dir().join(format!("tetherctl-repair-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let state_dir = tmp.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let kh_path = tmp.join("known_hosts");
+        fs::write(
+            &kh_path,
+            "[203.0.113.10]:8080 ssh-ed25519 AAAA\n[198.51.100.2]:22 ssh-ed25519 BBBB\n",
+        )
+        .unwrap();
+
+        let prof = ProfileConfig {
+            mode: TunnelMode::Reverse,
+            ssh_host: "203.0.113.10".to_string(),
+            ssh_port: 8080,
+            tunnel_port: None,
+            tunnel_ports: vec![8080, 443],
+            ssh_user: "root".to_string(),
+            identity_file: None,
+            local_bind: "172.31.75.151:80".to_string(),
+            remote_bind: "127.0.0.1:9000".to_string(),
+            health_url: None,
+            check_interval_secs: 60,
+            max_failures: 3,
+            keepalive_jitter_secs: 15,
+            proxy_command: None,
+            backend: SshBackend::Russh,
+            known_hosts_file: Some(kh_path.display().to_string()),
+            cloud_ttl_hours: 0,
+            auto_destroy_on_stop: false,
+            max_cost_usd: None,
+            label_prefix: "tether".to_string(),
+            cloud_region: None,
+            cloud_plan: None,
+            cloud_os: None,
+            remote_agent: None,
+            duckdns_domain: None,
+        };
+
+        let store = StateStore::with_dir(state_dir.clone());
+        fs::write(store.lock_path("lab-rev"), "999999999\n").unwrap();
+        fs::write(store.state_path("lab-rev"), "{corrupt-json").unwrap();
+
+        let dry = repair_profile_in_dir(&tmp, "lab-rev", &prof, true, false).unwrap();
+        assert!(dry.dry_run);
+        assert!(store.lock_path("lab-rev").exists());
+        assert!(store.state_path("lab-rev").exists());
+        assert!(dry.findings.iter().any(|f| f.kind == "stale_lockfile"));
+        assert!(dry.findings.iter().any(|f| f.kind == "corrupt_profile_state"));
+
+        let applied = repair_profile_in_dir(&tmp, "lab-rev", &prof, true, true).unwrap();
+        assert!(!applied.dry_run);
+        assert!(applied.healthy_after);
+        assert!(!store.lock_path("lab-rev").exists());
+        assert!(!store.state_path("lab-rev").exists());
+        assert!(state_dir.join("lab-rev.json.bak").exists());
+        assert!(tmp.join("known_hosts.bak").exists());
+        let kh_after = fs::read_to_string(&kh_path).unwrap();
+        assert!(!kh_after.contains("203.0.113.10"));
+        assert!(kh_after.contains("198.51.100.2"));
+
+        // Scenario 2: dead PID + agent.json drift reconciliation.
+        let ag_store = crate::agent::AgentStateStore::new(state_dir.clone());
+        ag_store
+            .save_state(&crate::agent::AgentRuntimeState {
+                name: "endpoint-test".to_string(),
+                listen: "127.0.0.1:9010".to_string(),
+                control_port: 9010,
+                ssh_host: "203.0.113.10".to_string(),
+                active_ssh_port: Some(8080),
+                connected: true,
+                pid: Some(std::process::id()),
+                last_error: None,
+                updated_at: Utc::now(),
+            })
+            .unwrap();
+        let mut stale_state = load_or_default_state(&store, "lab-rev", &prof);
+        stale_state.state = TunnelState::Running;
+        stale_state.supervisor_pid = Some(999_999_999);
+        stale_state.control_channel_connected = false;
+        store.save_state(&stale_state).unwrap();
+
+        let rec = repair_profile_in_dir(&tmp, "lab-rev", &prof, false, true).unwrap();
+        assert!(rec.findings.iter().any(|f| f.kind == "dead_pid_state_drift"));
+        assert!(rec.findings.iter().any(|f| f.kind == "agent_channel_drift"));
+        let after_st = store.load_state("lab-rev").unwrap();
+        assert_eq!(after_st.state, TunnelState::Stopped);
+        assert!(after_st.supervisor_pid.is_none());
+        assert!(after_st.control_channel_connected);
 
         let _ = fs::remove_dir_all(&tmp);
     }

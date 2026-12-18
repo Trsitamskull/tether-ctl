@@ -520,10 +520,28 @@ tetherctl attach --profile lab-http --wait --timeout 120
 curl -v http://127.0.0.1:<LOCAL_BIND_PORT>/visionweb/login.php
 ```
 
-#### Prioridad de diagnóstico en 3 niveles y Salvavidas USB offline
-1. **Nivel 1 — Canal de control vivo:** usa **`D`** / **`g`** / **`E`** en TUI (o `remote doctor/diag` + `set-local-bind` + `reload-config`).
-2. **Nivel 2 — Canal caído, VPS alcanzable:** entra al VPS y revisa `ss -tlnp | grep <CONTROL_PORT>` para confirmar si el Linux salió o quedó retenido en la sede.
-3. **Nivel 3 — Sin canal ni salida (Salvavidas físico USB):** al recuperar el equipo, en los primeros 5 minutos ejecuta:
+#### Prioridad de diagnóstico en 3 niveles, mantenimiento acotado (`maint`/JEA) y Salvavidas USB offline
+1. **Nivel 1 — Canal de control vivo:** usa **`D`** / **`g`** / **`E`** en TUI (o `remote doctor/diag/network/probe-target` + `set-local-bind` + `reload-config`).
+2. **Nivel 2 — Canal caído, VPS alcanzable:** entra al VPS y revisa `ss -tlnp | grep -E '<REMOTE_BIND_PORT>|<CONTROL_PORT>'` para confirmar si el equipo salió o si hay sesiones `sshd-session` zombis (requiere `ClientAliveInterval 15` / `ClientAliveCountMax 3`).
+3. **Nivel 2B — Acceso de mantenimiento acotado a la conexión (sin root completo):**
+   - **En Linux Mint preconfigurado:** antes de enviar el equipo, instala el usuario restringido **`maint`** (sin acceso a `/home/*`, sin `rm -rf` ni editores directos):
+     ```bash
+     sudo bash scripts/setup_maint_ssh.sh \
+       --service-name tetherctl-lab1 \
+       --authorized-key /tmp/maint_admin.pub
+     ```
+     Expón opcionalmente el puerto SSH local (`22`) por un **perfil `reverse` separado** hacia el VPS. Si en campo falla `known_hosts`, queda un `.lock` huérfano, se corrompe un `.json` o necesitas ajustar `tether.toml`:
+     ```bash
+     # Lockfile / estado / drift en 1 comando:
+     sudo tetherctl --config /var/lib/tetherctl-lab1/tether.toml repair --yes
+     # Si recreaste el VPS y cambió su host key:
+     sudo tetherctl --config /var/lib/tetherctl-lab1/tether.toml repair --reset-known-hosts --yes
+     # Editar tether.toml con validación automática (hace backup .bak y corre doctor --skip-network):
+     sudo tetherctl-edit-config /var/lib/tetherctl-lab1/tether.toml
+     sudo systemctl restart tetherctl-lab1.service
+     ```
+   - **En Windows:** la vía principal es `tetherctl remote ...`; como respaldo acotado de archivos local, ejecuta como Administrador `scripts/setup_maint_jea.ps1 -ServiceName TetherCtl-Agent -DataDir C:\ProgramData\tetherctl-agent` para habilitar el endpoint PowerShell **JEA (`ConstrainedLanguage`)**.
+4. **Nivel 3 — Sin canal ni salida (Salvavidas físico USB):** al recuperar el equipo, en los primeros 5 minutos ejecuta:
    ```bash
    sudo tetherctl --config /etc/tetherctl/tether.toml diag show --profile lab-remote-linux --latest
    sudo tetherctl --config /etc/tetherctl/tether.toml diag collect --profile lab-remote-linux --reason manual

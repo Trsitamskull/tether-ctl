@@ -50,6 +50,36 @@ pub enum Commands {
         yes: bool,
     },
 
+    /// Fuerza la rotación inmediata de logs/tetherctl.log (.log -> .log.1..3) con permisos 0600
+    RotateLog {
+        /// Emite resultado en JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Diagnostica y repara estado local de conexión (lockfiles huérfanos, JSON corrupto, drift y known_hosts)
+    Repair {
+        /// Nombre del perfil en tether.toml (se auto-detecta si solo hay uno)
+        #[arg(short, long, env = "TETHER_PROFILE")]
+        profile: Option<String>,
+
+        /// Respalda known_hosts (.bak) y elimina entradas viejas del host SSH del perfil
+        #[arg(long)]
+        reset_known_hosts: bool,
+
+        /// Solo diagnostica e informa qué acciones tomaría sin modificar archivos
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Confirma la aplicación de cambios locales
+        #[arg(long)]
+        yes: bool,
+
+        /// Emite reporte en JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Abre la interfaz TUI interactiva a pantalla completa
     Tui {
         /// Filtrar por un único perfil

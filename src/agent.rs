@@ -63,6 +63,10 @@ pub struct AgentStateStore {
 }
 
 impl AgentStateStore {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
     pub fn default_store() -> Self {
         Self {
             dir: default_state_dir(),
@@ -1465,40 +1469,16 @@ async fn handle_forget_host_key(
             serde_json::json!({ "host": host, "removed_lines": 0 }),
         );
     }
-    let raw = match fs::read_to_string(&kh_path) {
-        Ok(s) => s,
-        Err(e) => return RpcResponse::err(id, ERR_OP_FAILED, sanitize_text(&e.to_string())),
-    };
-
-    let bracket_prefix = format!("[{host}]:");
-    let mut kept = Vec::new();
-    let mut removed = 0usize;
-    for line in raw.lines() {
-        let first_field = line.split_whitespace().next().unwrap_or("");
-        let matches = first_field.split(',').any(|tok| {
-            tok.eq_ignore_ascii_case(host) || tok.starts_with(&bracket_prefix)
-        });
-        if matches {
-            removed += 1;
-        } else {
-            kept.push(line);
-        }
+    match crate::supervisor::strip_host_from_known_hosts(&kh_path, host, false) {
+        Ok(removed) => RpcResponse::ok(
+            id,
+            serde_json::json!({
+                "host": host,
+                "removed_lines": removed,
+            }),
+        ),
+        Err(e) => RpcResponse::err(id, ERR_OP_FAILED, sanitize_text(&e.to_string())),
     }
-    let next_body = if kept.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", kept.join("\n"))
-    };
-    if let Err(e) = crate::diag::atomic_write_0600(&kh_path, next_body.as_bytes()) {
-        return RpcResponse::err(id, ERR_OP_FAILED, sanitize_text(&e.to_string()));
-    }
-    RpcResponse::ok(
-        id,
-        serde_json::json!({
-            "host": host,
-            "removed_lines": removed,
-        }),
-    )
 }
 
 async fn handle_destroy_cloud(id: Value, params: &Value, ctx: &AgentContext) -> RpcResponse {

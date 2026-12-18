@@ -1,4 +1,4 @@
-# Capítulo 9 — Manual Maestro para Agentes de IA y Automatización (`tetherctl v0.5.5`)
+# Capítulo 9 — Manual Maestro para Agentes de IA y Automatización (`tetherctl v0.5.6`)
 
 > **Propósito:** documento técnico autocontenido, determinista e inequívoco para que cualquier **agente de IA**, orquestador o ingeniero de operaciones pueda **instalar, preconfigurar, operar, diagnosticar, remediar, asistir en TUI, validar, auditar y desmontar** `tetherctl` en **Linux (`x86_64`)** y **Windows (`x86_64`)** — así como mantener su código fuente cumpliendo CI estricta — sin necesidad de inspeccionar `src/`.
 >
@@ -12,7 +12,7 @@
 2. [Instalación exhaustiva (`v0.5.2`) y estándares FHS/ProgramData (`setup --standard-paths`)](#2-instalación-exhaustiva-v052-y-estándares-fhsprogramdata-setup---standard-paths)
 3. [Esquema completo de `tether.toml` (`deny_unknown_fields`), variables `TETHER_*` y precedencia](#3-esquema-completo-de-tethertoml-deny_unknown_fields-variables-tether_-y-precedencia)
 4. [Catálogo completo de comandos CLI y contratos exactos `--json`](#4-catálogo-completo-de-comandos-cli-y-contratos-exactos---json)
-5. [Referencia completa de la TUI (`v0.5.5`) — Paneles, 27 comandos de Paleta y Modales](#5-referencia-completa-de-la-tui-v055--paneles-27-comandos-de-paleta-y-modales)
+5. [Referencia completa de la TUI (`v0.5.6`) — Paneles, 27 comandos de Paleta y Modales](#5-referencia-completa-de-la-tui-v056--paneles-27-comandos-de-paleta-y-modales)
 6. [Protocolo JSON-RPC 2.0 completo (22 métodos) y contratos en disco (`0600`)](#6-protocolo-json-rpc-20-completo-22-métodos-y-contratos-en-disco-0600)
 7. [Playbooks completos de laboratorio, despliegue a ciegas, `1 Interno -> N Externos` y troubleshooting](#7-playbooks-completos-de-laboratorio-despliegue-a-ciegas-1-interno---n-externos-y-troubleshooting)
 8. [Arquitectura de módulos (`src/` y `scripts/`), invariantes de seguridad y guía para agentes desarrolladores](#8-arquitectura-de-módulos-src-y-scripts-invariantes-de-seguridad-y-guía-para-agentes-desarrolladores)
@@ -323,6 +323,8 @@ Todo bloque en [`src/config.rs`](../src/config.rs) usa `#[serde(deny_unknown_fie
 | `tetherctl doctor -p <p> [--skip-network\|--offline] [--json]` | Checks: `config`, `identity_file`, `agent_token_file` (si aplica), `known_hosts`, `dns`, `ssh_tcp` (`tunnel_ports`), `ssh_banner`, `dns_internal`/`reverse_target` (en `reverse`), `health_url`, `cloud_state` | Preflight online o pre-entrega offline (`--skip-network --json`) |
 | `tetherctl report -p <p> [--out file.md] [--json file.json] [--no-probe] [--pru-id ID]` | Reporte auditable con `session_started_at`, `effective_uptime`, `reconnect_count`, `tunnel_port_active`, `sanitized_payload_sha256` y `registro_pruebas_row` | Evidencia técnica |
 | `tetherctl clean [-p P] [--all] [--yes]` | Borra `state/<p>.json`, `state/cloud-<p>.json` y logs antiguos rotados (no toca cloud) | Limpieza al desmontar |
+| `tetherctl repair [-p P] [--reset-known-hosts] [--dry-run] [--yes] [--json]` | Limpia `state/<p>.lock` huérfanos (PID muerto), respalda `.json` corruptos a `.json.bak`, reconcilia PIDs muertos + `agent.json` drift y resetea `known_hosts` opcionalmente | Recuperación local 1-click tras cortes |
+| `tetherctl rotate-log [--json]` | Rota `logs/tetherctl.log` → `.log.1..3` y crea nuevo archivo `0600` | Liberar o rotar log en mantenimiento |
 | `tetherctl install-service [-p P\|--agent] [--watchdog] [--service-name N] [--system] [--dry-run] [--print-xml] [--force] [--yes] [--json]` | Instala unidad `systemd` (`ExecStartPre=-` multi-puerto; activa `loginctl enable-linger $USER` automáticamente si es usuario Linux) o Windows Task Scheduler XML (`S4U` con `--system`). Bloquea `-p P` si `P` está en `[agent].profiles` con `-32002` + `hint` salvo `--force` | Persistencia en endpoint y en controlador |
 | `tetherctl uninstall-service [-p P\|--agent] [--watchdog] [--service-name N] [--system]` | Para, deshabilita y borra servicio/tarea (incluyendo `override.conf` en Linux) | Desmontaje limpio |
 
@@ -438,7 +440,7 @@ Si omites `-e/--endpoint` en `remote`, resuelve `profile.remote_agent` (o el ún
 
 ---
 
-## 5. Referencia completa de la TUI (`v0.5.5`) — Paneles, 27 comandos de Paleta y Modales
+## 5. Referencia completa de la TUI (`v0.5.6`) — Paneles, 27 comandos de Paleta y Modales
 
 Especificación exacta de [`src/tui.rs`](../src/tui.rs) cuando un agente guía a un humano en terminal:
 
@@ -686,20 +688,33 @@ sudo scripts/validate_deployment.sh --service-name tetherctl-lab1 --json
 
 ---
 
-### Árbol de diagnóstico en 3 niveles, Salvavidas USB y Desmontaje limpio
+### Árbol de diagnóstico en 4 niveles, Mantenimiento acotado (`maint`/JEA), Salvavidas USB y Propuestas `v0.6.0`
 
 1. **Nivel 1 — Canal de control vivo (`remote status` responde):**
    - Ejecuta `remote doctor`, `remote probe-target`, `remote network`, `remote logs --tail 80`.
    - Aplica remediación exacta con `allow_remote_admin = true` y `--yes` (`set-local-bind`, `set-profile-option`, `reload-config`, `forget-host-key`, `restart-profile`, `restart-agent`, `install-service`).
 2. **Nivel 2 — Canal caído, acceso SSH administrativo al VPS disponible:**
    - En el VPS: `ss -tlnp | grep -E '9000|9010'` y `sshd -T | grep -i clientalive`. Si hay sesión zombi reteniendo puertos, matar ese `sshd-session` puntual y corregir `ClientAliveInterval 15`.
-3. **Nivel 3 — Sin canal ni salida (Salvavidas físico USB al recuperar el equipo):**
+3. **Nivel 2B — Acceso de mantenimiento acotado al estado de conexión (`maint` en Linux / JEA en Windows):**
+   - **Instalación en Linux Mint:** `sudo bash scripts/setup_maint_ssh.sh --service-name <N> [--authorized-key <pub>]`. Crea usuario `maint` sin shell root, `/etc/sudoers.d/tether-maint` (`0440`, validado con `visudo -c`), `98-tether-maint.conf` (`sshd`) y wrapper `/usr/local/bin/tetherctl-edit-config`. Desinstalación: `--uninstall [--remove-user]`.
+   - **Contratos para agentes operando vía `maint`:**
+     - Inspección: `sudo ls -la /var/lib/<N>/state/` | `logs/` | `keys/`, `sudo stat ...`, `sudo du -sh ...`, `sudo journalctl -u <N>.service -n 100 --no-pager`.
+     - Reparación atómica nativa: `sudo tetherctl --config /var/lib/<N>/tether.toml repair [--reset-known-hosts] --yes` (o `--dry-run --json`), `sudo tetherctl --config /var/lib/<N>/tether.toml rotate-log`.
+     - Backup/borrado manual acotado: `sudo mv /var/lib/<N>/known_hosts ...bak`, `sudo mv /var/lib/<N>/state/<p>.json ...bak`, `sudo rm -f /run/tetherctl/*.lock`, `sudo rm -f /var/lib/<N>/logs/tetherctl.log.1`.
+     - Edición de `tether.toml` / `override.conf`: **únicamente** `sudo tetherctl-edit-config <ruta>` (valida con `doctor --skip-network --json` y revierte si falla). Nunca intentar `nano`/`vim` directos ni rutas fuera de `${DATA_DIR}/tether.toml`.
+   - **Equivalente Windows:** priorizar RPC `tetherctl remote *`; como fallback de archivos usar JEA (`scripts/setup_maint_jea.ps1 -ServiceName TetherCtl-Agent`, modo `ConstrainedLanguage`).
+4. **Nivel 3 — Sin canal ni salida (Salvavidas físico USB al recuperar el equipo):**
    ```bash
    sudo TETHER_DATA_DIR=/var/lib/tetherctl-lab1 tetherctl --config /var/lib/tetherctl-lab1/tether.toml diag show --latest --json
    sudo TETHER_DATA_DIR=/var/lib/tetherctl-lab1 tetherctl --config /var/lib/tetherctl-lab1/tether.toml diag export --out /media/usb/diag-lab1.tar.gz
    # En equipo de análisis:
    tetherctl diag import --in /media/usb/diag-lab1.tar.gz --json
    ```
+
+#### Propuestas técnicas documentadas para `v0.6.0` (backlog RPC de reparación acotada)
+- Verbos JSON-RPC acotados a `resolve_base_data_dir()` (sin shell): `files_ls`, `file_show` (sanitizado, nunca `keys/` ni `agent.token`), `file_backup`, `file_restore`, `file_delete` (solo `.bak` y `.lock` huérfanos), `repair` y `rotate_log` remotos.
+- CLI `tetherctl remote files-ls|file-show|file-backup|file-restore|file-delete|repair|rotate-log` con `--yes` obligatorio y auditoría en `state/audit.log`.
+- Indicador visual de *drift* entre `state/<p>.json` y `state/agent.json` en la tarjeta **`Estado del Enlace y VPS`** de la TUI.
 
 #### Desmontaje limpio completo
 1. **Controladores externos:** `tetherctl --config <ctrl.toml> uninstall-service --profile <e>-local` y `clean --all --yes`.
@@ -750,6 +765,9 @@ sudo scripts/validate_deployment.sh --service-name tetherctl-lab1 --json
 scripts/
 ├── install.sh                 # Instalador verificado SHA-256 + reemplazo atómico (Linux x86_64)
 ├── install.ps1                # Instalador verificado SHA-256 + hot-replace + Defender (Windows x86_64)
+├── setup_maint_ssh.sh         # Acceso de mantenimiento acotado maint + /etc/sudoers.d/tether-maint (Linux)
+├── tetherctl-edit-config.sh   # Wrapper restringido con doctor --skip-network y rollback (Linux)
+├── setup_maint_jea.ps1        # Endpoint PowerShell JEA ConstrainedLanguage para mantenimiento (Windows)
 └── validate_deployment.sh     # Validación pre-despliegue de 12 checks FHS/ACL (--standard-paths)
 
 src/
