@@ -1,4 +1,4 @@
-# Capítulo 9 — Manual Maestro para Agentes de IA y Automatización (`tetherctl v0.5.4`)
+# Capítulo 9 — Manual Maestro para Agentes de IA y Automatización (`tetherctl v0.5.5`)
 
 > **Propósito:** documento técnico autocontenido, determinista e inequívoco para que cualquier **agente de IA**, orquestador o ingeniero de operaciones pueda **instalar, preconfigurar, operar, diagnosticar, remediar, asistir en TUI, validar, auditar y desmontar** `tetherctl` en **Linux (`x86_64`)** y **Windows (`x86_64`)** — así como mantener su código fuente cumpliendo CI estricta — sin necesidad de inspeccionar `src/`.
 >
@@ -12,7 +12,7 @@
 2. [Instalación exhaustiva (`v0.5.2`) y estándares FHS/ProgramData (`setup --standard-paths`)](#2-instalación-exhaustiva-v052-y-estándares-fhsprogramdata-setup---standard-paths)
 3. [Esquema completo de `tether.toml` (`deny_unknown_fields`), variables `TETHER_*` y precedencia](#3-esquema-completo-de-tethertoml-deny_unknown_fields-variables-tether_-y-precedencia)
 4. [Catálogo completo de comandos CLI y contratos exactos `--json`](#4-catálogo-completo-de-comandos-cli-y-contratos-exactos---json)
-5. [Referencia completa de la TUI (`v0.5.4`) — Paneles, 27 comandos de Paleta y Modales](#5-referencia-completa-de-la-tui-v054--paneles-27-comandos-de-paleta-y-modales)
+5. [Referencia completa de la TUI (`v0.5.5`) — Paneles, 27 comandos de Paleta y Modales](#5-referencia-completa-de-la-tui-v055--paneles-27-comandos-de-paleta-y-modales)
 6. [Protocolo JSON-RPC 2.0 completo (22 métodos) y contratos en disco (`0600`)](#6-protocolo-json-rpc-20-completo-22-métodos-y-contratos-en-disco-0600)
 7. [Playbooks completos de laboratorio, despliegue a ciegas, `1 Interno -> N Externos` y troubleshooting](#7-playbooks-completos-de-laboratorio-despliegue-a-ciegas-1-interno---n-externos-y-troubleshooting)
 8. [Arquitectura de módulos (`src/` y `scripts/`), invariantes de seguridad y guía para agentes desarrolladores](#8-arquitectura-de-módulos-src-y-scripts-invariantes-de-seguridad-y-guía-para-agentes-desarrolladores)
@@ -438,7 +438,7 @@ Si omites `-e/--endpoint` en `remote`, resuelve `profile.remote_agent` (o el ún
 
 ---
 
-## 5. Referencia completa de la TUI (`v0.5.4`) — Paneles, 27 comandos de Paleta y Modales
+## 5. Referencia completa de la TUI (`v0.5.5`) — Paneles, 27 comandos de Paleta y Modales
 
 Especificación exacta de [`src/tui.rs`](../src/tui.rs) cuando un agente guía a un humano en terminal:
 

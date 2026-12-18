@@ -1,6 +1,6 @@
 # `tetherctl` (`tether-ctl`)
 
-> **Utilidad CLI/TUI multiplataforma en Rust (`v0.5.4`) para administrar túneles SSH locales (`-L`) e inversos (`-R`) en infraestructura autorizada — con consola visual interactiva completa, registros estilo consola con auto-scroll inteligente, visor `diag` en español, instalación estándar FHS/hardening (`setup --standard-paths --service-name`), modo `1 Interno -> N Externos` con aislamiento `--web-only`, fallback multi-puerto en `[agent]`, instaladores verificados y control remoto vía VPS.**
+> **Utilidad CLI/TUI multiplataforma en Rust (`v0.5.5`) para administrar túneles SSH locales (`-L`) e inversos (`-R`) en infraestructura autorizada — con consola visual interactiva completa, registros estilo consola con auto-scroll inteligente, visor `diag` en español, instalación estándar FHS/hardening (`setup --standard-paths --service-name`), modo `1 Interno -> N Externos` con aislamiento `--web-only`, fallback multi-puerto en `[agent]`, instaladores verificados y control remoto vía VPS.**
 
 Funciona igual en **Linux (`x86_64`)** y **Windows (`x86_64`)** como **un único binario estático** sin Python, Node, Git Bash ni `ssh.exe` (lleva `russh` embebido).
 
@@ -106,7 +106,7 @@ Ejecuta `tetherctl` sin argumentos. Si todavía no existe `tether.toml`, abre au
 
 ```text
 ╭──────────────────────────────────────────────────────────────────╮╭────────────────────────────────────╮
-│ tetherctl v0.5.4  Perfil: lab-http · 2026-12-18 14:20:08 UTC     ││ Controlador · 1/1 OK · 2s          │
+│ tetherctl v0.5.5  Perfil: lab-http · 2026-12-18 14:20:08 UTC     ││ Controlador · 1/1 OK · 2s          │
 │                   · VPS: <VPS_IP>:8080 (pers.) · Salud:  OK 200  ││ (o ⠋ Conectando attach... / Toast) │
 ╰──────────────────────────────────────────────────────────────────╯╰────────────────────────────────────╯
 ╭─ ▶ Perfiles ───────────────────╮╭─ Estado del Enlace y VPS ────────────────────────────────────────────╮
@@ -168,9 +168,9 @@ tether-ctl/
 ├── tether.toml.example             # Plantilla comentada v0.5.2 ([cloud], [agent], [diag], [endpoints], [profiles])
 ├── AGENTS.md                       # Instrucciones y checklist obligatorio para agentes de IA
 ├── MEMORY.md                       # Memoria persistente de arquitectura, decisiones y pitfalls CI
-├── CHANGELOG.md                    # Historial de versiones (v0.1.0 – v0.5.4)
+├── CHANGELOG.md                    # Historial de versiones (v0.1.0 – v0.5.5)
 ├── LICENSE                         # Licencia MIT
-└── Cargo.toml                      # Crate binario tetherctl v0.5.4 (edición Rust 2024)
+└── Cargo.toml                      # Crate binario tetherctl v0.5.5 (edición Rust 2024)
 ```
 
 Distribuido bajo licencia **[MIT](LICENSE)**.

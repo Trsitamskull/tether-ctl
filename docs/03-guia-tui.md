@@ -6,11 +6,11 @@ Al ejecutar **`tetherctl`** sin argumentos (o **`tetherctl tui`**), entras en la
 
 ---
 
-## 1. Anatomía de la pantalla (`v0.5.4`)
+## 1. Anatomía de la pantalla (`v0.5.5`)
 
 ```text
 ╭──────────────────────────────────────────────────────────────────╮╭────────────────────────────────────╮
-│ tetherctl v0.5.4  Perfil: lab-http · 2026-12-18 14:20:08 UTC     ││ Controlador · 1/1 OK · 2s          │
+│ tetherctl v0.5.5  Perfil: lab-http · 2026-12-18 14:20:08 UTC     ││ Controlador · 1/1 OK · 2s          │
 │                   · VPS: <VPS_IP>:8080 (pers.) · Salud:  OK 200  ││ (o ⠋ Conectando attach... / Toast) │
 ╰──────────────────────────────────────────────────────────────────╯╰────────────────────────────────────╯
 ╭─ ▶ Perfiles ───────────────────╮╭─ Estado del Enlace y VPS ────────────────────────────────────────────╮

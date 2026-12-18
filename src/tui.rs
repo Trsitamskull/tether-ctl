@@ -4303,8 +4303,10 @@ fn strip_level_prefix(s: &str) -> Option<(&'static str, &str)> {
         ("TRACE", "TRACE"),
     ] {
         let len = kw.len();
-        if trimmed.len() >= len && trimmed[..len].eq_ignore_ascii_case(kw) {
-            let after = &trimmed[len..];
+        if let Some(head) = trimmed.get(..len)
+            && head.eq_ignore_ascii_case(kw)
+        {
+            let after = trimmed.get(len..).unwrap_or("");
             if after.is_empty()
                 || after.starts_with(char::is_whitespace)
                 || after.starts_with(':')
@@ -4329,9 +4331,9 @@ fn extract_log_sort_key(raw: &str) -> String {
         && b.get(10) == Some(&b'T')
         && b.get(13) == Some(&b':')
         && b.get(16) == Some(&b':')
+        && let (Some(core), Some(tail)) = (token.get(..19), token.get(19..))
     {
-        let core = &token[..19];
-        let frac = token[19..].trim_end_matches('Z').trim_start_matches('.');
+        let frac = tail.trim_end_matches('Z').trim_start_matches('.');
         return format!("{core}.{frac:0<6}");
     }
     String::new()
@@ -4488,11 +4490,13 @@ fn format_log_line_for_tui(raw: &str) -> (Option<String>, &'static str, String) 
         && rest.as_bytes().get(9) == Some(&b']')
         && rest.as_bytes().get(3) == Some(&b':')
         && rest.as_bytes().get(6) == Some(&b':')
+        && let (Some(time_slice), Some(after)) = (rest.get(1..9), rest.get(10..))
     {
-        ts = Some(rest[1..9].to_string());
-        rest = rest[10..].trim_start();
-    } else if let Some(split_idx) = rest.find(char::is_whitespace) {
-        let token = &rest[..split_idx];
+        ts = Some(time_slice.to_string());
+        rest = after.trim_start();
+    } else if let Some(split_idx) = rest.find(char::is_whitespace)
+        && let (Some(token), Some(after)) = (rest.get(..split_idx), rest.get(split_idx..))
+    {
         let b = token.as_bytes();
         if b.len() >= 19
             && b.get(4) == Some(&b'-')
@@ -4500,9 +4504,10 @@ fn format_log_line_for_tui(raw: &str) -> (Option<String>, &'static str, String) 
             && b.get(10) == Some(&b'T')
             && b.get(13) == Some(&b':')
             && b.get(16) == Some(&b':')
+            && let Some(time_slice) = token.get(11..19)
         {
-            ts = Some(token[11..19].to_string());
-            rest = rest[split_idx..].trim_start();
+            ts = Some(time_slice.to_string());
+            rest = after.trim_start();
         }
     }
 
@@ -6238,6 +6243,25 @@ mod tests {
     }
 
     #[test]
+    fn format_log_line_for_tui_handles_multibyte_spanish_accents_without_panic() {
+        let samples = [
+            "2026-12-18T14:20:59.229699Z  INFO Sesión SSH autenticada (-N, sin shell) mode=local ssh_host=149.28.100.218 ssh_port=8080",
+            "2026-12-18T14:20:59Z INFO Túnel local (-L) activo local_bind=127.0.0.1:8080 remote_bind=127.0.0.1:9000",
+            "2026-12-18T14:20:58Z INFO Señal de cierre recibida; cerrando sesión SSH local",
+            "Conexión OK",
+            "óóóóó",
+            "áéíóúñ",
+        ];
+        for raw in samples {
+            let (_ts, _lvl, msg) = format_log_line_for_tui(raw);
+            assert!(!msg.is_empty());
+        }
+        let (_ts, lvl, msg) = format_log_line_for_tui(samples[0]);
+        assert_eq!(lvl, "INFO");
+        assert!(msg.contains("Sesión SSH autenticada con VPS 149.28.100.218:8080"));
+    }
+
+    #[test]
     fn log_console_autoscroll_pauses_on_scroll_up_and_resumes_at_bottom() {
         // Following at the bottom: new logs keep shifting window to the newest bottom lines.
         let (s0, e0, f0) = compute_log_window(20, 6, true, 0);
@@ -6379,5 +6403,272 @@ mod tests {
         let (msg_stop, color_stop) = build_link_diagnosis(&view_stopped, None);
         assert!(msg_stop.contains("detenido"));
         assert_eq!(color_stop, Color::DarkGray);
+    }
+
+    #[test]
+    fn tui_draw_ui_and_modals_render_without_panic_on_spanish_data() {
+        use crate::config::EndpointConfig;
+        use crate::diag::{HostInfo, NetworkSnapshot, ServiceSnapshot};
+        use crate::health::HealthResult;
+        use crate::supervisor::DoctorCheck;
+        use ratatui::backend::TestBackend;
+
+        let now = Utc::now();
+        let prof_cfg = ProfileConfig {
+            mode: TunnelMode::Local,
+            ssh_host: "203.0.113.10".to_string(),
+            ssh_port: 8080,
+            tunnel_port: None,
+            tunnel_ports: vec![8080, 443],
+            ssh_user: "root".to_string(),
+            identity_file: Some("~/.ssh/id_ed25519".to_string()),
+            local_bind: "127.0.0.1:8080".to_string(),
+            remote_bind: "127.0.0.1:9000".to_string(),
+            health_url: Some("http://127.0.0.1:8080/visionweb/login.php".to_string()),
+            check_interval_secs: 20,
+            max_failures: 3,
+            keepalive_jitter_secs: 0,
+            proxy_command: None,
+            backend: SshBackend::Russh,
+            known_hosts_file: None,
+            cloud_ttl_hours: 0,
+            auto_destroy_on_stop: false,
+            max_cost_usd: None,
+            label_prefix: "tether".to_string(),
+            cloud_region: None,
+            cloud_plan: None,
+            cloud_os: None,
+            remote_agent: Some("guajira".to_string()),
+            duckdns_domain: None,
+        };
+        let mut profiles_map = BTreeMap::new();
+        profiles_map.insert("guajira-local".to_string(), prof_cfg.clone());
+        let mut endpoints_map = BTreeMap::new();
+        endpoints_map.insert(
+            "guajira".to_string(),
+            EndpointConfig {
+                vps_host: "203.0.113.10".to_string(),
+                vps_port: 8080,
+                vps_user: "root".to_string(),
+                identity_file: Some("~/.ssh/id_ed25519".to_string()),
+                control_port: 9010,
+                token_env: "TETHER_AGENT_TOKEN".to_string(),
+                known_hosts_file: None,
+            },
+        );
+        endpoints_map.insert(
+            "valledupar".to_string(),
+            EndpointConfig {
+                vps_host: "203.0.113.10".to_string(),
+                vps_port: 8080,
+                vps_user: "root".to_string(),
+                identity_file: Some("~/.ssh/id_ed25519".to_string()),
+                control_port: 9011,
+                token_env: "TETHER_AGENT_TOKEN".to_string(),
+                known_hosts_file: None,
+            },
+        );
+        let cfg = Config {
+            profiles: profiles_map,
+            endpoints: endpoints_map,
+            ..Config::default()
+        };
+
+        let runtime = ProfileRuntimeState {
+            profile: "guajira-local".to_string(),
+            mode: TunnelMode::Local,
+            local_bind: prof_cfg.local_bind.clone(),
+            remote_bind: prof_cfg.remote_bind.clone(),
+            ssh_host: prof_cfg.ssh_host.clone(),
+            ssh_port: 8080,
+            active_tunnel_port: Some(8080),
+            control_channel_connected: false,
+            remote_endpoint_name: Some("guajira".to_string()),
+            state: TunnelState::Running,
+            supervisor_pid: Some(240741),
+            tunnel_pid: Some(240742),
+            started_at: Some(now),
+            session_ended_at: None,
+            updated_at: now,
+            restart_count: 0,
+            consecutive_failures: 0,
+            last_health: Some(HealthResult {
+                checked_at: now,
+                url: "http://127.0.0.1:8080/visionweb/login.php".to_string(),
+                reachable: true,
+                http_status: Some(200),
+                status_text: Some("OK".to_string()),
+                latency_ms: 140,
+                headers: BTreeMap::new(),
+                error: None,
+            }),
+            latency_history: vec![120, 140, 130, 220],
+            recent_errors: Vec::new(),
+        };
+
+        let mut remote_statuses = BTreeMap::new();
+        remote_statuses.insert(
+            "guajira".to_string(),
+            RemoteEndpointStatus {
+                connected: true,
+                state_label: "running".to_string(),
+                pid: Some(24788),
+                uptime: "3h 50m".to_string(),
+                http_status: "200".to_string(),
+            },
+        );
+        remote_statuses.insert(
+            "valledupar".to_string(),
+            RemoteEndpointStatus {
+                connected: false,
+                state_label: "DESCONECTADO".to_string(),
+                pid: None,
+                uptime: "-".to_string(),
+                http_status: "-".to_string(),
+            },
+        );
+
+        let mut list_state = ListState::default();
+        list_state.select(Some(0));
+        let mut endpoint_list_state = ListState::default();
+        endpoint_list_state.select(Some(0));
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = AppState {
+            config_path: PathBuf::from("tether.toml"),
+            cfg,
+            filter_profile: None,
+            refresh_secs: 2,
+            profiles: vec![ProfileView {
+                name: "guajira-local".to_string(),
+                config: prof_cfg,
+                runtime,
+                cloud: None,
+            }],
+            list_state,
+            endpoint_list_state,
+            agent_state: None,
+            remote_statuses,
+            remote_poll_inflight: false,
+            focus: FocusPanel::Profiles,
+            log_filter: LogLevelFilter::All,
+            log_search: String::new(),
+            searching_logs: false,
+            log_scroll: 0,
+            log_follow: true,
+            log_viewport_height: 6,
+            app_logs: Vec::new(),
+            file_logs: vec![
+                "[2m2026-12-18T14:20:58.676165Z[0m [32m INFO[0m Señal de cierre recibida; cerrando sesión SSH local".to_string(),
+                "[2m2026-12-18T14:20:58.834135Z[0m [32m INFO[0m Túnel iniciado y bajo supervisión [3mprofile[0m[2m=[0mguajira-local [3mpid[0m[2m=[0mSome(240741) [3mmode[0m[2m=[0mlocal [3mssh_host[0m[2m=[0m203.0.113.10 [3mssh_port[0m[2m=[0m8080 [3mlocal_bind[0m[2m=[0m127.0.0.1:8080 [3mremote_bind[0m[2m=[0m127.0.0.1:9000".to_string(),
+                "[2m2026-12-18T14:20:59.229699Z[0m [32m INFO[0m Sesión SSH autenticada (-N, sin shell) [3mmode[0m[2m=[0mlocal [3mssh_host[0m[2m=[0m203.0.113.10 [3mssh_port[0m[2m=[0m8080".to_string(),
+                "[2m2026-12-18T14:20:59.229865Z[0m [32m INFO[0m Túnel local (-L) activo [3mlocal_bind[0m[2m=[0m127.0.0.1:8080 [3mremote_bind[0m[2m=[0m127.0.0.1:9000".to_string(),
+                "2026-12-18T14:21:00Z WARN  Conexión lenta en prueba".to_string(),
+            ],
+            logs_cleared_at: 0,
+            busy_label: None,
+            toast: None,
+            throbber_state: ThrobberState::default(),
+            modal: None,
+            tx,
+        };
+        app.push_app_log("TUI lista.");
+        app.push_app_log_level("ERROR", "Fallo simulado de prueba");
+
+        let buffer_to_text = |term: &Terminal<TestBackend>| -> String {
+            let buf = term.backend().buffer();
+            let mut out = String::new();
+            for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    if let Some(cell) = buf.cell((x, y)) {
+                        out.push_str(cell.symbol());
+                    }
+                }
+                out.push('\n');
+            }
+            out
+        };
+
+        for (w, h) in [(140u16, 40u16), (90u16, 26u16)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            for panel in [
+                FocusPanel::Profiles,
+                FocusPanel::Endpoints,
+                FocusPanel::Cloud,
+                FocusPanel::Tunnels,
+                FocusPanel::Logs,
+            ] {
+                app.focus = panel;
+                terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
+            }
+            let rendered = buffer_to_text(&terminal);
+            assert!(rendered.contains("Estado del Enlace y VPS"));
+            assert!(rendered.contains("Auto-scroll"));
+            assert!(rendered.contains("Sesión SSH autenticada"));
+            assert!(!rendered.contains("[2m"));
+            assert!(!rendered.contains("[0m"));
+
+            app.log_follow = false;
+            app.log_scroll = 0;
+            terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
+            let paused = buffer_to_text(&terminal);
+            assert!(paused.contains("PAUSADO"));
+            app.log_follow = true;
+        }
+
+        let snap = Box::new(DiagSnapshot {
+            timestamp: "2026-12-18T14:32:58Z".to_string(),
+            profile: "guajira-local".to_string(),
+            mode: TunnelMode::Local,
+            reason: "manual".to_string(),
+            tetherctl_version: env!("CARGO_PKG_VERSION").to_string(),
+            config_sha256: Some("abc".to_string()),
+            host: HostInfo {
+                hostname: "fedora-ctrl".to_string(),
+                os: "Fedora Linux".to_string(),
+                kernel: "6.8".to_string(),
+                uptime_secs: Some(600),
+            },
+            checks: vec![DoctorCheck {
+                name: "dhcp".to_string(),
+                status: CheckStatus::Pass,
+                detail: "wlp2s0 UP 192.168.0.31/24 fe80::1/64".to_string(),
+            }],
+            network: NetworkSnapshot {
+                links: vec!["wlp2s0 UP".to_string()],
+                addrs: vec!["wlp2s0 UP 192.168.0.31/24".to_string()],
+                ..Default::default()
+            },
+            services: ServiceSnapshot {
+                service_status: vec!["active (running)".to_string()],
+                ..Default::default()
+            },
+            logs_tail: vec!["[2m2026-12-18T14:20:59Z[0m [32m INFO[0m Sesión SSH autenticada mode=local ssh_host=203.0.113.10 ssh_port=8080".to_string()],
+            suggested_actions: Vec::new(),
+            summary_sha256: "1234567890abcdef".to_string(),
+            snapshot_sha256: "fedcba0987654321".to_string(),
+        });
+
+        let backend = TestBackend::new(140, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        for tab in 0..4 {
+            app.modal = Some(ModalKind::DiagViewer {
+                title: "Snapshot Diag".to_string(),
+                snapshot: snap.clone(),
+                remote_endpoint: None,
+                active_tab: tab,
+                scroll: 0,
+            });
+            terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
+        }
+        app.modal = Some(ModalKind::DoctorResult {
+            title: "Doctor".to_string(),
+            lines: vec![("RESULTADO: TODO OK".to_string(), Color::Green)],
+            scroll: 0,
+        });
+        terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
+        app.modal = Some(ModalKind::Help);
+        terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
     }
 }

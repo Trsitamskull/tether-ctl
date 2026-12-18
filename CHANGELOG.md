@@ -2,6 +2,13 @@
 
 Todos los cambios relevantes del proyecto se documentan en este archivo.
 
+## [0.5.5] - 2026-12-18 — Hotfix panic UTF-8 en parser de logs de la TUI
+
+### Corregido
+- **Panic por corte UTF-8 (`str::get(..len)`) en `src/tui.rs`:** reemplazado slicing directo por índice de bytes en `strip_level_prefix`, `extract_log_sort_key` y `format_log_line_for_tui`. Un mensaje que empezaba por palabras con tilde en los primeros 5 bytes (como `"Sesión SSH autenticada..."`, donde `'ó'` ocupa los bytes `4..6`) provocaba panic al comparar contra `"ERROR"` (5 bytes) al abrir la TUI. Añadida prueba de regresión con cadenas multibyte en español.
+
+---
+
 ## [0.5.4] - 2026-12-18 — Registros estilo consola con auto-scroll, limpieza ANSI y diagnóstico `diag`/`doctor` en español
 
 ### Añadido y corregido
