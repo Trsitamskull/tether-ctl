@@ -354,21 +354,42 @@ pub async fn collect_host_and_network(local_bind: &str) -> (HostInfo, NetworkSna
         if net.resolv_conf.is_empty() {
             net.resolv_conf = run_cmd_lines("resolvectl", &["status"], 30).await;
         }
-        // Best-effort ethtool on first non-lo interface found in `ip -br link`.
-        if let Some(iface) = net
+        // Best-effort ethtool on preferred UP interface (fallback to first physical NIC).
+        let candidates: Vec<(&str, &str)> = net
             .links
             .iter()
-            .filter_map(|l| l.split_whitespace().next())
-            .find(|i| *i != "lo" && !i.starts_with("docker") && !i.starts_with("veth"))
+            .filter_map(|l| {
+                let mut parts = l.split_whitespace();
+                let iface = parts.next()?;
+                let state = parts.next().unwrap_or("UNKNOWN");
+                if iface == "lo" || iface.starts_with("docker") || iface.starts_with("veth") {
+                    None
+                } else {
+                    Some((iface, state))
+                }
+            })
+            .collect();
+        if let Some((iface, state)) = candidates
+            .iter()
+            .copied()
+            .find(|(_, st)| st.eq_ignore_ascii_case("UP"))
+            .or_else(|| candidates.first().copied())
         {
-            net.ethtool = run_cmd_lines("ethtool", &[iface], 25)
+            let eth_lines: Vec<String> = run_cmd_lines("ethtool", &[iface], 25)
                 .await
                 .into_iter()
                 .filter(|l| {
                     let low = l.to_ascii_lowercase();
-                    low.contains("speed:") || low.contains("duplex:") || low.contains("link detected:")
+                    low.contains("speed:")
+                        || low.contains("duplex:")
+                        || low.contains("link detected:")
                 })
                 .collect();
+            if !eth_lines.is_empty() {
+                net.ethtool
+                    .push(format!("Interfaz consultada: {iface} ({state})"));
+                net.ethtool.extend(eth_lines);
+            }
         }
         // Best-effort DHCP/802.1X journal hints (never fails if unavailable).
         net.dhcp_hints = run_cmd_lines(
@@ -483,6 +504,19 @@ async fn collect_basic_host_info() -> HostInfo {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn filter_journal_noise(lines: Vec<String>) -> Vec<String> {
+    lines
+        .into_iter()
+        .filter(|l| {
+            let trimmed = l.trim();
+            !trimmed.is_empty()
+                && !trimmed.starts_with("-- No entries --")
+                && !trimmed.starts_with("-- Journal begins")
+        })
+        .collect()
+}
+
 async fn collect_service_snapshot(
     profile_name: &str,
     profile: &crate::config::ProfileConfig,
@@ -499,25 +533,54 @@ async fn collect_service_snapshot(
     if include_system {
         #[cfg(target_os = "linux")]
         {
-            let unit = format!("tetherctl-{}.service", sanitize_profile_filename(profile_name));
-            service_status.extend(
-                run_cmd_lines("systemctl", &["status", &unit, "--no-pager"], 15).await,
-            );
-            service_status.extend(
-                run_cmd_lines(
-                    "systemctl",
-                    &["status", "tetherctl-agent.service", "--no-pager"],
-                    15,
-                )
-                .await,
-            );
-            journal_tail.extend(
-                run_cmd_lines("journalctl", &["-u", "tetherctl-agent", "-n", "40", "--no-pager"], 40)
-                    .await,
-            );
-            journal_tail.extend(
-                run_cmd_lines("journalctl", &["-u", &unit, "-n", "40", "--no-pager"], 40).await,
-            );
+            let profile_slug = sanitize_profile_filename(profile_name);
+            let profile_unit = format!("tetherctl-{profile_slug}.service");
+            for unit in [profile_unit.as_str(), "tetherctl-agent.service"] {
+                let sys_lines =
+                    run_cmd_lines("systemctl", &["status", unit, "--no-pager"], 15).await;
+                let sys_missing = sys_lines.is_empty()
+                    || sys_lines
+                        .iter()
+                        .any(|l| l.to_ascii_lowercase().contains("could not be found"));
+                if !sys_missing {
+                    service_status.push(format!("[systemd --system] {unit}"));
+                    service_status.extend(sys_lines);
+                } else {
+                    let usr_lines = run_cmd_lines(
+                        "systemctl",
+                        &["--user", "status", unit, "--no-pager"],
+                        15,
+                    )
+                    .await;
+                    let usr_missing = usr_lines.is_empty()
+                        || usr_lines
+                            .iter()
+                            .any(|l| l.to_ascii_lowercase().contains("could not be found"));
+                    if !usr_missing {
+                        service_status.push(format!("[systemd --user] {unit}"));
+                        service_status.extend(usr_lines);
+                    } else {
+                        service_status.push(format!(
+                            "Servicio {unit}: no instalado (ni --system ni --user)"
+                        ));
+                    }
+                }
+
+                let mut j_lines = filter_journal_noise(
+                    run_cmd_lines("journalctl", &["-u", unit, "-n", "30", "--no-pager"], 30).await,
+                );
+                if j_lines.is_empty() {
+                    j_lines = filter_journal_noise(
+                        run_cmd_lines(
+                            "journalctl",
+                            &["--user", "-u", unit, "-n", "30", "--no-pager"],
+                            30,
+                        )
+                        .await,
+                    );
+                }
+                journal_tail.extend(j_lines);
+            }
         }
 
         #[cfg(target_os = "windows")]

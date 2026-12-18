@@ -295,6 +295,8 @@ struct AppState {
     log_search: String,
     searching_logs: bool,
     log_scroll: usize,
+    log_follow: bool,
+    log_viewport_height: usize,
     app_logs: Vec<String>,
     file_logs: Vec<String>,
     logs_cleared_at: usize,
@@ -565,9 +567,9 @@ impl AppState {
     }
 
     fn push_app_log_level(&mut self, level: &str, msg: impl Into<String>) {
-        let ts = Utc::now().format("%H:%M:%S");
+        let ts = Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ");
         let clean = sanitize_text(&msg.into());
-        self.app_logs.push(format!("[{ts}] {level:<5} {clean}"));
+        self.app_logs.push(format!("{ts} {level:<5} {clean}"));
         if self.app_logs.len() > 200 {
             let drain = self.app_logs.len() - 200;
             self.app_logs.drain(0..drain);
@@ -586,15 +588,22 @@ impl AppState {
         } else if self.logs_cleared_at > 0 && combined.len() <= self.logs_cleared_at {
             combined.clear();
         }
-        combined
+        let mut indexed: Vec<(String, usize, String)> = combined
             .into_iter()
+            .map(|l| sanitize_text(&l))
+            .filter(|l| !l.trim().is_empty())
             .filter(|l| self.log_filter.matches(l))
             .filter(|l| {
                 self.log_search.is_empty()
                     || l.to_ascii_lowercase()
                         .contains(&self.log_search.to_ascii_lowercase())
             })
-            .collect()
+            .enumerate()
+            .map(|(idx, line)| (extract_log_sort_key(&line), idx, line))
+            .collect();
+        // Order oldest events first and newest events at the bottom (console style).
+        indexed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        indexed.into_iter().map(|(_, _, line)| line).collect()
     }
 
     fn active_tunnel_count(&self) -> usize {
@@ -655,6 +664,8 @@ pub async fn run_tui(
         log_search: String::new(),
         searching_logs: false,
         log_scroll: 0,
+        log_follow: true,
+        log_viewport_height: 6,
         app_logs: Vec::new(),
         file_logs: Vec::new(),
         logs_cleared_at: 0,
@@ -867,11 +878,26 @@ fn handle_mouse(app: &mut AppState, mouse: MouseEvent) {
 
     match app.focus {
         FocusPanel::Logs => {
-            if up {
-                app.log_scroll = app.log_scroll.saturating_add(3);
+            let total = app.visible_logs().len();
+            let (follow, top) = if up {
+                apply_log_scroll_up(
+                    total,
+                    app.log_viewport_height,
+                    app.log_follow,
+                    app.log_scroll,
+                    3,
+                )
             } else {
-                app.log_scroll = app.log_scroll.saturating_sub(3);
-            }
+                apply_log_scroll_down(
+                    total,
+                    app.log_viewport_height,
+                    app.log_follow,
+                    app.log_scroll,
+                    3,
+                )
+            };
+            app.log_follow = follow;
+            app.log_scroll = top;
         }
         FocusPanel::Endpoints => {
             let len = app.endpoint_entries().len();
@@ -943,7 +969,18 @@ fn handle_key(app: &mut AppState, key: KeyEvent) -> bool {
         KeyCode::Tab => app.focus = app.focus.next(),
         KeyCode::BackTab => app.focus = app.focus.prev(),
         KeyCode::Up | KeyCode::Char('k') => match app.focus {
-            FocusPanel::Logs => app.log_scroll = app.log_scroll.saturating_add(1),
+            FocusPanel::Logs => {
+                let total = app.visible_logs().len();
+                let (follow, top) = apply_log_scroll_up(
+                    total,
+                    app.log_viewport_height,
+                    app.log_follow,
+                    app.log_scroll,
+                    1,
+                );
+                app.log_follow = follow;
+                app.log_scroll = top;
+            }
             FocusPanel::Endpoints => {
                 let len = app.endpoint_entries().len();
                 if len > 0 {
@@ -965,7 +1002,18 @@ fn handle_key(app: &mut AppState, key: KeyEvent) -> bool {
             }
         },
         KeyCode::Down | KeyCode::Char('j') => match app.focus {
-            FocusPanel::Logs => app.log_scroll = app.log_scroll.saturating_sub(1),
+            FocusPanel::Logs => {
+                let total = app.visible_logs().len();
+                let (follow, top) = apply_log_scroll_down(
+                    total,
+                    app.log_viewport_height,
+                    app.log_follow,
+                    app.log_scroll,
+                    1,
+                );
+                app.log_follow = follow;
+                app.log_scroll = top;
+            }
             FocusPanel::Endpoints => {
                 let len = app.endpoint_entries().len();
                 if len > 0 {
@@ -986,6 +1034,12 @@ fn handle_key(app: &mut AppState, key: KeyEvent) -> bool {
                 }
             }
         },
+        KeyCode::End | KeyCode::Char('G') if app.focus == FocusPanel::Logs => {
+            let total = app.visible_logs().len();
+            let vh = app.log_viewport_height.max(1);
+            app.log_follow = true;
+            app.log_scroll = total.saturating_sub(vh);
+        }
         KeyCode::Enter => {
             if let Some(name) = app.selected_profile_name().map(str::to_string) {
                 app.modal = Some(ModalKind::ProfileDetail { profile: name });
@@ -1110,6 +1164,7 @@ fn handle_key(app: &mut AppState, key: KeyEvent) -> bool {
             EndpointSelection::Remote(ep) => spawn_remote_logs_viewer(app, ep),
             EndpointSelection::Local => {
                 app.focus = FocusPanel::Logs;
+                app.log_follow = true;
                 app.log_scroll = 0;
             }
         },
@@ -1139,14 +1194,17 @@ fn handle_key(app: &mut AppState, key: KeyEvent) -> bool {
             if modifiers.contains(KeyModifiers::CONTROL) {
                 let total = app.file_logs.len() + app.app_logs.len();
                 app.logs_cleared_at = total;
+                app.log_follow = true;
                 app.log_scroll = 0;
             } else {
                 app.log_filter = app.log_filter.next();
+                app.log_follow = true;
                 app.log_scroll = 0;
             }
         }
         KeyCode::Char('/') => {
             app.focus = FocusPanel::Logs;
+            app.log_follow = true;
             app.searching_logs = true;
         }
         KeyCode::Char('?') => app.modal = Some(ModalKind::Help),
@@ -1549,7 +1607,13 @@ fn handle_modal_key(app: &mut AppState, key: KeyEvent) -> bool {
                 }
                 app.modal = Some(ModalKind::CommandPalette { query, selected });
             }
-            KeyCode::Enter => {
+            KeyCode::End | KeyCode::Char('G') if app.focus == FocusPanel::Logs => {
+            let total = app.visible_logs().len();
+            let vh = app.log_viewport_height.max(1);
+            app.log_follow = true;
+            app.log_scroll = total.saturating_sub(vh);
+        }
+        KeyCode::Enter => {
                 let filtered = filter_palette_commands(&query);
                 if let Some(cmd) = filtered.get(selected).copied() {
                     execute_palette_command(app, cmd.id);
@@ -1839,7 +1903,13 @@ fn handle_modal_key(app: &mut AppState, key: KeyEvent) -> bool {
                     validation_err,
                 });
             }
-            KeyCode::Enter => {
+            KeyCode::End | KeyCode::Char('G') if app.focus == FocusPanel::Logs => {
+            let total = app.visible_logs().len();
+            let vh = app.log_viewport_height.max(1);
+            app.log_follow = true;
+            app.log_scroll = total.saturating_sub(vh);
+        }
+        KeyCode::Enter => {
                 match apply_editor_and_save(app, &profile_name, &fields) {
                     Ok(()) => {
                         app.refresh_data();
@@ -2832,30 +2902,7 @@ fn spawn_doctor_task(app: &mut AppState, profile_name: String) {
     let tx = app.tx.clone();
     tokio::spawn(async move {
         let rep = run_doctor(&cfg_path, &cfg, &profile_name, false).await;
-        let mut lines = Vec::with_capacity(rep.checks.len() + rep.suggested_actions.len() + 4);
-        lines.push((
-            format!(
-                "Resultado general: {}",
-                if rep.ok { "OK (sin fallos)" } else { "CON ERRORES" }
-            ),
-            if rep.ok { Color::Green } else { Color::Red },
-        ));
-        lines.push((String::new(), Color::Gray));
-        for chk in rep.checks {
-            let (tag, col) = match chk.status {
-                CheckStatus::Pass => ("PASS", Color::Green),
-                CheckStatus::Warn => ("WARN", Color::Yellow),
-                CheckStatus::Fail => ("FAIL", Color::Red),
-            };
-            lines.push((format!("[{tag}] {:14} {}", chk.name, chk.detail), col));
-        }
-        if !rep.suggested_actions.is_empty() {
-            lines.push((String::new(), Color::Gray));
-            lines.push(("Acciones sugeridas:".to_string(), Color::Cyan));
-            for act in rep.suggested_actions {
-                lines.push((format!("  • {act}"), Color::Yellow));
-            }
-        }
+        let lines = format_doctor_lines(&rep);
         let _ = tx.send(TuiEvent::ShowDoctor {
             title: format!(" Doctor preflight: {profile_name} "),
             lines,
@@ -2921,28 +2968,203 @@ fn trigger_diag_export_action(app: &mut AppState) {
     }
 }
 
+fn friendly_check_label(name: &str) -> &'static str {
+    match name {
+        "config" => "Configuración",
+        "identity_file" => "Llave SSH",
+        "agent_token_file" => "Token agente",
+        "dns" => "Resolución DNS",
+        "ssh_tcp" => "Puerto SSH VPS",
+        "ssh_banner" => "Servidor SSH",
+        "known_hosts" => "Huella del VPS",
+        "health_url" => "Portal web",
+        "link" => "Tarjeta de red",
+        "dhcp" => "Dirección IP",
+        "port_conflict" => "Puerto local",
+        "target_tcp" => "Túnel activo",
+        "vps_ssh_port" => "Acceso al VPS",
+        "reverse_target" => "Destino interno",
+        "dns_internal" => "DNS interno",
+        _ => "Comprobación",
+    }
+}
+
+fn summarize_check_detail(name: &str, detail: &str) -> String {
+    let trimmed = detail.trim();
+    match name {
+        "link" => {
+            // Keep "<iface> <STATE>" and strip noisy <BROADCAST,MULTICAST,...> flags.
+            let mut parts = trimmed.split_whitespace();
+            if let (Some(iface), Some(state)) = (parts.next(), parts.next()) {
+                return format!("{iface} {state}");
+            }
+            trimmed.to_string()
+        }
+        "dhcp" => {
+            // Show interface and primary IPv4 (or first address) so IPv6 blocks don't wrap awkwardly.
+            let mut parts = trimmed.split_whitespace();
+            if let (Some(iface), Some(state)) = (parts.next(), parts.next()) {
+                let addrs: Vec<&str> = parts.collect();
+                let ipv4 = addrs.iter().copied().find(|a| a.contains('.'));
+                if let Some(ip) = ipv4 {
+                    return format!("{iface} ({state}) · IPv4 {ip}");
+                }
+                if let Some(first) = addrs.first() {
+                    return format!("{iface} ({state}) · {first}");
+                }
+            }
+            trimmed.to_string()
+        }
+        _ => trimmed.to_string(),
+    }
+}
+
+fn summarize_network_for_humans(net: &crate::diag::NetworkSnapshot) -> Vec<(String, Color)> {
+    let mut out = Vec::new();
+    let up_ifaces: Vec<(&str, String)> = net
+        .addrs
+        .iter()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let iface = parts.next()?;
+            let state = parts.next()?;
+            if iface == "lo" || !state.eq_ignore_ascii_case("UP") {
+                return None;
+            }
+            let ipv4 = parts
+                .find(|t| t.contains('.'))
+                .unwrap_or("sin IPv4")
+                .to_string();
+            Some((iface, ipv4))
+        })
+        .collect();
+
+    if let Some((iface, ipv4)) = up_ifaces.first() {
+        out.push((
+            format!("  Conexión activa: {iface} (IP {ipv4})"),
+            Color::Green,
+        ));
+    } else {
+        out.push((
+            "  Sin interfaz de red activa con dirección IP.".to_string(),
+            Color::Red,
+        ));
+    }
+
+    let gw = net.routes.iter().find_map(|r| {
+        if !r.starts_with("default ") {
+            return None;
+        }
+        let tokens: Vec<&str> = r.split_whitespace().collect();
+        tokens
+            .windows(2)
+            .find(|w| w[0] == "via")
+            .map(|w| w[1].to_string())
+    });
+    let dns = net.resolv_conf.iter().find_map(|line| {
+        line.trim()
+            .strip_prefix("nameserver ")
+            .map(|s| s.trim().to_string())
+    });
+    if gw.is_some() || dns.is_some() {
+        out.push((
+            format!(
+                "  Salida internet: puerta de enlace {} · DNS {}",
+                gw.as_deref().unwrap_or("-"),
+                dns.as_deref().unwrap_or("-")
+            ),
+            Color::White,
+        ));
+    }
+
+    let down_ifaces: Vec<&str> = net
+        .links
+        .iter()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let iface = parts.next()?;
+            let state = parts.next()?;
+            if iface != "lo" && state.eq_ignore_ascii_case("DOWN") {
+                Some(iface)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !down_ifaces.is_empty() && !up_ifaces.is_empty() {
+        out.push((
+            format!(
+                "  Nota: {} sin cable conectado (normal si usas Wi-Fi).",
+                down_ifaces.join(", ")
+            ),
+            Color::DarkGray,
+        ));
+    }
+    out
+}
+
 fn format_doctor_lines(rep: &DoctorReport) -> Vec<(String, Color)> {
-    let mut lines = Vec::with_capacity(rep.checks.len() + rep.suggested_actions.len() + 4);
-    lines.push((
-        format!(
-            "Resultado general ({}): {}",
-            rep.profile,
-            if rep.ok { "OK (sin fallos)" } else { "CON ERRORES" }
-        ),
-        if rep.ok { Color::Green } else { Color::Red },
-    ));
+    let pass_count = rep
+        .checks
+        .iter()
+        .filter(|c| c.status == CheckStatus::Pass)
+        .count();
+    let warn_count = rep
+        .checks
+        .iter()
+        .filter(|c| c.status == CheckStatus::Warn)
+        .count();
+    let fail_count = rep
+        .checks
+        .iter()
+        .filter(|c| c.status == CheckStatus::Fail)
+        .count();
+
+    let (banner, banner_col) = if fail_count > 0 {
+        (
+            format!(
+                "RESULTADO ({}): CON FALLOS ({fail_count} fallo(s), {pass_count}/{} OK)",
+                rep.profile,
+                rep.checks.len()
+            ),
+            Color::Red,
+        )
+    } else if warn_count > 0 {
+        (
+            format!(
+                "RESULTADO ({}): OK CON AVISOS ({warn_count} aviso(s), {pass_count}/{} OK)",
+                rep.profile,
+                rep.checks.len()
+            ),
+            Color::Yellow,
+        )
+    } else {
+        (
+            format!(
+                "RESULTADO ({}): TODO OK ({pass_count}/{} pruebas superadas)",
+                rep.profile,
+                rep.checks.len()
+            ),
+            Color::Green,
+        )
+    };
+
+    let mut lines = Vec::with_capacity(rep.checks.len() + rep.suggested_actions.len() + 6);
+    lines.push((banner, banner_col));
     lines.push((String::new(), Color::Gray));
     for chk in &rep.checks {
         let (tag, col) = match chk.status {
-            CheckStatus::Pass => ("PASS", Color::Green),
-            CheckStatus::Warn => ("WARN", Color::Yellow),
-            CheckStatus::Fail => ("FAIL", Color::Red),
+            CheckStatus::Pass => ("OK   ", Color::Green),
+            CheckStatus::Warn => ("AVISO", Color::Yellow),
+            CheckStatus::Fail => ("FALLO", Color::Red),
         };
-        lines.push((format!("[{tag}] {:14} {}", chk.name, chk.detail), col));
+        let label = friendly_check_label(&chk.name);
+        let detail = summarize_check_detail(&chk.name, &chk.detail);
+        lines.push((format!("[{tag}] {:16} {detail}", label), col));
     }
     if !rep.suggested_actions.is_empty() {
         lines.push((String::new(), Color::Gray));
-        lines.push(("Acciones sugeridas:".to_string(), Color::Cyan));
+        lines.push(("Qué hacer ahora:".to_string(), Color::Cyan));
         for act in &rep.suggested_actions {
             lines.push((format!("  • {act}"), Color::Yellow));
         }
@@ -2954,124 +3176,231 @@ fn build_diag_tab_lines(snap: &DiagSnapshot, tab: usize) -> Vec<(String, Color)>
     let mut lines = Vec::new();
     match tab {
         0 => {
+            let total = snap.checks.len();
+            let pass_n = snap
+                .checks
+                .iter()
+                .filter(|c| c.status == CheckStatus::Pass)
+                .count();
+            let warn_n = snap
+                .checks
+                .iter()
+                .filter(|c| c.status == CheckStatus::Warn)
+                .count();
+            let fail_n = snap
+                .checks
+                .iter()
+                .filter(|c| c.status == CheckStatus::Fail)
+                .count();
+
+            let (verdict, verdict_col) = if fail_n > 0 {
+                (
+                    format!("RESULTADO: CON FALLOS ({fail_n} fallo(s), {pass_n}/{total} OK)"),
+                    Color::Red,
+                )
+            } else if warn_n > 0 {
+                (
+                    format!("RESULTADO: OK CON AVISOS ({warn_n} aviso(s), {pass_n}/{total} OK)"),
+                    Color::Yellow,
+                )
+            } else {
+                (
+                    format!("RESULTADO: TODO OK ({pass_n}/{total} pruebas superadas)"),
+                    Color::Green,
+                )
+            };
+            lines.push((verdict, verdict_col));
             lines.push((
                 format!(
-                    "Snapshot '{}' | Host: {} | {} | reason={}",
+                    "Perfil: {} · Equipo: {} · {} · motivo: {}",
                     snap.profile, snap.host.hostname, snap.host.os, snap.reason
                 ),
                 Color::Cyan,
             ));
+            let short_ts = snap.timestamp.split('.').next().unwrap_or(&snap.timestamp);
             lines.push((
                 format!(
-                    "Timestamp: {} | v{} | SHA-256: {}...",
-                    snap.timestamp,
+                    "Fecha: {short_ts} UTC · tetherctl v{} · SHA-256: {}...",
                     snap.tetherctl_version,
-                    &snap.snapshot_sha256[..16.min(snap.snapshot_sha256.len())]
+                    &snap.snapshot_sha256[..12.min(snap.snapshot_sha256.len())]
                 ),
-                Color::Gray,
+                Color::DarkGray,
             ));
             lines.push((String::new(), Color::Gray));
             for chk in &snap.checks {
                 let (tag, col) = match chk.status {
-                    CheckStatus::Pass => ("PASS", Color::Green),
-                    CheckStatus::Warn => ("WARN", Color::Yellow),
-                    CheckStatus::Fail => ("FAIL", Color::Red),
+                    CheckStatus::Pass => ("OK   ", Color::Green),
+                    CheckStatus::Warn => ("AVISO", Color::Yellow),
+                    CheckStatus::Fail => ("FALLO", Color::Red),
                 };
-                lines.push((format!("[{tag}] {:14} {}", chk.name, chk.detail), col));
+                let label = friendly_check_label(&chk.name);
+                let detail = summarize_check_detail(&chk.name, &chk.detail);
+                lines.push((format!("[{tag}] {:16} {detail}", label), col));
             }
         }
         1 => {
+            lines.push(("── Resumen rápido de red ──".to_string(), Color::Cyan));
+            lines.extend(summarize_network_for_humans(&snap.network));
+            lines.push((String::new(), Color::Gray));
+
             let push_section = |out: &mut Vec<(String, Color)>, title: &str, items: &[String]| {
                 out.push((format!("── {title} ──"), Color::Cyan));
                 if items.is_empty() {
                     out.push(("  (sin datos capturados)".to_string(), Color::DarkGray));
                 } else {
                     for it in items {
-                        out.push((format!("  {it}"), Color::White));
+                        let col = if it.contains(" DOWN ") || it.contains("Link detected: no") {
+                            Color::DarkGray
+                        } else if it.contains(" UP ") || it.contains("Link detected: yes") {
+                            Color::Green
+                        } else {
+                            Color::White
+                        };
+                        out.push((format!("  {it}"), col));
                     }
                 }
                 out.push((String::new(), Color::Gray));
             };
-            push_section(&mut lines, "Interfaces (links)", &snap.network.links);
-            push_section(&mut lines, "Direcciones (addrs)", &snap.network.addrs);
-            push_section(&mut lines, "Rutas (routes)", &snap.network.routes);
-            push_section(&mut lines, "DNS (resolv_conf)", &snap.network.resolv_conf);
+            push_section(&mut lines, "Interfaces de red", &snap.network.links);
+            push_section(&mut lines, "Direcciones IP", &snap.network.addrs);
+            push_section(&mut lines, "Rutas de salida", &snap.network.routes);
+            push_section(&mut lines, "Servidores DNS", &snap.network.resolv_conf);
             push_section(&mut lines, "Enlace físico (ethtool)", &snap.network.ethtool);
             push_section(&mut lines, "NetworkManager (nmcli)", &snap.network.nmcli);
             push_section(&mut lines, "Pistas DHCP / 802.1X", &snap.network.dhcp_hints);
-            push_section(&mut lines, "Puertos locales LISTEN", &snap.network.listeners);
+            push_section(&mut lines, "Puertos locales en escucha", &snap.network.listeners);
         }
         2 => {
             lines.push(("── Estado del Agente y Perfil ──".to_string(), Color::Cyan));
             if let Some(ag) = &snap.services.agent_state {
+                let conn_txt = if ag.connected {
+                    "conectado"
+                } else {
+                    "desconectado"
+                };
                 lines.push((
                     format!(
-                        "  Agente '{}' | ssh_host={} | connected={} | err={}",
+                        "  Agente '{}' · VPS: {} · Canal de control: {} · Error: {}",
                         ag.name,
                         ag.ssh_host,
-                        ag.connected,
-                        ag.last_error.as_deref().unwrap_or("-")
+                        conn_txt,
+                        ag.last_error.as_deref().unwrap_or("ninguno")
                     ),
                     if ag.connected { Color::Green } else { Color::Yellow },
                 ));
             } else {
-                lines.push(("  (sin state/agent.json)".to_string(), Color::DarkGray));
+                lines.push((
+                    "  Agente local: no configurado en este equipo (modo controlador).".to_string(),
+                    Color::DarkGray,
+                ));
             }
             if let Some(pr) = &snap.services.profile_state {
+                let state_txt = match pr.state {
+                    TunnelState::Running => "activo",
+                    TunnelState::Reconnecting => "reconectando",
+                    TunnelState::Stopped => "detenido",
+                };
+                let port_txt = pr
+                    .active_tunnel_port
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "-".to_string());
                 lines.push((
                     format!(
-                        "  Perfil '{}' ({}) | state={:?} | reconexiones={} | puerto_activo={:?}",
-                        pr.profile, pr.mode, pr.state, pr.restart_count, pr.active_tunnel_port
+                        "  Perfil '{}' (modo {}) · Estado: {} · Puerto SSH: {} · Reconexiones: {}",
+                        pr.profile, pr.mode, state_txt, port_txt, pr.restart_count
                     ),
-                    Color::White,
+                    if pr.state == TunnelState::Running {
+                        Color::Green
+                    } else {
+                        Color::Yellow
+                    },
                 ));
             }
             lines.push((String::new(), Color::Gray));
-            lines.push(("── Estado Servicio OS (systemd/schtasks) ──".to_string(), Color::Cyan));
+            lines.push(("── Servicio del sistema (systemd / Windows) ──".to_string(), Color::Cyan));
             if snap.services.service_status.is_empty() {
-                lines.push(("  (sin salida de servicio)".to_string(), Color::DarkGray));
+                lines.push(("  (sin datos de servicio)".to_string(), Color::DarkGray));
             } else {
                 for l in &snap.services.service_status {
-                    lines.push((format!("  {l}"), Color::White));
+                    let col = if l.contains("active (running)") || l.contains("[systemd --") {
+                        Color::Green
+                    } else if l.contains("failed") || l.contains("inactive") {
+                        Color::Yellow
+                    } else if l.contains("no instalado") {
+                        Color::DarkGray
+                    } else {
+                        Color::White
+                    };
+                    lines.push((format!("  {l}"), col));
                 }
             }
             lines.push((String::new(), Color::Gray));
-            lines.push(("── Journal / Logs recientes sanitizados ──".to_string(), Color::Cyan));
-            for l in snap.services.journal_tail.iter().chain(snap.logs_tail.iter()) {
-                let col = if l.contains("ERROR") || l.contains("FAIL") {
-                    Color::Red
-                } else if l.contains("WARN") {
-                    Color::Yellow
-                } else {
-                    Color::Gray
-                };
-                lines.push((format!("  {l}"), col));
+            lines.push((
+                "── Registros recientes (más reciente abajo · UTC) ──".to_string(),
+                Color::Cyan,
+            ));
+            let mut raw_logs: Vec<(String, usize, String)> = snap
+                .services
+                .journal_tail
+                .iter()
+                .chain(snap.logs_tail.iter())
+                .map(|l| sanitize_text(l))
+                .filter(|l| {
+                    let tr = l.trim();
+                    !tr.is_empty() && !tr.starts_with("-- No entries --")
+                })
+                .enumerate()
+                .map(|(idx, l)| (extract_log_sort_key(&l), idx, l))
+                .collect();
+            raw_logs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            if raw_logs.is_empty() {
+                lines.push(("  (sin registros recientes)".to_string(), Color::DarkGray));
+            } else {
+                for (_, _, raw) in raw_logs {
+                    let (ts, level, msg) = format_log_line_for_tui(&raw);
+                    let col = match level {
+                        "ERROR" => Color::Red,
+                        "WARN" => Color::Yellow,
+                        _ => Color::Gray,
+                    };
+                    let ts_prefix = ts.map(|t| format!("[{t}] ")).unwrap_or_default();
+                    let lvl_short = match level {
+                        "ERROR" => "ERR",
+                        "WARN" => "WRN",
+                        "DEBUG" | "TRACE" => "DBG",
+                        _ => "INF",
+                    };
+                    lines.push((format!("  {ts_prefix}{lvl_short} {msg}"), col));
+                }
             }
         }
         _ => {
-            lines.push(("── Acciones sugeridas ──".to_string(), Color::Cyan));
+            lines.push(("── Diagnóstico y próximos pasos ──".to_string(), Color::Cyan));
             if snap.suggested_actions.is_empty() {
                 lines.push((
-                    "  Sin acciones pendientes: todas las sondas locales pasaron.".to_string(),
+                    "  Todo está sano: no necesitas hacer ningún cambio ahora.".to_string(),
                     Color::Green,
                 ));
             } else {
-                for act in &snap.suggested_actions {
-                    lines.push((format!("  • {act}"), Color::Yellow));
+                for (i, act) in snap.suggested_actions.iter().enumerate() {
+                    lines.push((format!("  {}. {act}", i + 1), Color::Yellow));
                 }
             }
             lines.push((String::new(), Color::Gray));
-            lines.push(("── Prioridad de decisión (3 niveles) ──".to_string(), Color::Cyan));
+            lines.push(("── Qué hacer según el síntoma ──".to_string(), Color::Cyan));
             lines.push((
-                "  1. Canal control vivo -> Usa [E] (Remediación remota) o `remote doctor`.".to_string(),
+                "  1. El otro equipo responde por canal de control -> Pulsa [E] para editarlo o [D] para doctor remoto."
+                    .to_string(),
                 Color::White,
             ));
             lines.push((
-                "  2. Canal caído, VPS vivo -> Verifica en VPS `ss -tlnp | grep <control_port>`.".to_string(),
+                "  2. Tu salto local dice OK pero el remoto aparece CAIDO -> El PC remoto está apagado o sin red; revisa en VPS `ss -tlnp`."
+                    .to_string(),
                 Color::White,
             ));
             lines.push((
-                "  3. Sin red (Salvavidas USB) -> Pulsa [e] para exportar .tar.gz con SHA256SUMS.".to_string(),
+                "  3. Equipo sin internet (Salvavidas USB) -> Pulsa [e] para exportar .tar.gz con SHA256SUMS y traerlo en USB."
+                    .to_string(),
                 Color::Green,
             ));
         }
@@ -3988,6 +4317,165 @@ fn strip_level_prefix(s: &str) -> Option<(&'static str, &str)> {
     None
 }
 
+fn extract_log_sort_key(raw: &str) -> String {
+    let trimmed = raw.trim_start();
+    let Some(token) = trimmed.split_whitespace().next() else {
+        return String::new();
+    };
+    let b = token.as_bytes();
+    if b.len() >= 19
+        && b.get(4) == Some(&b'-')
+        && b.get(7) == Some(&b'-')
+        && b.get(10) == Some(&b'T')
+        && b.get(13) == Some(&b':')
+        && b.get(16) == Some(&b':')
+    {
+        let core = &token[..19];
+        let frac = token[19..].trim_end_matches('Z').trim_start_matches('.');
+        return format!("{core}.{frac:0<6}");
+    }
+    String::new()
+}
+
+fn clean_kv_value(val: &str) -> String {
+    let trimmed = val.trim();
+    if let Some(inner) = trimmed.strip_prefix("Some(").and_then(|s| s.strip_suffix(')')) {
+        return inner.to_string();
+    }
+    trimmed.to_string()
+}
+
+fn parse_tracing_kv(msg: &str) -> (&str, BTreeMap<String, String>) {
+    let bytes = msg.as_bytes();
+    let mut positions: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            let mut k_start = i + 1;
+            while k_start < bytes.len() && bytes[k_start].is_ascii_whitespace() {
+                k_start += 1;
+            }
+            let mut k_end = k_start;
+            while k_end < bytes.len()
+                && (bytes[k_end].is_ascii_lowercase()
+                    || bytes[k_end].is_ascii_digit()
+                    || bytes[k_end] == b'_')
+            {
+                k_end += 1;
+            }
+            if k_end > k_start
+                && k_end < bytes.len()
+                && bytes[k_end] == b'='
+                && (bytes[k_start].is_ascii_lowercase() || bytes[k_start] == b'_')
+            {
+                let key = msg[k_start..k_end].to_string();
+                positions.push((i, k_end + 1, key));
+                i = k_end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    if positions.is_empty() {
+        return (msg.trim(), BTreeMap::new());
+    }
+
+    let prefix = msg[..positions[0].0].trim();
+    let mut map = BTreeMap::new();
+    for idx in 0..positions.len() {
+        let (_, val_start, ref key) = positions[idx];
+        let val_end = positions
+            .get(idx + 1)
+            .map(|(ws, _, _)| *ws)
+            .unwrap_or(msg.len());
+        let cleaned = clean_kv_value(&msg[val_start..val_end]);
+        map.insert(key.clone(), cleaned);
+    }
+    (prefix, map)
+}
+
+fn humanize_log_message(msg: &str) -> String {
+    let (prefix, kv) = parse_tracing_kv(msg);
+    if kv.is_empty() {
+        return msg.trim().to_string();
+    }
+
+    let get = |k: &str| kv.get(k).map(String::as_str).unwrap_or("-");
+    if prefix.starts_with("Deteniendo supervisor") {
+        return format!("Deteniendo supervisor ({})", get("profile"));
+    }
+    if prefix.starts_with("Señal de cierre recibida") {
+        return "Cerrando túnel SSH local (detención o reinicio del servicio)".to_string();
+    }
+    if prefix.starts_with("Túnel iniciado y bajo supervisión") {
+        return format!(
+            "Túnel iniciado ({} · PID {} · {} -> VPS {}:{})",
+            get("profile"),
+            get("pid"),
+            get("local_bind"),
+            get("ssh_host"),
+            get("ssh_port")
+        );
+    }
+    if prefix.starts_with("Sesión SSH autenticada") {
+        return format!(
+            "Sesión SSH autenticada con VPS {}:{} (modo {})",
+            get("ssh_host"),
+            get("ssh_port"),
+            get("mode")
+        );
+    }
+    if prefix.starts_with("Túnel local (-L) activo") {
+        return format!(
+            "Túnel local listo: tu PC {} -> VPS {}",
+            get("local_bind"),
+            get("remote_bind")
+        );
+    }
+    if prefix.starts_with("Túnel inverso (-R) activo") {
+        return format!(
+            "Túnel inverso listo: destino {} -> VPS {}",
+            get("local_bind"),
+            get("remote_bind")
+        );
+    }
+    if prefix.starts_with("Esperando a que el endpoint remoto") {
+        return format!(
+            "Esperando al equipo remoto ({} en VPS)...",
+            get("remote_bind")
+        );
+    }
+    if prefix.starts_with("Esperando backoff antes de reconectar") {
+        return format!(
+            "Reintentando conexión en {}s (intento #{})",
+            get("delay_secs"),
+            get("restarts")
+        );
+    }
+    if prefix.starts_with("Túnel caído; programando reconexión") {
+        return format!(
+            "Túnel caído ({}); se reconectará solo",
+            get("reason")
+        );
+    }
+    if prefix.starts_with("Watchdog zombie:") {
+        return format!(
+            "{} ({})",
+            prefix.trim_end_matches(';'),
+            get("profile")
+        );
+    }
+
+    let details: Vec<String> = kv.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    if prefix.is_empty() {
+        details.join(" · ")
+    } else {
+        format!("{prefix} ({})", details.join(" · "))
+    }
+}
+
 /// Normalize raw file or in-memory log lines into `(HH:MM:SS, level, clean_message)`.
 fn format_log_line_for_tui(raw: &str) -> (Option<String>, &'static str, String) {
     let clean = sanitize_text(raw);
@@ -4031,7 +4519,7 @@ fn format_log_line_for_tui(raw: &str) -> (Option<String>, &'static str, String) 
         rest = body;
     }
 
-    (ts, level, rest.trim().to_string())
+    (ts, level, humanize_log_message(rest.trim()))
 }
 
 /// Build a beginner-friendly Spanish status sentence for manual-VPS profiles.
@@ -4791,23 +5279,84 @@ fn draw_latency_sparkline(frame: &mut ratatui::Frame, app: &AppState, area: Rect
     frame.render_widget(spark, area);
 }
 
-fn draw_logs_panel(frame: &mut ratatui::Frame, app: &AppState, area: Rect) {
-    let logs = app.visible_logs();
-    let inner_height = area.height.saturating_sub(2) as usize;
-    let max_scroll = logs.len().saturating_sub(inner_height);
-    let scroll_from_bottom = app.log_scroll.min(max_scroll);
-    let end = logs.len().saturating_sub(scroll_from_bottom);
-    let start = end.saturating_sub(inner_height);
+fn compute_log_window(
+    total: usize,
+    viewport_height: usize,
+    follow: bool,
+    paused_top: usize,
+) -> (usize, usize, bool) {
+    let vh = viewport_height.max(1);
+    let max_top = total.saturating_sub(vh);
+    if follow || paused_top >= max_top {
+        (max_top, total, true)
+    } else {
+        (paused_top, (paused_top + vh).min(total), false)
+    }
+}
 
+fn apply_log_scroll_up(
+    total: usize,
+    viewport_height: usize,
+    follow: bool,
+    paused_top: usize,
+    step: usize,
+) -> (bool, usize) {
+    let vh = viewport_height.max(1);
+    let max_top = total.saturating_sub(vh);
+    if max_top == 0 {
+        return (true, 0);
+    }
+    let cur_top = if follow {
+        max_top
+    } else {
+        paused_top.min(max_top)
+    };
+    (false, cur_top.saturating_sub(step))
+}
+
+fn apply_log_scroll_down(
+    total: usize,
+    viewport_height: usize,
+    follow: bool,
+    paused_top: usize,
+    step: usize,
+) -> (bool, usize) {
+    let vh = viewport_height.max(1);
+    let max_top = total.saturating_sub(vh);
+    if follow {
+        return (true, max_top);
+    }
+    let next_top = paused_top.saturating_add(step);
+    if next_top >= max_top {
+        (true, max_top)
+    } else {
+        (false, next_top)
+    }
+}
+
+fn draw_logs_panel(frame: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
+    let logs = app.visible_logs();
+    let inner_height = (area.height.saturating_sub(2) as usize).max(1);
+    app.log_viewport_height = inner_height;
+    let (start, end, is_following) =
+        compute_log_window(logs.len(), inner_height, app.log_follow, app.log_scroll);
+    app.log_follow = is_following;
+    if !is_following {
+        app.log_scroll = start;
+    }
+
+    let visible_slice = &logs[start..end];
     let lines: Vec<Line> = if logs.is_empty() {
         vec![Line::from(Span::styled(
             "Sin registros para el filtro actual.",
             Style::default().fg(Color::DarkGray),
         ))]
     } else {
-        logs[start..end]
+        visible_slice
             .iter()
-            .map(|l| {
+            .enumerate()
+            .map(|(idx, l)| {
+                let is_newest = end == logs.len() && idx + 1 == visible_slice.len();
                 let (ts, level, msg) = format_log_line_for_tui(l);
                 let (lvl_tag, lvl_style, msg_color) = match level {
                     "ERROR" => (
@@ -4827,9 +5376,23 @@ fn draw_logs_panel(frame: &mut ratatui::Frame, app: &AppState, area: Rect) {
                         Style::default().fg(Color::DarkGray),
                         Color::DarkGray,
                     ),
-                    _ => ("INF", Style::default().fg(Color::Cyan), Color::Gray),
+                    _ => (
+                        "INF",
+                        Style::default().fg(Color::Cyan),
+                        if is_newest { Color::White } else { Color::Gray },
+                    ),
                 };
-                let mut spans = Vec::with_capacity(3);
+                let mut spans = Vec::with_capacity(4);
+                spans.push(if is_newest {
+                    Span::styled(
+                        "▶ ",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    Span::raw("  ")
+                });
                 if let Some(t) = ts {
                     spans.push(Span::styled(
                         format!("[{t}] "),
@@ -4850,15 +5413,20 @@ fn draw_logs_panel(frame: &mut ratatui::Frame, app: &AppState, area: Rect) {
     } else {
         String::new()
     };
-    let scroll_part = if scroll_from_bottom > 0 {
-        format!(" · ↑{scroll_from_bottom}")
+    let title = if is_following {
+        format!(
+            " Registros [Consola ↓ · Auto-scroll · UTC · Nivel: {}]{search_part} ",
+            app.log_filter.label()
+        )
     } else {
-        String::new()
+        format!(
+            " Registros [PAUSADO {}-{}/{} · ↓/G volver al final · Nivel: {}]{search_part} ",
+            start + 1,
+            end,
+            logs.len(),
+            app.log_filter.label()
+        )
     };
-    let title = format!(
-        " Registros [Nivel: {}]{search_part}{scroll_part} ",
-        app.log_filter.label()
-    );
 
     let paragraph = Paragraph::new(lines).block(panel_block(title, app.focus == FocusPanel::Logs));
     frame.render_widget(paragraph, area);
@@ -4973,6 +5541,7 @@ fn draw_bottom_bar(frame: &mut ratatui::Frame, app: &AppState, area: Rect) {
         ],
         FocusPanel::Logs => &[
             ("j/k", "Scroll"),
+            ("G", "Al final"),
             ("l", "Nivel"),
             ("/", "Buscar"),
             ("Ctrl+L", "Limpiar"),
@@ -5053,7 +5622,7 @@ fn draw_modal(frame: &mut ratatui::Frame, app: &AppState) {
             active_tab,
             scroll,
         } => {
-            let area = centered_rect(88, 84, frame.area());
+            let area = centered_rect(88, 86, frame.area());
             frame.render_widget(Clear, area);
             let export_hint = if remote_endpoint.is_some() {
                 "e Pull remoto"
@@ -5064,22 +5633,24 @@ fn draw_modal(frame: &mut ratatui::Frame, app: &AppState) {
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(Color::Cyan))
-                .title(format!(
-                    "{title} [1-4/Tab Pestaña | ↑/↓ Scroll | {export_hint} | y Copiar | Esc Cerrar] "
-                ));
+                .title(format!(" {title} "));
             let inner = outer.inner(area);
             frame.render_widget(outer, area);
 
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Length(2), Constraint::Min(4)])
+                .constraints([
+                    Constraint::Length(2),
+                    Constraint::Min(4),
+                    Constraint::Length(1),
+                ])
                 .split(inner);
 
             let tabs = [
-                "[1] Checks",
-                "[2] Red & DNS",
-                "[3] Servicios & Logs",
-                "[4] Acciones sugeridas",
+                "[1] Resumen",
+                "[2] Red y DNS",
+                "[3] Servicios y Logs",
+                "[4] Qué hacer",
             ];
             let tab_spans: Vec<Span> = tabs
                 .iter()
@@ -5114,6 +5685,32 @@ fn draw_modal(frame: &mut ratatui::Frame, app: &AppState) {
                 .map(|(txt, col)| Line::from(Span::styled(txt.as_str(), Style::default().fg(*col))))
                 .collect();
             frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), chunks[1]);
+
+            let range_txt = if lines.is_empty() {
+                "0/0".to_string()
+            } else {
+                format!("{}-{} de {}", safe_scroll + 1, end, lines.len())
+            };
+            let footer = Line::from(vec![
+                Span::styled(
+                    format!(" Líneas {range_txt} · "),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled("[1-4/Tab]", Style::default().fg(Color::Cyan)),
+                Span::styled(" Pestaña · ", Style::default().fg(Color::Gray)),
+                Span::styled("[↑/↓]", Style::default().fg(Color::Cyan)),
+                Span::styled(" Desplazar · ", Style::default().fg(Color::Gray)),
+                Span::styled(format!("[{export_hint}]"), Style::default().fg(Color::Cyan)),
+                Span::styled(" · ", Style::default().fg(Color::Gray)),
+                Span::styled("[y]", Style::default().fg(Color::Cyan)),
+                Span::styled(" Copiar · ", Style::default().fg(Color::Gray)),
+                Span::styled("[Esc]", Style::default().fg(Color::Cyan)),
+                Span::styled(" Cerrar", Style::default().fg(Color::Gray)),
+            ]);
+            frame.render_widget(
+                Paragraph::new(footer).style(Style::default().bg(Color::Rgb(24, 28, 36))),
+                chunks[2],
+            );
         }
         ModalKind::RemoteAdminEditor {
             endpoint,
@@ -5329,7 +5926,7 @@ fn draw_modal(frame: &mut ratatui::Frame, app: &AppState) {
                     concat!(
                         ": o Ctrl+P      : Abrir Paleta de Comandos (todas las acciones)\n",
                         "Tab / Shift+Tab : Cambiar panel (Perfiles/Endpoints/Enlace-Cloud/Túneles/Registros)\n",
-                        "↑/↓, j/k, Rueda : Navegar listas o hacer scroll en logs/modales\n",
+                        "↑/↓, j/k, Rueda : Navegar listas/modales o leer logs (G/End vuelve al final)\n",
                         "Enter           : Ver detalle completo del perfil seleccionado\n",
                         "s / a / x / S   : Start / Attach (-L) / Stop / Sesión completa\n",
                         "h / c / d / u   : Health / Crear cloud / Destruir / DuckDNS\n",
@@ -5571,9 +6168,13 @@ mod tests {
         let t1 = build_diag_tab_lines(&snap, 1);
         let t2 = build_diag_tab_lines(&snap, 2);
         let t3 = build_diag_tab_lines(&snap, 3);
+        assert!(t0.iter().any(|(l, _)| l.contains("RESULTADO: TODO OK")));
+        assert!(t0.iter().any(|(l, _)| l.contains("Tarjeta de red")));
         assert!(t0.iter().any(|(l, _)| l.contains("eth0 UP")));
+        assert!(t1.iter().any(|(l, _)| l.contains("Resumen rápido de red")));
         assert!(t1.iter().any(|(l, _)| l.contains("Interfaces")));
         assert!(t2.iter().any(|(l, _)| l.contains("active (running)")));
+        assert!(!t2.iter().any(|(l, _)| l.contains("Some(")));
         assert!(t3.iter().any(|(l, _)| l.contains("Salvavidas USB")));
     }
 
@@ -5621,6 +6222,48 @@ mod tests {
         assert_eq!(ts3.as_deref(), Some("09:05:00"));
         assert_eq!(lvl3, "WARN");
         assert_eq!(msg3, "Reintentando conexión");
+    }
+
+    #[test]
+    fn format_log_line_for_tui_strips_ansi_and_humanizes_tracing_fields() {
+        let raw = "[2m2026-12-18T14:20:58.834135Z[0m [32m INFO[0m Túnel iniciado y bajo supervisión [3mprofile[0m[2m=[0mguajira-local [3mpid[0m[2m=[0mSome(240741) [3mmode[0m[2m=[0mlocal [3mssh_host[0m[2m=[0m149.28.100.218 [3mssh_port[0m[2m=[0m8080 [3mlocal_bind[0m[2m=[0m127.0.0.1:8080 [3mremote_bind[0m[2m=[0m127.0.0.1:9000";
+        let (ts, lvl, msg) = format_log_line_for_tui(raw);
+        assert_eq!(ts.as_deref(), Some("14:20:58"));
+        assert_eq!(lvl, "INFO");
+        assert!(!msg.contains("[0m"));
+        assert!(!msg.contains("Some("));
+        assert!(msg.contains("Túnel iniciado"));
+        assert!(msg.contains("PID 240741"));
+        assert!(msg.contains("VPS 149.28.100.218:8080"));
+    }
+
+    #[test]
+    fn log_console_autoscroll_pauses_on_scroll_up_and_resumes_at_bottom() {
+        // Following at the bottom: new logs keep shifting window to the newest bottom lines.
+        let (s0, e0, f0) = compute_log_window(20, 6, true, 0);
+        assert_eq!((s0, e0, f0), (14, 20, true));
+
+        let (s1, e1, f1) = compute_log_window(25, 6, true, 0);
+        assert_eq!((s1, e1, f1), (19, 25, true));
+
+        // Scroll up 3 lines from bottom pauses auto-scroll at line 16..22.
+        let (follow, top) = apply_log_scroll_up(25, 6, true, 0, 3);
+        assert!(!follow);
+        assert_eq!(top, 16);
+
+        // Even when 5 new logs arrive (25 -> 30), paused window stays on 16..22.
+        let (s2, e2, f2) = compute_log_window(30, 6, follow, top);
+        assert_eq!((s2, e2, f2), (16, 22, false));
+
+        // Scrolling down partially stays paused.
+        let (follow2, top2) = apply_log_scroll_down(30, 6, follow, top, 3);
+        assert!(!follow2);
+        assert_eq!(top2, 19);
+
+        // Reaching bottom (max_top = 24) automatically re-enables auto-scroll.
+        let (follow3, top3) = apply_log_scroll_down(30, 6, follow2, top2, 5);
+        assert!(follow3);
+        assert_eq!(top3, 24);
     }
 
     #[test]

@@ -178,8 +178,52 @@ pub fn sanitize_text(input: &str) -> String {
     out
 }
 
+/// Strip real ANSI CSI escapes (`\x1b[...`) and orphaned SGR codes (`[0m`, `[32m`) from text.
+pub fn strip_ansi_sequences(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut last = 0;
+    let mut i = 0;
+
+    while i < len {
+        if bytes[i] == 0x1B && i + 1 < len && bytes[i + 1] == b'[' {
+            out.push_str(&input[last..i]);
+            let mut j = i + 2;
+            while j < len && (0x20..=0x3F).contains(&bytes[j]) {
+                j += 1;
+            }
+            if j < len && (0x40..=0x7E).contains(&bytes[j]) {
+                j += 1;
+            }
+            i = j;
+            last = i;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            let mut j = i + 1;
+            let mut has_digit = false;
+            while j < len && j - (i + 1) < 12 && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
+                if bytes[j].is_ascii_digit() {
+                    has_digit = true;
+                }
+                j += 1;
+            }
+            if has_digit && j < len && bytes[j] == b'm' {
+                out.push_str(&input[last..i]);
+                i = j + 1;
+                last = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&input[last..]);
+    out
+}
+
 fn redact_line(line: &str) -> String {
-    let mut result = line.to_string();
+    let mut result = strip_ansi_sequences(line);
 
     // Redact Bearer tokens (`Bearer <token>`).
     result = redact_after_keyword(&result, "bearer ");
@@ -308,6 +352,18 @@ mod tests {
 
         let url = sanitize_url("http://user:pass123@127.0.0.1:8080/login.php?token=secret#frag");
         assert_eq!(url, "http://127.0.0.1:8080/login.php");
+    }
+
+    #[test]
+    fn sanitize_text_strips_ansi_and_mangled_sgr_codes() {
+        let raw_ansi = "\x1b[2m2026-12-18T14:20:58Z\x1b[0m \x1b[32m INFO\x1b[0m OK";
+        assert_eq!(sanitize_text(raw_ansi), "2026-12-18T14:20:58Z  INFO OK");
+
+        let mangled = "[2m2026-12-18T14:20:58Z[0m [32m INFO[0m [3mprofile[0m[2m=[0mguajira-local [OK] [1] [14:20:58]";
+        assert_eq!(
+            sanitize_text(mangled),
+            "2026-12-18T14:20:58Z  INFO profile=guajira-local [OK] [1] [14:20:58]"
+        );
     }
 
     #[tokio::test]

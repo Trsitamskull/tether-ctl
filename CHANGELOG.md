@@ -2,6 +2,22 @@
 
 Todos los cambios relevantes del proyecto se documentan en este archivo.
 
+## [0.5.4] - 2026-12-18 — Registros estilo consola con auto-scroll, limpieza ANSI y diagnóstico `diag`/`doctor` en español
+
+### Añadido y corregido
+- **Eliminación total de basura ANSI en logs (`src/main.rs`, `src/health.rs`):**
+  - `init_logging` activa `.with_ansi(false)` también en modo daemon/CLI (`tui_mode == false`), evitando que `tracing_subscriber` escriba códigos `[2m`/`[32m`/`[0m` en `logs/tetherctl.log`.
+  - `strip_ansi_sequences` integrado en `sanitize_text` limpia secuencias CSI/SGR reales o truncadas de logs antiguos en disco sin afectar etiquetas legítimas (`[OK]`, `[1]`, `[HH:MM:SS]`).
+- **Panel `Registros` estilo consola con auto-scroll inteligente (`src/tui.rs`):**
+  - Orden cronológico de **consola/terminal** (`extract_log_sort_key` unificando `file_logs` y `app_logs` por timestamp UTC hasta microsegundos): los eventos antiguos suben y los nuevos se añaden al final con indicador `▶`.
+  - **Auto-scroll condicional (`compute_log_window`, `apply_log_scroll_up`, `apply_log_scroll_down`):** si estás al final (`Auto-scroll`), baja automáticamente con cada nuevo registro; si haces scroll hacia arriba (`↑`/`k`/rueda) para leer historial antiguo, **pausa el auto-scroll** (`PAUSADO X-Y/Total`) y solo lo reactiva al volver al fondo o pulsar `G`/`End`.
+  - Traducción a español legible (`humanize_log_message`, `parse_tracing_kv`) quitando ruido como `pid=Some(...)` y explicando qué ocurrió en cada evento.
+- **Visor `DiagViewer` (`[g]`) y `DoctorResult` (`[D]`) rediseñados (`src/tui.rs`, `src/diag.rs`):**
+  - **`src/diag.rs`:** `collect_service_snapshot` consulta `systemd --system` y hace fallback automático a `systemctl --user` / `journalctl --user`, filtrando `-- No entries --`; `ethtool` prioriza la interfaz `UP` e indica qué interfaz se midió (`Interfaz consultada: wlp2s0 (UP)`).
+  - **`src/tui.rs`:** veredicto claro arriba (`TODO OK` / `OK CON AVISOS` / `CON FALLOS`), nombres amigables (`Tarjeta de red`, `Puerto SSH VPS`, `Dirección IP`), detalles DHCP/link resumidos sin desbordar IPv6, resumen de red humano al inicio de `[2] Red y DNS`, estado de servicio/perfil sin `Some(...)` en `[3] Servicios y Logs`, guía `[4] Qué hacer` y pie de modal con rango de líneas.
+
+---
+
 ## [0.5.3] - 2026-12-18 — Rediseño visual y de legibilidad de la TUI
 
 ### Mejorado y corregido (`src/tui.rs`)

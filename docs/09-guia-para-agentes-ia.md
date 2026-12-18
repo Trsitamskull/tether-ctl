@@ -1,4 +1,4 @@
-# Capítulo 9 — Manual Maestro para Agentes de IA y Automatización (`tetherctl v0.5.3`)
+# Capítulo 9 — Manual Maestro para Agentes de IA y Automatización (`tetherctl v0.5.4`)
 
 > **Propósito:** documento técnico autocontenido, determinista e inequívoco para que cualquier **agente de IA**, orquestador o ingeniero de operaciones pueda **instalar, preconfigurar, operar, diagnosticar, remediar, asistir en TUI, validar, auditar y desmontar** `tetherctl` en **Linux (`x86_64`)** y **Windows (`x86_64`)** — así como mantener su código fuente cumpliendo CI estricta — sin necesidad de inspeccionar `src/`.
 >
@@ -12,7 +12,7 @@
 2. [Instalación exhaustiva (`v0.5.2`) y estándares FHS/ProgramData (`setup --standard-paths`)](#2-instalación-exhaustiva-v052-y-estándares-fhsprogramdata-setup---standard-paths)
 3. [Esquema completo de `tether.toml` (`deny_unknown_fields`), variables `TETHER_*` y precedencia](#3-esquema-completo-de-tethertoml-deny_unknown_fields-variables-tether_-y-precedencia)
 4. [Catálogo completo de comandos CLI y contratos exactos `--json`](#4-catálogo-completo-de-comandos-cli-y-contratos-exactos---json)
-5. [Referencia completa de la TUI (`v0.5.3`) — Paneles, 27 comandos de Paleta y Modales](#5-referencia-completa-de-la-tui-v053--paneles-27-comandos-de-paleta-y-modales)
+5. [Referencia completa de la TUI (`v0.5.4`) — Paneles, 27 comandos de Paleta y Modales](#5-referencia-completa-de-la-tui-v054--paneles-27-comandos-de-paleta-y-modales)
 6. [Protocolo JSON-RPC 2.0 completo (22 métodos) y contratos en disco (`0600`)](#6-protocolo-json-rpc-20-completo-22-métodos-y-contratos-en-disco-0600)
 7. [Playbooks completos de laboratorio, despliegue a ciegas, `1 Interno -> N Externos` y troubleshooting](#7-playbooks-completos-de-laboratorio-despliegue-a-ciegas-1-interno---n-externos-y-troubleshooting)
 8. [Arquitectura de módulos (`src/` y `scripts/`), invariantes de seguridad y guía para agentes desarrolladores](#8-arquitectura-de-módulos-src-y-scripts-invariantes-de-seguridad-y-guía-para-agentes-desarrolladores)
@@ -438,7 +438,7 @@ Si omites `-e/--endpoint` en `remote`, resuelve `profile.remote_agent` (o el ún
 
 ---
 
-## 5. Referencia completa de la TUI (`v0.5.3`) — Paneles, 27 comandos de Paleta y Modales
+## 5. Referencia completa de la TUI (`v0.5.4`) — Paneles, 27 comandos de Paleta y Modales
 
 Especificación exacta de [`src/tui.rs`](../src/tui.rs) cuando un agente guía a un humano en terminal:
 
@@ -450,7 +450,7 @@ Especificación exacta de [`src/tui.rs`](../src/tui.rs) cuando un agente guía a
    - **VPS manual (`cloud.is_none()`):** título **`Estado del Enlace y VPS`**, ruta visual coloreada (`[Tu PC] ──► [VPS] ──► [Remoto]`), diagnóstico en español claro (`build_link_diagnosis`), URL objetivo y acciones rápidas (`[h]`, `[D]`, `[g]`, `[e]`, `[c]`).
    - **Vultr Cloud activo (`cloud.is_some()`):** título **`Instancia Cloud / Costo y TTL`**, `instance_id`, IP, región, plan, tags, tarifa/hora, advertencia de cobro y `Gauge` (amarillo 75%, rojo 90%).
 5. **Panel `Túneles SSH` + `Latencia HTTP` (der medio):** tabla con columnas en español (`PERFIL`, `MODO`, `LOCAL`, `REMOTO`, `SSH`, `PID`, `ESTADO`, `CHECK`, `HTTP`, `ACTIVO`), estado legible (`activo`/`reconect.`/`detenido`), y `Sparkline` con `mín`/`prom`/`máx` (cambia a `actual: SIN RESPUESTA · último OK: Xms` en amarillo si el último check falló).
-6. **Panel `Registros` (abajo):** stream sanitizado normalizado a `[HH:MM:SS]` + nivel alineado (`INF`/`WRN`/`ERR`/`DBG`) con filtro (`TODOS`/`INFO`/`WARN`/`ERROR`), búsqueda y scroll teclado/ratón.
+6. **Panel `Registros` (abajo):** comportamiento exacto de **consola/terminal** (orden ascendente UTC con nuevos logs abajo marcados con `▶`) y **auto-scroll inteligente** (`log_follow`: sigue automáticamente al fondo mientras el usuario esté al final; al subir con `↑`/`k`/rueda para leer historial se pausa mostrando `PAUSADO X-Y/N`, y se reactiva al volver al fondo o pulsar `G`/`End`). Limpia secuencias ANSI (`strip_ansi_sequences`) y humaniza eventos `tracing` a español (`humanize_log_message`). Filter (`TODOS`/`INFO`/`WARN`/`ERROR`), búsqueda `/` y limpieza `Ctrl+L`.
 7. **Barra inferior contextual:** fondo oscuro de alto contraste con badge ` LOCAL ` (cian) o ` REMOTO ` (magenta) y atajos bicolores según foco.
 
 ### 5.2 Atajos globales y por panel
@@ -463,7 +463,7 @@ Especificación exacta de [`src/tui.rs`](../src/tui.rs) cuando un agente guía a
 `start` (`s`), `attach` (`a`), `stop` (`x`), `session-start` (`S`), `health` (`h`), `doctor` (`D`), `diag` (`g`), `diag-export` (`-`), `remote-probe` (`-`), `remote-network` (`-`), `remote-edit` (`E`), `remote-reload` (`-`), `remote-restart` (`-`), `remote-restart-agent` (`-`), `service-manager` (`I`), `cloud-create` (`c`), `cloud-destroy` (`d`), `cloud-reap` (`-`), `cloud-dns` (`u`), `remote-logs` (`L`), `report` (`R`), `new-profile` (`n`), `edit-profile` (`e`), `clean` (`-`), `panic` (`P`), `refresh` (`r`), `help` (`?`).
 
 ### 5.4 Modales interactivos clave
-- **`DiagViewer` (`g`):** pestañas `1` Checks (PASS/WARN/FAIL + SHA-256), `2` Red & DNS, `3` Servicios & Logs, `4` Acciones sugeridas. `e` exporta `.tar.gz` local o ejecuta `diag pull` remoto; `y` copia pestaña; `Esc`/`q` cierra.
+- **`DiagViewer` (`g`):** pestañas `[1] Resumen` (veredicto global `TODO OK`/`CON FALLOS` + etiquetas en español + SHA-256), `[2] Red y DNS` (resumen de IP/gateway/DNS + `ethtool` en interfaz `UP`), `[3] Servicios y Logs` (soporta `systemd --system` y `systemd --user` + `journalctl --user`, sin `Some(...)` ni códigos ANSI, orden consola más reciente abajo) y `[4] Qué hacer` (guía de decisión y Salvavidas USB). Barra inferior muestra rango de líneas y atajos; `e` exporta `.tar.gz` local o `diag pull` remoto; `y` copia pestaña; `Esc`/`q` cierra.
 - **`RemoteAdminEditor` (`E`):** 5 campos (`Perfil remoto`, `local_bind`, `health_url`, `tunnel_ports`, `forget_host_key`) → `Enter` abre `ConfirmRemoteAdminBatch` mostrando los RPCs exactos antes de enviar con `confirmed: true`.
 - **`ServiceWizard` (`I`):** muestra resumen en 1 línea arriba + definición completa (`systemd` / XML). `t` alterna tipo (`Agente` por defecto si el perfil está en `[agent].profiles`), `m` alterna ámbito (`Sistema`/`Usuario`), `i`/`Enter` instala, `u` desinstala.
 

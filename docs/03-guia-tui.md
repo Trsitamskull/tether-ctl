@@ -6,11 +6,11 @@ Al ejecutar **`tetherctl`** sin argumentos (o **`tetherctl tui`**), entras en la
 
 ---
 
-## 1. Anatomía de la pantalla (`v0.5.3`)
+## 1. Anatomía de la pantalla (`v0.5.4`)
 
 ```text
 ╭──────────────────────────────────────────────────────────────────╮╭────────────────────────────────────╮
-│ tetherctl v0.5.3  Perfil: lab-http · 2026-12-18 14:20:08 UTC     ││ Controlador · 1/1 OK · 2s          │
+│ tetherctl v0.5.4  Perfil: lab-http · 2026-12-18 14:20:08 UTC     ││ Controlador · 1/1 OK · 2s          │
 │                   · VPS: <VPS_IP>:8080 (pers.) · Salud:  OK 200  ││ (o ⠋ Conectando attach... / Toast) │
 ╰──────────────────────────────────────────────────────────────────╯╰────────────────────────────────────╯
 ╭─ ▶ Perfiles ───────────────────╮╭─ Estado del Enlace y VPS ────────────────────────────────────────────╮
@@ -27,8 +27,9 @@ Al ejecutar **`tetherctl`** sin argumentos (o **`tetherctl tui`**), entras en la
 │ (si cae muestra [CAIDO] :9010) │╭─ Latencia HTTP (60 checks · actual: 24ms · mín 18 · prom 26 · máx 83) ╮
 │                                ││ ▂▃▂▄▂▃▂▁▂▃▂▄▃▂▃▂▅▃▂▃▂▂▃▂▄▂▃▂▃▂▁▂▃▂▄▃▂▃▂▅▃▂▃▂▂▃▂▄▂▃▂▃▂▁▂▃▂▄▃▂▃▂▅▃▂▃ │
 ╰────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────╯
-╭─ Registros [Nivel: TODOS] ─────────────────────────────────────────────────────────────────────────────╮
-│ [14:20:02] INF Health 'lab-http': HTTP 200 (24 ms)                                                     │
+╭─ Registros [Consola ↓ · Auto-scroll · UTC · Nivel: TODOS] ─────────────────────────────────────────────╮
+│   [14:19:58] INF Sesión SSH autenticada con VPS <VPS_IP>:8080 (modo local)                             │
+│ ▶ [14:20:02] INF Túnel local listo: tu PC 127.0.0.1:8080 -> VPS 127.0.0.1:9000                         │
 ╰────────────────────────────────────────────────────────────────────────────────────────────────────────╯
  LOCAL  [Tab] Panel · [:] Comandos · [j/k] Nav · [a] Attach · [h] Probar web · [D] Doctor · [?] Ayuda · [q] Salir
 ```
@@ -55,7 +56,7 @@ Al ejecutar **`tetherctl`** sin argumentos (o **`tetherctl tui`**), entras en la
 6. **Panel derecho medio (`Túneles SSH` + `Latencia HTTP`):**
    - Tabla con columnas en español (`PERFIL`, `MODO`, `LOCAL`, `REMOTO`, `SSH`, `PID`, `ESTADO`, `CHECK`, `HTTP`, `ACTIVO`).
    - Gráfica **Sparkline** inteligente: si el último check falló, avisa **`actual: SIN RESPUESTA · último OK: Xms`** en amarillo en lugar de contradecir al badge rojo.
-7. **Panel inferior (`Registros`):** normaliza las marcas de hora a `[HH:MM:SS]`, alinea niveles (`INF`, `WRN`, `ERR`, `DBG`) con color diferenciando origen y permite scroll por teclado o rueda del ratón.
+7. **Panel inferior (`Registros`):** funciona igual que una consola o terminal (**eventos antiguos arriba, eventos nuevos añadiéndose abajo** con indicador **`▶`**). Si estás al final, tiene **auto-scroll automático** con cada nuevo evento; si subes con `↑`/`k` o la rueda del ratón para leer historial anterior, **pausa el auto-scroll** (`PAUSADO X-Y/Total`) y se reanuda solo al bajar al final o pulsar **`G` / `End`**. Además limpia códigos ANSI y traduce los eventos técnicos a español claro.
 8. **Barra inferior contextual:** fondo oscuro de alto contraste con badge ` LOCAL ` (cian) o ` REMOTO ` (magenta) y atajos en cian/gris según el panel enfocado.
 
 ---
@@ -78,8 +79,8 @@ Al ejecutar **`tetherctl`** sin argumentos (o **`tetherctl tui`**), entras en la
 | **Conectar esperando al remoto (`attach`)** | **`a`** | **`attach`** | Solo perfiles `local`: espera hasta 60s a que el VPS exponga `remote_bind`, abre `-L` y muestra la URL lista |
 | **Sesión completa** | `S` | `session-start` | Crea VPS (si falta `[cloud]`), prepara SSH, abre túnel y prueba HTTP |
 | **Probar salud HTTP/TCP** | `h` | `health` | Sonda local o `health` remota; actualiza Sparkline |
-| **Diagnóstico rápido (`doctor`)** | `D` | `doctor` | Abre ventana `PASS`/`WARN`/`FAIL` local o dentro del endpoint remoto |
-| **Visor diagnóstico con pestañas (`diag`)** | **`g`** | **`diag`** | Captura o consulta el snapshot y abre **4 pestañas**: Checks · Red/DNS · Servicios/Logs · Acciones (`1-4` o `Tab`, **`e`** exporta `.tar.gz` o hace `diag pull`) |
+| **Diagnóstico rápido (`doctor`)** | `D` | `doctor` | Abre ventana `TODO OK` / `CON FALLOS` con nombres claros en español (`Tarjeta de red`, `Puerto SSH VPS`, etc.) |
+| **Visor diagnóstico con pestañas (`diag`)** | **`g`** | **`diag`** | Abre **4 pestañas en español**: `[1] Resumen` (veredicto + checks) · `[2] Red y DNS` (resumen + interfaces/rutas + `ethtool` en interfaz UP) · `[3] Servicios y Logs` (`systemd --user`/system + logs limpios estilo consola) · `[4] Qué hacer` (`1-4`/`Tab`, **`e`** exporta `.tar.gz` / `diag pull`) |
 | **Remediar endpoint remoto** | **`E`** | **`remote-edit`** | Formulario visual para cambiar `local_bind`, `health_url`, `tunnel_ports` o limpiar `known_hosts` del remoto con confirmación y `audit.log` |
 | **Recargar / Reiniciar remoto** | — | `remote-reload` / `remote-restart` / `remote-restart-agent` | Recarga `tether.toml`, reinicia túnel o reconecta canal de control remoto (con confirmación) |
 | **Sonda de destino y red remota** | — | `remote-probe` / `remote-network` | Inspecciona red interna, rutas, DNS y alcance al portal desde el endpoint remoto |
@@ -91,7 +92,7 @@ Al ejecutar **`tetherctl`** sin argumentos (o **`tetherctl tui`**), entras en la
 | **Crear o editar perfil en `tether.toml`** | `n` / `e` | `new-profile` / `edit-profile` | Formularios validados antes de guardar |
 | **Limpiar estado/logs locales** | — | `clean` | Borra JSON/logs locales del perfil sin tocar el VPS |
 | **Botón de Pánico** | `P` | `panic` | Detiene **todos** los túneles activos y destruye instancias efímeras |
-| **Filtrar / Buscar / Limpiar logs** | `l` / `/` / `Ctrl+L` | — | Cambia nivel (`TODOS/INFO/WARN/ERROR`), busca texto o limpia vista |
+| **Filtrar / Buscar / Auto-scroll logs** | `l` / `/` / `G` / `Ctrl+L` | — | Cambia nivel (`TODOS/INFO/WARN/ERROR`), busca texto, vuelve al final (`G`/`End` reactiva auto-scroll) o limpia vista |
 
 ---
 

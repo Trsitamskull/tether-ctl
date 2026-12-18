@@ -1,6 +1,6 @@
 # `tetherctl` (`tether-ctl`)
 
-> **Utilidad CLI/TUI multiplataforma en Rust (`v0.5.3`) para administrar túneles SSH locales (`-L`) e inversos (`-R`) en infraestructura autorizada — con consola visual interactiva completa, tarjeta contextual de enlace/VPS, instalación estándar FHS/hardening (`setup --standard-paths --service-name`), modo `1 Interno -> N Externos` con aislamiento `--web-only`, fallback multi-puerto en `[agent]`, instaladores verificados, control remoto vía VPS y diagnóstico offline `diag`.**
+> **Utilidad CLI/TUI multiplataforma en Rust (`v0.5.4`) para administrar túneles SSH locales (`-L`) e inversos (`-R`) en infraestructura autorizada — con consola visual interactiva completa, registros estilo consola con auto-scroll inteligente, visor `diag` en español, instalación estándar FHS/hardening (`setup --standard-paths --service-name`), modo `1 Interno -> N Externos` con aislamiento `--web-only`, fallback multi-puerto en `[agent]`, instaladores verificados y control remoto vía VPS.**
 
 Funciona igual en **Linux (`x86_64`)** y **Windows (`x86_64`)** como **un único binario estático** sin Python, Node, Git Bash ni `ssh.exe` (lleva `russh` embebido).
 
@@ -106,7 +106,7 @@ Ejecuta `tetherctl` sin argumentos. Si todavía no existe `tether.toml`, abre au
 
 ```text
 ╭──────────────────────────────────────────────────────────────────╮╭────────────────────────────────────╮
-│ tetherctl v0.5.3  Perfil: lab-http · 2026-12-18 14:20:08 UTC     ││ Controlador · 1/1 OK · 2s          │
+│ tetherctl v0.5.4  Perfil: lab-http · 2026-12-18 14:20:08 UTC     ││ Controlador · 1/1 OK · 2s          │
 │                   · VPS: <VPS_IP>:8080 (pers.) · Salud:  OK 200  ││ (o ⠋ Conectando attach... / Toast) │
 ╰──────────────────────────────────────────────────────────────────╯╰────────────────────────────────────╯
 ╭─ ▶ Perfiles ───────────────────╮╭─ Estado del Enlace y VPS ────────────────────────────────────────────╮
@@ -123,8 +123,9 @@ Ejecuta `tetherctl` sin argumentos. Si todavía no existe `tether.toml`, abre au
 │                                │╭─ Latencia HTTP (60 checks · actual: 24ms · mín 18 · prom 26 · máx 83) ╮
 │                                ││ ▂▃▂▄▂▃▂▁▂▃▂▄▃▂▃▂▅▃▂▃▂▂▃▂▄▂▃▂▃▂▁▂▃▂▄▃▂▃▂▅▃▂▃▂▂▃▂▄▂▃▂▃▂▁▂▃▂▄▃▂▃▂▅▃▂▃ │
 ╰────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────╯
-╭─ Registros [Nivel: TODOS] ─────────────────────────────────────────────────────────────────────────────╮
-│ [14:20:02] INF Health 'lab-http': HTTP 200 (24 ms)                                                     │
+╭─ Registros [Consola ↓ · Auto-scroll · UTC · Nivel: TODOS] ─────────────────────────────────────────────╮
+│   [14:19:58] INF Sesión SSH autenticada con VPS <VPS_IP>:8080 (modo local)                             │
+│ ▶ [14:20:02] INF Túnel local listo: tu PC 127.0.0.1:8080 -> VPS 127.0.0.1:9000                         │
 ╰────────────────────────────────────────────────────────────────────────────────────────────────────────╯
  LOCAL  [Tab] Panel · [:] Comandos · [j/k] Nav · [a] Attach · [h] Probar web · [D] Doctor · [?] Ayuda · [q] Salir
 ```
@@ -167,9 +168,9 @@ tether-ctl/
 ├── tether.toml.example             # Plantilla comentada v0.5.2 ([cloud], [agent], [diag], [endpoints], [profiles])
 ├── AGENTS.md                       # Instrucciones y checklist obligatorio para agentes de IA
 ├── MEMORY.md                       # Memoria persistente de arquitectura, decisiones y pitfalls CI
-├── CHANGELOG.md                    # Historial de versiones (v0.1.0 – v0.5.3)
+├── CHANGELOG.md                    # Historial de versiones (v0.1.0 – v0.5.4)
 ├── LICENSE                         # Licencia MIT
-└── Cargo.toml                      # Crate binario tetherctl v0.5.3 (edición Rust 2024)
+└── Cargo.toml                      # Crate binario tetherctl v0.5.4 (edición Rust 2024)
 ```
 
 Distribuido bajo licencia **[MIT](LICENSE)**.

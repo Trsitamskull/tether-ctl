@@ -95,6 +95,7 @@ fn init_logging(level: &str, tui_mode: bool) {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(combined)
+            .with_ansi(false)
             .with_target(false)
             .try_init();
     }
