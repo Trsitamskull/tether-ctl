@@ -460,7 +460,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     from_dir,
                     yes,
                 },
-                |msg| confirm_interactive(msg),
+                confirm_interactive,
             )
             .await?;
 
