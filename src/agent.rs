@@ -3,6 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,7 @@ use crate::supervisor::{
     is_pid_alive, load_or_default_state, read_recent_log_lines,
     run_doctor, spawn_detached_supervisor, stop_profile_tunnel,
 };
+use crate::update::{UpdateOptions, check_latest_release, run_update};
 
 /// Persistent runtime state written to `state/agent.json` for local TUI inspection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,6 +124,7 @@ pub struct AgentContext {
     pub token: String,
     pub admin_rate_window: Arc<Mutex<VecDeque<Instant>>>,
     pub control_reconnect_notify: Arc<Notify>,
+    pub process_restart_notify: Arc<Notify>,
     pub audit_dir_override: Option<PathBuf>,
 }
 
@@ -202,7 +205,7 @@ fn rotate_audit_log_if_needed(path: &Path) {
 /// 1. Serves authenticated line-delimited JSON-RPC 2.0 on `[agent].listen`.
 /// 2. Maintains an independent SSH reverse tunnel `-R 127.0.0.1:<control_port>:127.0.0.1:<listen_port>` to the VPS.
 /// 3. Supervises configured data profiles as detached child supervisors controllable via RPC.
-pub async fn run_agent(config_path: &Path, cfg: Config) -> Result<()> {
+pub async fn run_agent(config_path: &Path, cfg: Config) -> Result<ExitCode> {
     let agent_cfg = cfg.require_agent()?.clone();
     agent_cfg.validate()?;
     let token = resolve_agent_token(&agent_cfg.token_env)?;
@@ -254,6 +257,7 @@ pub async fn run_agent(config_path: &Path, cfg: Config) -> Result<()> {
         token,
         admin_rate_window: Arc::new(Mutex::new(VecDeque::new())),
         control_reconnect_notify: Arc::new(Notify::new()),
+        process_restart_notify: Arc::new(Notify::new()),
         audit_dir_override: None,
     };
 
@@ -264,6 +268,7 @@ pub async fn run_agent(config_path: &Path, cfg: Config) -> Result<()> {
     });
 
     let shutdown = agent_shutdown_signal();
+    let restart_notify = Arc::clone(&ctx.process_restart_notify);
     tokio::pin!(shutdown);
 
     loop {
@@ -274,7 +279,18 @@ pub async fn run_agent(config_path: &Path, cfg: Config) -> Result<()> {
                 agent_state.updated_at = Utc::now();
                 let _ = state_store.save_state(&agent_state);
                 set_profiles_control_connected(&agent_cfg.profiles, false);
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
+            }
+            _ = restart_notify.notified() => {
+                info!("Reinicio programado del proceso agente (ej. tras self_update) con código 75 para que systemd/Task Scheduler recargue el nuevo binario");
+                for profile_name in &agent_cfg.profiles {
+                    let _ = stop_profile_tunnel(profile_name);
+                }
+                agent_state.connected = false;
+                agent_state.updated_at = Utc::now();
+                let _ = state_store.save_state(&agent_state);
+                set_profiles_control_connected(&agent_cfg.profiles, false);
+                return Ok(ExitCode::from(75));
             }
             accepted = listener.accept() => {
                 match accepted {
@@ -619,6 +635,7 @@ async fn dispatch_rpc_method(
         "install_service" => handle_install_service_rpc(id, &params, ctx, peer).await,
         "uninstall_service" => handle_uninstall_service_rpc(id, &params, ctx, peer).await,
         "forget_host_key" => handle_forget_host_key(id, &params, ctx, peer).await,
+        "self_update" => handle_self_update(id, &params, ctx, peer).await,
         "destroy_cloud" => handle_destroy_cloud(id, &params, ctx).await,
         other => RpcResponse::err(
             id,
@@ -1481,6 +1498,79 @@ async fn handle_forget_host_key(
     }
 }
 
+async fn handle_self_update(
+    id: Value,
+    params: &Value,
+    ctx: &AgentContext,
+    peer: Option<SocketAddr>,
+) -> RpcResponse {
+    let check_only = params
+        .get("check")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let version = params
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let force = params
+        .get("force")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let no_restart = params
+        .get("no_restart")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if check_only {
+        return match check_latest_release(version.as_deref()).await {
+            Ok(res) => RpcResponse::ok(
+                id,
+                serde_json::to_value(res).unwrap_or(Value::Null),
+            ),
+            Err(e) => RpcResponse::err(id, ERR_OP_FAILED, sanitize_text(&e.to_string())),
+        };
+    }
+
+    if let Some(err) = authorize_remote_admin(&id, "self_update", params, ctx, peer).await {
+        return err;
+    }
+
+    match run_update(
+        UpdateOptions {
+            check: false,
+            version,
+            force,
+            from_dir: None,
+            yes: true,
+        },
+        |_| Ok(()),
+    )
+    .await
+    {
+        Ok(rep) => {
+            let restart_scheduled = rep.updated && !no_restart;
+            if restart_scheduled {
+                let notify = Arc::clone(&ctx.process_restart_notify);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    notify.notify_one();
+                });
+            }
+            let mut val = serde_json::to_value(&rep).unwrap_or(Value::Null);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "restart_scheduled".to_string(),
+                    Value::Bool(restart_scheduled),
+                );
+            }
+            RpcResponse::ok(id, val)
+        }
+        Err(e) => RpcResponse::err(id, ERR_OP_FAILED, sanitize_text(&e.to_string())),
+    }
+}
+
 async fn handle_destroy_cloud(id: Value, params: &Value, ctx: &AgentContext) -> RpcResponse {
     if !ctx.agent_cfg.allow_remote_destroy {
         return RpcResponse::err(
@@ -1615,6 +1705,7 @@ mod tests {
             token: "secret-agent-token".to_string(),
             admin_rate_window: Arc::new(Mutex::new(VecDeque::new())),
             control_reconnect_notify: Arc::new(Notify::new()),
+            process_restart_notify: Arc::new(Notify::new()),
             audit_dir_override: None,
         }
     }
@@ -1840,6 +1931,94 @@ mod tests {
             err.data.as_ref().and_then(|d| d.get("hint")).and_then(Value::as_str),
             Some("install-service --agent --system")
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn self_update_rpc_enforces_remote_admin_and_confirmation() {
+        let tmp = std::env::temp_dir().join(format!("tetherctl-rpc-upd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut ctx = test_agent_ctx(false);
+        ctx.audit_dir_override = Some(tmp.clone());
+
+        let (stream, _peer) = {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let c_ctx = ctx.clone();
+            tokio::spawn(async move {
+                let (s, peer) = listener.accept().await.unwrap();
+                let _ = handle_rpc_connection_with_peer(s, c_ctx, Some(peer)).await;
+            });
+            let s = TcpStream::connect(addr).await.unwrap();
+            (s, addr)
+        };
+        let (rh, mut w) = stream.into_split();
+        let mut r = BufReader::new(rh);
+
+        let hello = rpc_roundtrip(
+            &mut r,
+            &mut w,
+            RpcRequest::new(1, "hello", serde_json::json!({"protocol_version": PROTOCOL_VERSION, "token": "secret-agent-token"})),
+        )
+        .await;
+        assert!(hello.error.is_none());
+
+        // 1. allow_remote_admin = false -> ERR_FORBIDDEN (-32002)
+        let forbid = rpc_roundtrip(
+            &mut r,
+            &mut w,
+            RpcRequest::new(2, "self_update", serde_json::json!({"confirmed": true})),
+        )
+        .await;
+        assert_eq!(forbid.error.unwrap().code, ERR_FORBIDDEN);
+
+        // Enable allow_remote_admin via fresh context on new listener
+        ctx.agent_cfg.allow_remote_admin = true;
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let c_ctx2 = ctx.clone();
+        tokio::spawn(async move {
+            let (s, peer) = listener2.accept().await.unwrap();
+            let _ = handle_rpc_connection_with_peer(s, c_ctx2, Some(peer)).await;
+        });
+        let s2 = TcpStream::connect(addr2).await.unwrap();
+        let (rh2, mut w2) = s2.into_split();
+        let mut r2 = BufReader::new(rh2);
+        let _ = rpc_roundtrip(
+            &mut r2,
+            &mut w2,
+            RpcRequest::new(10, "hello", serde_json::json!({"protocol_version": PROTOCOL_VERSION, "token": "secret-agent-token"})),
+        )
+        .await;
+
+        // 2. Missing confirmed=true -> ERR_FORBIDDEN (-32002)
+        let unconf = rpc_roundtrip(
+            &mut r2,
+            &mut w2,
+            RpcRequest::new(11, "self_update", serde_json::json!({"check": false})),
+        )
+        .await;
+        assert_eq!(unconf.error.unwrap().code, ERR_FORBIDDEN);
+
+        // 3. Traversal tag -> ERR_OP_FAILED safely before touching disk or GitHub, and writes audit.log
+        let bad_ver = rpc_roundtrip(
+            &mut r2,
+            &mut w2,
+            RpcRequest::new(
+                12,
+                "self_update",
+                serde_json::json!({"version": "../evil", "confirmed": true}),
+            ),
+        )
+        .await;
+        assert_eq!(bad_ver.error.unwrap().code, ERR_OP_FAILED);
+
+        let audit_body = fs::read_to_string(tmp.join("audit.log")).unwrap();
+        assert!(audit_body.contains("self_update"));
+        assert!(!audit_body.contains("secret-agent-token"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

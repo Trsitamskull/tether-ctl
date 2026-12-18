@@ -135,6 +135,23 @@ function Invoke-TetherRotateLog {
     & `$script:AllowedExe --config `$cfg rotate-log --json
 }
 
+function Invoke-TetherUpdate {
+    param([switch]`$CheckOnly, [string]`$Version = '', [switch]`$Force)
+    `$args = @('update', '--json')
+    if (`$CheckOnly) {
+        `$args += '--check'
+    } else {
+        `$args += '--yes'
+    }
+    if (`$Version -and (`$Version -match '^v?[a-zA-Z0-9._-]+$')) {
+        `$args += @('--version', `$Version)
+    } elseif (`$Version) {
+        throw 'Invalid version tag format.'
+    }
+    if (`$Force) { `$args += '--force' }
+    & `$script:AllowedExe @args
+}
+
 function Get-TetherServiceStatus {
     Get-ScheduledTask -TaskName 'TetherCtl*' -ErrorAction SilentlyContinue | Select-Object TaskName, State
     Get-Process -Name 'tetherctl' -ErrorAction SilentlyContinue | Select-Object Id, ProcessName, StartTime
@@ -146,7 +163,7 @@ function Restart-TetherServiceTask {
     Get-ScheduledTask -TaskName `$script:AllowedService | Select-Object TaskName, State
 }
 
-Export-ModuleMember -Function Get-TetherStateFiles,Get-TetherLogTail,Backup-TetherFile,Remove-TetherTempFile,Invoke-TetherRepair,Invoke-TetherRotateLog,Get-TetherServiceStatus,Restart-TetherServiceTask
+Export-ModuleMember -Function Get-TetherStateFiles,Get-TetherLogTail,Backup-TetherFile,Remove-TetherTempFile,Invoke-TetherRepair,Invoke-TetherRotateLog,Invoke-TetherUpdate,Get-TetherServiceStatus,Restart-TetherServiceTask
 "@
 
 if ($DryRun) {
@@ -157,7 +174,7 @@ if ($DryRun) {
     Write-Host "  - DataDir:      $DataDir"
     Write-Host "  - ModulePath:   $ModuleRoot"
     Write-Host "  - PSSC:         $PsscPath"
-    Write-Host "  - Allowed cmds: Get-TetherStateFiles, Get-TetherLogTail, Backup-TetherFile, Remove-TetherTempFile, Invoke-TetherRepair, Invoke-TetherRotateLog, Get-TetherServiceStatus, Restart-TetherServiceTask"
+    Write-Host "  - Allowed cmds: Get-TetherStateFiles, Get-TetherLogTail, Backup-TetherFile, Remove-TetherTempFile, Invoke-TetherRepair, Invoke-TetherRotateLog, Invoke-TetherUpdate, Get-TetherServiceStatus, Restart-TetherServiceTask"
     return
 }
 
@@ -165,13 +182,14 @@ New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 New-Item -ItemType Directory -Force -Path $RoleCapDir | Out-Null
 
 Set-Content -LiteralPath $Psm1Path -Value $moduleCode -Encoding ASCII
-New-ModuleManifest -Path $Psd1Path -RootModule 'TetherCtlMaintTools.psm1' -ModuleVersion '0.5.6' -FunctionsToExport @(
+New-ModuleManifest -Path $Psd1Path -RootModule 'TetherCtlMaintTools.psm1' -ModuleVersion '0.5.7' -FunctionsToExport @(
     'Get-TetherStateFiles',
     'Get-TetherLogTail',
     'Backup-TetherFile',
     'Remove-TetherTempFile',
     'Invoke-TetherRepair',
     'Invoke-TetherRotateLog',
+    'Invoke-TetherUpdate',
     'Get-TetherServiceStatus',
     'Restart-TetherServiceTask'
 )
@@ -185,6 +203,7 @@ New-PSRoleCapabilityFile -Path $PsrcPath `
         'Remove-TetherTempFile',
         'Invoke-TetherRepair',
         'Invoke-TetherRotateLog',
+        'Invoke-TetherUpdate',
         'Get-TetherServiceStatus',
         'Restart-TetherServiceTask'
     )

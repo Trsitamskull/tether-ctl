@@ -1,6 +1,6 @@
 # `tetherctl` (`tether-ctl`)
 
-> **Utilidad CLI/TUI multiplataforma en Rust (`v0.5.6`) para administrar túneles SSH locales (`-L`) e inversos (`-R`) en infraestructura autorizada — con consola visual interactiva completa, registros estilo consola con auto-scroll inteligente, visor `diag` en español, instalación estándar FHS/hardening (`setup --standard-paths --service-name`), reparación local (`repair`/`rotate-log`), acceso de mantenimiento acotado (`maint`/JEA), modo `1 Interno -> N Externos` con aislamiento `--web-only`, fallback multi-puerto en `[agent]`, instaladores verificados y control remoto vía VPS.**
+> **Utilidad CLI/TUI multiplataforma en Rust (`v0.5.7`) para administrar túneles SSH locales (`-L`) e inversos (`-R`) en infraestructura autorizada — con actualización segura desde GitHub Releases (`tetherctl update`), consola visual interactiva completa, registros estilo consola con auto-scroll inteligente, visor `diag` en español, instalación estándar FHS/hardening (`setup --standard-paths --service-name`), reparación local (`repair`/`rotate-log`), acceso de mantenimiento acotado (`maint`/JEA), modo `1 Interno -> N Externos` con aislamiento `--web-only`, fallback multi-puerto en `[agent]`, instaladores verificados y control remoto vía VPS.**
 
 Funciona igual en **Linux (`x86_64`)** y **Windows (`x86_64`)** como **un único binario estático** sin Python, Node, Git Bash ni `ssh.exe` (lleva `russh` embebido).
 
@@ -35,6 +35,20 @@ También hay paquetes nativos **`.deb`** (Ubuntu/Debian) y **`.rpm`** (Fedora/RH
   MSYS_NO_PATHCONV=1 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; irm https://github.com/Trsitamskull/tether-ctl/releases/latest/download/install.ps1 | iex"
   ```
 *(Para instalación global Administrador en `C:\tetherctl\` con `-System`, método manual CMD, instalación offline USB o compilación, ver [Capítulo 2 — Instalación](docs/02-instalacion.md)).*
+
+### Actualización segura en 1 comando (`tetherctl update` y `tetherctl remote update`)
+Una vez instalado, puedes actualizar tanto tu equipo local como endpoints remotos ya desplegados usando únicamente Releases oficiales verificadas con SHA-256:
+```bash
+# 1. Local (Fedora / Ubuntu / Windows):
+tetherctl update --check            # consulta si hay una versión más reciente en GitHub Releases
+tetherctl update                    # descarga, verifica SHA-256, prueba `--version` y reemplaza con rollback automático
+tetherctl update --from-dir /mnt/usb --yes   # actualización offline desde USB con SHA256SUMS.txt
+
+# 2. Remoto por canal de control (endpoint Linux/Windows >= v0.5.7 con allow_remote_admin = true):
+tetherctl remote --endpoint <nombre> update --check
+tetherctl remote --endpoint <nombre> update --yes
+```
+*(En instalaciones globales `/usr/local/bin` o `C:\tetherctl`, en local usa `sudo tetherctl update` o PowerShell Administrador; en remoto también queda expuesto como respaldo vía usuario acotado `maint` o JEA `Invoke-TetherUpdate`.)*
 
 ### Setup ergonómico rápido (`v0.5.2`: endpoint estándar y controlador en pocos comandos)
 - **Endpoint interno estándar FHS/ACL (Linux `sudo` o Windows PowerShell Admin):** instala siguiendo convenciones estándar (`/var/lib/<service-name>/` en Linux `0700`/`0600`, `C:\ProgramData\<service-name>\` en Windows), token en `agent.token` vía `TETHER_AGENT_TOKEN_FILE`, defaults operativos (`keepalive_jitter_secs=15`, `check_interval_secs=60`, `tunnel_ports=[443, 8080, 22]`) y nombre de unidad configurable:

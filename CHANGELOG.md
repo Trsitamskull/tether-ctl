@@ -2,6 +2,17 @@
 
 Todos los cambios relevantes del proyecto se documentan en este archivo.
 
+## [0.5.7] - 2026-12-18 — Actualizador seguro local y remoto desde GitHub Releases (`update` + `remote update`)
+
+### Añadido y mejorado
+- **Nuevo módulo [`src/update.rs`](src/update.rs) y subcomandos `tetherctl update` (alias `self-update`) + `tetherctl remote update`:**
+  - **Local (`tetherctl update`):** soporta `--check`, `--version <tag>`, `--force`, `--from-dir <carpeta>` (USB offline), `--yes` y `--json`.
+  - **Remoto (`tetherctl remote update` / RPC `self_update`):** permite actualizar endpoints ya desplegados (`>= v0.5.7`) como mecanismo de respaldo cuando falte un comando nuevo. Solo acepta Releases oficiales de `Trsitamskull/tether-ctl` (nunca URLs ni `from_dir` remotos), exige `allow_remote_admin = true` + `--yes` (`-32002`), registra en `state/audit.log` y finaliza el agente con código `75` para que `systemd` (`Restart=always`) o Task Scheduler (`RestartOnFailure`) recarguen automáticamente el binario actualizado.
+  - **Mantenimiento acotado (`maint` / Windows JEA):** [`scripts/setup_maint_ssh.sh`](scripts/setup_maint_ssh.sh) añade `update --check --json` y `update --yes` a `/etc/sudoers.d/tether-maint`, y [`scripts/setup_maint_jea.ps1`](scripts/setup_maint_jea.ps1) expone `Invoke-TetherUpdate`.
+  - **Garantías criptográficas y atómicas:** validación SHA-256 en tiempo constante contra `SHA256SUMS.txt` antes de descomprimir, bloqueo de *path traversal* en `.tar.gz`/`.zip`, chequeo previo de permisos de escritura, prueba `--version` sobre binario temporal y rollback automático (`.bak` en Linux, `.exe.old` en Windows) sin tocar `tether.toml`, llaves ni tokens.
+- **Paleta TUI (`src/tui.rs`):** nuevo comando `:check-update` (`Comprobar actualización`) en segundo plano.
+- **Pruebas unitarias y documentación:** nuevas pruebas en [`src/update.rs`](src/update.rs), [`src/agent.rs`](src/agent.rs) (`self_update_rpc_enforces_remote_admin_and_confirmation`) y [`src/setup.rs`](src/setup.rs), más sincronización de [`README.md`](README.md), [`docs/02-instalacion.md`](docs/02-instalacion.md), [`docs/03-guia-tui.md`](docs/03-guia-tui.md), [`docs/05-referencia-comandos.md`](docs/05-referencia-comandos.md) y [`docs/09-guia-para-agentes-ia.md`](docs/09-guia-para-agentes-ia.md).
+
 ## [0.5.6] - 2026-12-18 — Acceso de mantenimiento acotado a la conexión, `repair` y `rotate-log`
 
 ### Añadido y mejorado

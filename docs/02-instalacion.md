@@ -250,7 +250,46 @@ Descarga en un equipo con Internet el paquete de tu plataforma (`tetherctl-linux
 
 ## 5. Actualizar y desinstalar limpiamente
 
-- **Actualizar:** vuelve a ejecutar el comando de instalación de tu plataforma; reemplaza solo el binario y mantiene intacto tu `tether.toml`.
+### Actualizar con un solo comando (`tetherctl update`)
+Desde `v0.5.7`, `tetherctl` incluye un actualizador propio (alias `self-update`) que protege tu binario actual ante descargas corruptas o fallos:
+
+1. **Comprobar sin modificar nada:**
+   ```bash
+   tetherctl update --check
+   ```
+2. **Actualizar a la última versión en GitHub Releases:**
+   - Usuario local (`~/.local/bin/tetherctl` o `%LOCALAPPDATA%\tetherctl\tetherctl.exe`):
+     ```bash
+     tetherctl update
+     ```
+   - Instalación global del sistema (`/usr/local/bin/tetherctl` o `C:\tetherctl\tetherctl.exe`):
+     ```bash
+     sudo tetherctl update          # Linux
+     # o en Windows PowerShell como Administrador:
+     tetherctl update
+     ```
+3. **Qué garantías de seguridad aplica:**
+   - Descarga `SHA256SUMS.txt` y valida el hash **SHA-256 en tiempo constante** antes de descomprimir.
+   - Verifica rutas seguras dentro del `.tar.gz`/`.zip` (sin *path traversal*).
+   - Escribe el binario nuevo en un archivo temporal, ejecuta una prueba automática `--version` **antes** del reemplazo y guarda respaldo (`.bak` en Linux, `.exe.old` en Windows) para hacer **rollback automático** si algo fallara tras el intercambio.
+   - **Nunca toca** tu `tether.toml`, llaves SSH, `agent.token`, ni `state/`.
+4. **Opciones útiles:**
+   - `--version v0.5.7`: instala una versión exacta.
+   - `--from-dir <carpeta>` + `--yes`: actualiza **sin Internet** (por ejemplo desde una memoria USB que contenga `SHA256SUMS.txt` y el `.tar.gz`/`.zip`).
+   - `--force`: reinstala aunque ya tengas la misma versión.
+   - `--json`: salida estructurada (en actualizaciones reales exige `--yes`).
+5. **Reiniciar servicios tras actualizar:** actualizar reemplaza el archivo en disco; si tienes un servicio `systemd` o tarea de Windows corriendo en memoria, reinícialo para que cargue la nueva versión (`systemctl --user restart ...`, `sudo systemctl restart ...` o `Restart-ScheduledTask -TaskName TetherCtl-Agent`).
+6. **Actualizar un endpoint remoto en campo sin viajar (`remote update` y `maint`/JEA):**
+   - Si el endpoint remoto ya corre `v0.5.7+` con `allow_remote_admin = true`:
+     ```bash
+     tetherctl remote --endpoint <nombre> update --check
+     tetherctl remote --endpoint <nombre> update --yes
+     ```
+     El agente descarga la release oficial verificada con `SHA256SUMS.txt` (nunca acepta URLs personalizadas), aplica rollback si falla y sale limpiamente con código `75` para que `systemd` (`Restart=always`, ~5s) o el Programador de Tareas de Windows (`RestartOnFailure`) recargue el nuevo binario con todos sus perfiles.
+   - Si usas el usuario acotado `maint` (Linux) o PowerShell JEA (Windows): también permiten `sudo tetherctl update --yes` e `Invoke-TetherUpdate`.
+
+*(Alternativamente, siempre puedes volver a ejecutar `install.sh` / `install.ps1`, lo cual también reemplaza solo el binario conservando `tether.toml`.)*
+
 - **Desinstalar limpiamente:**
   1. Si instalaste servicios persistentes, quítalos primero:
      ```bash

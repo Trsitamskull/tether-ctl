@@ -17,12 +17,25 @@ Por diseño, `tetherctl` te ayuda a evitar olvidos caros de tres maneras:
 Si defines en tu entorno `TETHER_OWNER="tu-equipo"` y `TETHER_PURPOSE="auditoria"`, `cloud create` envía automáticamente a Vultr los tags `["owner:...", "profile:...", "purpose:..."]`, visibles tanto en `cloud status` como en el panel Cloud de la TUI.
 
 ### Adoptar un VPS creado manualmente
-Si ya habías creado el VPS desde el navegador web de Vultr y quieres que `tetherctl` pueda gestionarlo o destruirlo al terminar sin volver a entrar al panel web:
-```bash
-tetherctl cloud adopt --profile <perfil> --instance-id <UUID_DE_VULTR>
-# Al terminar la prueba:
-tetherctl cloud destroy --profile <perfil> --yes --force
-```
+Si creaste el VPS desde el navegador web de Vultr, `tetherctl` no lo muestra en `cloud status` ni en el panel **Cloud** de la TUI hasta que lo adoptes (sin apagarlo ni cortar el túnel):
+
+1. Habilita y copia tu API Key en Vultr (**Account -> API**). Nunca la guardes en `tether.toml`.
+2. Expórtala en tu terminal: `export TETHER_VULTR_API_KEY="<TU_API_KEY>"`.
+3. Añade el bloque `[cloud]` en `tether.toml`:
+   ```toml
+   [cloud]
+   provider = "vultr"
+   api_key_env = "TETHER_VULTR_API_KEY"
+   ssh_key_path = "~/.ssh/id_ed25519.pub"
+   ```
+   *(Con `cloud_ttl_hours = 0` y `auto_destroy_on_stop = false` en tu perfil, la instancia permanece persistente.)*
+4. Busca el `instance_id` (UUID en la URL del panel de Vultr o vía `curl -s -H "Authorization: Bearer $TETHER_VULTR_API_KEY" https://api.vultr.com/v2/instances`) y ejecuta:
+   ```bash
+   tetherctl cloud adopt --profile <perfil> --instance-id <UUID_DE_VULTR>
+   tetherctl cloud status
+   # Al terminar la prueba:
+   tetherctl cloud destroy --profile <perfil> --yes --force
+   ```
 
 ---
 
@@ -40,7 +53,7 @@ tetherctl cloud destroy --profile <perfil> --yes --force
    - **Límites honestos de `--standard-paths` (`v0.5.2`):** aunque el modo `--standard-paths` ordena las rutas en `/var/lib/<service-name>/` (`C:\ProgramData\<service-name>\` en Windows), configura `TETHER_AGENT_TOKEN_FILE` y ajusta jitter (`15s`) y sondas HTTP (`60s`), **el protocolo SSH en el cable no cambia** (DPI clasifica el flujo como SSH) ni reemplaza autorizaciones institucionales de inventario, NAC/802.1X, EDR o cuentas legítimas.
 4. **Canal de control con token en tiempo constante y `allow_remote_admin`:**
    - Toda conexión al puerto JSON-RPC exige primero `hello` con `protocol_version = "1.0"` y el token comparado en tiempo constante (si falla devuelve `-32001` y cierra).
-   - Las acciones administrativas remotas (`reload-config`, `set-local-bind`, `set-profile-option`, `restart-*`, `install/uninstall-service`, `forget-host-key`) vienen **desactivadas por defecto** (`allow_remote_admin = false`).
+   - Las acciones administrativas remotas (`reload-config`, `set-local-bind`, `set-profile-option`, `restart-*`, `install/uninstall-service`, `forget-host-key`, `remote update` / `self_update`) vienen **desactivadas por defecto** (`allow_remote_admin = false`). En `self_update`, el destino queda fijado al repositorio oficial `Trsitamskull/tether-ctl`, exige `SHA256SUMS.txt` en tiempo constante, ejecuta `--version` previo al reemplazo y aplica rollback automático antes de salir con código `75` para recargar el servicio.
    - Incluso si las habilitas con `allow_remote_admin = true`, cada llamada exige `--yes` (`confirmed: true`, sino devuelve `-32002`), pasa un **límite de tasa de 10 acciones/minuto**, valida los campos contra `remote_admin_allowlist` (nunca permite alterar llaves, `ssh_user` ni `token_env`) y escribe un registro inmutable en **`state/audit.log`** (permisos `0600`, líneas JSON rotativas).
 5. **Validación atómica al recargar:** `reload-config` valida primero todo el nuevo `tether.toml`; si tiene algún error de sintaxis o campo inválido, **lo rechaza manteniendo intacta la configuración anterior**.
 6. **Sanitización integral:**
@@ -58,14 +71,14 @@ Cuando un laboratorio autorizado exige diagnosticar y reparar archivos de estado
 1. **Aislamiento SSH (`98-tether-maint.conf`):** `Match User maint` prohíbe contraseñas, `AllowTcpForwarding no`, `X11Forwarding no`, `PermitTunnel no` y `AllowAgentForwarding no`.
 2. **Allowlist estricta en `/etc/sudoers.d/tether-maint` (`0440`):**
    - Usa rutas exactas sin comodines `*` (ej. `/var/lib/tetherctl-lab1/`) para garantizar compatibilidad total tanto con `sudo` clásico como con **`sudo-rs`** (Ubuntu 25.10+/26.04+), evitando comodines amplios sobre `/var/lib/*/` o `/home/*`.
-   - Prohíbe `rm -rf` sobre directorios; únicamente permite `rm -f` sobre archivos concretos (`known_hosts(.bak)`, `state/agent.json.bak`, `tetherctl.log.1..3`) y delega la limpieza de `*.lock`/`*.json` dinámicos al comando nativo `tetherctl repair --yes`.
+   - Prohíbe `rm -rf` sobre directorios; únicamente permite `rm -f` sobre archivos concretos (`known_hosts(.bak)`, `state/agent.json.bak`, `tetherctl.log.1..3`), delega la limpieza de `*.lock`/`*.json` dinámicos al comando nativo `tetherctl repair --yes` y habilita como respaldo `tetherctl update --check --json` / `tetherctl update --yes`.
    - Cada regla lleva un comentario que documenta exactamente qué falla de conexión resuelve.
 3. **Por qué NO se permiten `nano`/`vim`/`vi`/`visudo` directos en `sudoers`:** un editor interactivo corriendo como `root` permite escapar a una shell completa (`:!sh` en `vim`, variables `EDITOR`/`BASH_ENV`).
    - En su lugar, `/usr/local/bin/tetherctl-edit-config` verifica ruta canónica (`realpath -m`) contra exactamente `tether.toml` y `override.conf`, rechaza symlinks, ignora variables de entorno cuando corre como `root`, **baja privilegios con `runuser` a `maint` para abrir `nano --restricted`**, valida `tether.toml` con `doctor --skip-network --json` (rechazando si falla o preservando `.bak`) e impide cambiar `ExecStart`/`User`/`Group` en `override.conf`.
 
 ### Equivalente en Windows (`scripts/setup_maint_jea.ps1`)
 - Configura un endpoint PowerShell **JEA (`RestrictedRemoteServer` + `ConstrainedLanguage` + `RunAsVirtualAccount`)** llamado `TetherCtlMaint`.
-- Expone únicamente 8 cmdlets acotados por ruta literal a `C:\ProgramData\<service-name>\` (sin `-Recurse`, sin acceso a perfiles de usuario y sin `Invoke-Expression`). En operación normal se priorizan siempre los verbos nativos `tetherctl remote *`.
+- Expone únicamente 9 cmdlets acotados por ruta literal a `C:\ProgramData\<service-name>\` (incluyendo `Invoke-TetherRepair`, `Invoke-TetherRotateLog` e `Invoke-TetherUpdate` sin `-Recurse`, sin acceso a perfiles de usuario y sin `Invoke-Expression`). En operación normal se priorizan siempre los verbos nativos `tetherctl remote *`.
 
 ---
 

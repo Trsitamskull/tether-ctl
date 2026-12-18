@@ -91,6 +91,7 @@ Al ejecutar **`tetherctl`** sin argumentos (o **`tetherctl tui`**), entras en la
 | **Ver, copiar o guardar reporte** | `R` | `report` | Dentro del visor: **`y`/`c`** copia al portapapeles, **`w`** guarda `.md` + `.json` |
 | **Crear o editar perfil en `tether.toml`** | `n` / `e` | `new-profile` / `edit-profile` | Formularios validados antes de guardar |
 | **Limpiar estado/logs locales** | — | `clean` | Borra JSON/logs locales del perfil sin tocar el VPS |
+| **Comprobar actualización** | — | `check-update` | Consulta GitHub Releases sin bloquear la UI y avisa si hay versión nueva (`tetherctl update`) |
 | **Botón de Pánico** | `P` | `panic` | Detiene **todos** los túneles activos y destruye instancias efímeras |
 | **Filtrar / Buscar / Auto-scroll logs** | `l` / `/` / `G` / `Ctrl+L` | — | Cambia nivel (`TODOS/INFO/WARN/ERROR`), busca texto, vuelve al final (`G`/`End` reactiva auto-scroll) o limpia vista |
 

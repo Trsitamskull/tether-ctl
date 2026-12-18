@@ -80,6 +80,34 @@ pub enum Commands {
         json: bool,
     },
 
+    /// Comprueba o actualiza de forma segura el binario local desde GitHub Releases (SHA-256 + rollback)
+    #[command(visible_alias = "self-update")]
+    Update {
+        /// Solo comprueba si hay una versión más nueva disponible sin descargar ni reemplazar el binario
+        #[arg(long)]
+        check: bool,
+
+        /// Instala un tag específico de GitHub Releases (ej. v0.5.7 o 0.5.7)
+        #[arg(long)]
+        version: Option<String>,
+
+        /// Reinstala aunque ya coincida con la versión más reciente
+        #[arg(long)]
+        force: bool,
+
+        /// Instala offline desde una carpeta local con el archivo comprimido y SHA256SUMS.txt
+        #[arg(long)]
+        from_dir: Option<PathBuf>,
+
+        /// Confirma la actualización sin pedir confirmación interactiva
+        #[arg(long)]
+        yes: bool,
+
+        /// Emite resultado en JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Abre la interfaz TUI interactiva a pantalla completa
     Tui {
         /// Filtrar por un único perfil
@@ -639,6 +667,27 @@ pub enum RemoteCommands {
         endpoint: Option<String>,
         #[arg(long)]
         host: String,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Comprueba o actualiza de forma segura el binario tetherctl en el endpoint remoto desde GitHub Releases (SHA-256 + reinicio)
+    Update {
+        #[arg(short, long)]
+        endpoint: Option<String>,
+        /// Solo comprueba si hay actualización disponible en el remoto sin tocar archivos
+        #[arg(long)]
+        check: bool,
+        /// Instala un tag específico de GitHub Releases (ej. v0.5.7)
+        #[arg(long)]
+        version: Option<String>,
+        /// Reinstala aunque ya tenga la misma versión
+        #[arg(long)]
+        force: bool,
+        /// No programa el reinicio automático del agente tras actualizar
+        #[arg(long)]
+        no_restart: bool,
         #[arg(long)]
         yes: bool,
         #[arg(long)]

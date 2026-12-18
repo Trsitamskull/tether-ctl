@@ -69,6 +69,15 @@ Si prefieres la interfaz visual usa **`tetherctl`** (o **`tetherctl tui`**). Si 
 ### `tetherctl rotate-log [--json]`
 - **Para qué sirve:** fuerza la rotación inmediata del log activo (`logs/tetherctl.log` → `.log.1` → `.log.2` → `.log.3`) creando un archivo nuevo con permisos `0600` (útil en mantenimiento acotado si un log creció antes de alcanzar `5 MiB`).
 
+### `tetherctl update [--check] [--version <tag>] [--force] [--from-dir <dir>] [--yes] [--json]`
+*(Alias visible: `tetherctl self-update`.)*
+- **Para qué sirve:** comprueba y actualiza de forma segura el binario **local** de `tetherctl` desde GitHub Releases (`Trsitamskull/tether-ctl`) o desde una carpeta offline con `SHA256SUMS.txt` (`--from-dir`).
+- **Cómo protege el sistema:**
+  - Verifica firma hash **SHA-256 en tiempo constante** del archivo `.tar.gz`/`.zip` contra `SHA256SUMS.txt` antes de extraer.
+  - Valida ausencia de *path traversal* al descomprimir.
+  - Comprueba permisos de escritura antes de descargar, ejecuta prueba `--version` sobre el binario temporal antes de sustituir el ejecutable actual y aplica respaldo/rollback automático (`.bak` en Linux, `.exe.old` en Windows).
+  - Si tienes servicios `systemd` o tareas de Windows corriendo, muestra al final el recordatorio exacto de reinicio. Nunca modifica `tether.toml`, llaves ni `agent.token`.
+
 ---
 
 ## 2. Diagnóstico preflight y snapshots offline (`doctor` y `diag`)
@@ -126,6 +135,7 @@ Si omites `--endpoint`, usa automáticamente el `remote_agent` del perfil (o el 
 | `remote restart-agent` | Recarga config y reconecta el canal de control del agente | **Sí (`+ --yes`)** |
 | `remote install-service` / `uninstall-service [--agent] [--system]` | Instala o quita servicio `systemd`/Task Scheduler en el remoto | **Sí (`+ --yes`)** |
 | `remote forget-host-key --host <VPS_IP>` | Borra entrada obsoleta de `known_hosts` tras reconstruir VPS | **Sí (`+ --yes`)** |
+| `remote update [--check] [--version <tag>] [--force] [--no-restart]` | Comprueba o actualiza el binario del endpoint remoto desde GitHub Releases (SHA-256 + rollback + reinicio automático con código `75`) | **Sí (`+ --yes` salvo `--check`)** |
 | `remote destroy-cloud --profile <p> --yes` | Ordena destruir instancia cloud vinculada al remoto | **`allow_remote_destroy = true`** |
 
 ---

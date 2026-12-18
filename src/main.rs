@@ -12,6 +12,7 @@ mod setup;
 mod ssh;
 mod supervisor;
 mod tui;
+mod update;
 
 use std::io::{IsTerminal as _, Write as _};
 use std::path::Path;
@@ -56,6 +57,7 @@ use crate::setup::{
     PlannedServiceTarget, SetupArgs, SetupControllerArgs, plan_setup_service, run_setup,
     run_setup_controller,
 };
+use crate::update::UpdateOptions;
 use crate::supervisor::{
     CheckStatus, ProfileRuntimeState, RotatingLogWriter, SanitizedError, StateStore, TunnelState,
     clean_local_state, effective_control_channel_connected, format_duration, load_or_default_state,
@@ -332,8 +334,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
 
         Commands::Agent => {
             let cfg = Config::load(&cli.config)?;
-            run_agent(&cli.config, cfg).await?;
-            Ok(ExitCode::SUCCESS)
+            run_agent(&cli.config, cfg).await
         }
 
         Commands::Diag { action } => handle_diag_command(&cli.config, action).await,
@@ -436,6 +437,64 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 for step in &rep.suggested_next_steps {
                     println!("Siguiente paso: {step}");
                 }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Update {
+            check,
+            version,
+            force,
+            from_dir,
+            yes,
+            json,
+        } => {
+            if json && !check && !yes {
+                bail!("En modo `--json` sin `--check` debes pasar `--yes` para confirmar.");
+            }
+            let rep = crate::update::run_update(
+                UpdateOptions {
+                    check,
+                    version,
+                    force,
+                    from_dir,
+                    yes,
+                },
+                |msg| confirm_interactive(msg),
+            )
+            .await?;
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else if rep.dry_run_check {
+                if crate::update::is_newer_version(&rep.current_version, &rep.target_version) {
+                    println!(
+                        "Actualización disponible: v{} -> v{}",
+                        rep.current_version, rep.target_version
+                    );
+                    println!("Release: {}", rep.source);
+                    println!("Ejecuta `tetherctl update` para descargar, verificar SHA-256 e instalar.");
+                } else {
+                    println!(
+                        "Ya estás en la última versión disponible (v{}).",
+                        rep.current_version
+                    );
+                }
+            } else if rep.updated {
+                println!(
+                    "Actualizado correctamente: v{} -> v{}",
+                    rep.current_version, rep.installed_version
+                );
+                println!("  Binario: {}", rep.binary_path);
+                println!("  SHA-256: {}", rep.sha256);
+                if let Some(hint) = rep.service_restart_hint {
+                    println!("  Nota: {hint}");
+                }
+            } else {
+                println!(
+                    "Sin cambios: ya estás usando v{} (última en GitHub: v{}). Usa `--force` para reinstalar.",
+                    rep.current_version, rep.target_version
+                );
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1150,6 +1209,45 @@ async fn handle_remote_command(
             )
             .await?;
             print_remote_value(&res, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        RemoteCommands::Update {
+            endpoint,
+            check,
+            version,
+            force,
+            no_restart,
+            yes,
+            json,
+        } => {
+            if !check && !yes {
+                if json {
+                    bail!("En modo `--json` sin `--check` debes pasar `--yes` para confirmar.");
+                }
+                confirm_interactive(
+                    "¿Actualizar el binario tetherctl en el endpoint remoto desde GitHub Releases (verificando SHA-256)?",
+                )?;
+            }
+            let ep = endpoint.or(default_endpoint);
+            let target = resolve_remote_target(&cfg, ep.as_deref(), default_profile.as_deref())?;
+            let res = call_remote_rpc(
+                &target,
+                "self_update",
+                serde_json::json!({
+                    "check": check,
+                    "version": version,
+                    "force": force,
+                    "no_restart": no_restart,
+                    "confirmed": true
+                }),
+            )
+            .await?;
+            print_remote_value(&res, json)?;
+            if !json && res.get("restart_scheduled").and_then(|v| v.as_bool()) == Some(true) {
+                println!(
+                    "Nota: el agente remoto se reiniciará en ~1s para recargar la nueva versión vía systemd/Task Scheduler."
+                );
+            }
             Ok(ExitCode::SUCCESS)
         }
     }

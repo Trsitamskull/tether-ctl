@@ -472,6 +472,12 @@ const PALETTE_COMMANDS: &[PaletteCmd] = &[
         desc: "Actualiza métricas locales y sondea endpoints remotos",
     },
     PaletteCmd {
+        id: "check-update",
+        label: "Comprobar actualización",
+        shortcut: "-",
+        desc: "Consulta GitHub Releases para ver si hay una versión nueva",
+    },
+    PaletteCmd {
         id: "help",
         label: "Ayuda y atajos",
         shortcut: "?",
@@ -2886,6 +2892,44 @@ fn execute_palette_command(app: &mut AppState, id: &str) {
             app.refresh_data();
             spawn_remote_poll(app);
             app.set_toast("Estado refrescado", Color::Cyan);
+        }
+        "check-update" => {
+            if app.busy_label.is_some() {
+                return;
+            }
+            app.busy_label = Some("Consultando GitHub Releases...".to_string());
+            let tx = app.tx.clone();
+            tokio::spawn(async move {
+                match crate::update::check_latest_release(None).await {
+                    Ok(res) if res.update_available => {
+                        let _ = tx.send(TuiEvent::OpFinished {
+                            ok_msg: Some(format!(
+                                "Nueva versión disponible: v{} (actual: v{}). Ejecuta: tetherctl update",
+                                res.latest_version, res.current_version
+                            )),
+                            err_msg: None,
+                            refresh: false,
+                        });
+                    }
+                    Ok(res) => {
+                        let _ = tx.send(TuiEvent::OpFinished {
+                            ok_msg: Some(format!(
+                                "Ya estás en la última versión (v{}).",
+                                res.current_version
+                            )),
+                            err_msg: None,
+                            refresh: false,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(TuiEvent::OpFinished {
+                            ok_msg: None,
+                            err_msg: Some(format!("No se pudo comprobar actualización: {e}")),
+                            refresh: false,
+                        });
+                    }
+                }
+            });
         }
         "help" => app.modal = Some(ModalKind::Help),
         _ => {}
@@ -5938,6 +5982,7 @@ fn draw_modal(frame: &mut ratatui::Frame, app: &AppState) {
                         "D / g / E / I   : Doctor / Diag pestañas / Remediar remoto / Servicios\n",
                         "L / R / P       : Logs remotos / Reporte (w=save) / Pánico\n",
                         "n / e / r / l   : Nuevo perfil / Editor / Refrescar / Nivel logs (/ buscar)\n",
+                        "Paleta (:check-update) : Comprobar si hay actualización en GitHub Releases\n",
                         "q               : Salir  (Tip: `--agent` ya supervisa [agent].profiles)\n\n",
                         "[Esc / Enter] Cerrar"
                     )

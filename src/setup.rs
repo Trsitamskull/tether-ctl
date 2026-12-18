@@ -1895,6 +1895,8 @@ exit 0
         );
         assert!(active_rules.contains("repair --yes"));
         assert!(active_rules.contains("rotate-log"));
+        assert!(active_rules.contains("update --check --json"));
+        assert!(active_rules.contains("update --yes"));
         for forbidden in [
             "rm -rf",
             "/home/",

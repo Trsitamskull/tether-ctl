@@ -201,6 +201,9 @@ ${MAINT_USER} ALL=(root) NOPASSWD: ${TETHER_BIN} --config ${DATA_DIR}/tether.tom
 ${MAINT_USER} ALL=(root) NOPASSWD: ${TETHER_BIN} --config ${DATA_DIR}/tether.toml repair --yes
 ${MAINT_USER} ALL=(root) NOPASSWD: ${TETHER_BIN} --config ${DATA_DIR}/tether.toml repair --reset-known-hosts --yes
 ${MAINT_USER} ALL=(root) NOPASSWD: ${TETHER_BIN} --config ${DATA_DIR}/tether.toml rotate-log
+# Permite comprobar o actualizar el binario tetherctl desde GitHub Releases (SHA-256 + rollback) como respaldo.
+${MAINT_USER} ALL=(root) NOPASSWD: ${TETHER_BIN} update --check --json
+${MAINT_USER} ALL=(root) NOPASSWD: ${TETHER_BIN} update --yes
 
 # --- 4. Lectura acotada de metadatos de archivos de estado/logs/llaves de tetherctl ---
 # Sirve para confirmar existencia, propietario, permisos 0600 y tamaño de estado o logs en disco.

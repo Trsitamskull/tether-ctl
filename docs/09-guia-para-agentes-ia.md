@@ -24,10 +24,10 @@
 ### 1.1 Reglas de oro para ejecución autónoma por agentes
 
 1. **Nunca lances `tetherctl` sin subcomando en pipelines o shells sin TTY** (o pasa `--no-tui`): sin subcomando abre la interfaz interactiva `ratatui` a pantalla completa (`alternate screen`).
-2. **Usa `--json` siempre que exista** (`status`, `health`, `doctor`, `diag collect|show|export|import`, `cloud status|list|reap`, `session start`, `setup`, `setup-controller`, `install-service --dry-run`, `scripts/validate_deployment.sh`, y los 21 subcomandos `remote *`) para evitar parsing frágil de tablas humanas.
+2. **Usa `--json` siempre que exista** (`status`, `health`, `doctor`, `diag collect|show|export|import`, `cloud status|list|reap`, `session start`, `setup`, `setup-controller`, `install-service --dry-run`, `update`, `scripts/validate_deployment.sh`, y los 22 subcomandos `remote *`) para evitar parsing frágil de tablas humanas.
 3. **Pasa `--yes` (y `--force` solo cuando corresponda) en acciones destructivas o administrativas:**
    - **Local:** `setup --system --yes`, `install-service --system --yes`, `cloud destroy --yes [--force]`, `cloud recreate --yes`, `cloud reap --yes`, `clean --yes`, `diag clear --yes`.
-   - **Remoto (`[agent].allow_remote_admin = true`):** `reload-config`, `set-local-bind`, `set-profile-option`, `restart-profile`, `restart-agent`, `install-service`, `uninstall-service`, `forget-host-key` requieren **`--yes`** (`confirmed: true`); sin él el agente responde JSON-RPC `-32002` (`ERR_FORBIDDEN`).
+   - **Remoto (`[agent].allow_remote_admin = true`):** `reload-config`, `set-local-bind`, `set-profile-option`, `restart-profile`, `restart-agent`, `install-service`, `uninstall-service`, `forget-host-key`, `remote update` (cuando `!check`) requieren **`--yes`** (`confirmed: true`); sin él el agente responde JSON-RPC `-32002` (`ERR_FORBIDDEN`).
 4. **Preflight con `--dry-run` antes de tocar servicios OS:** ejecuta `install-service ... --dry-run` (resumen en 1 línea) o `--dry-run --print-xml` (unidad `systemd` / XML completo de Windows Task Scheduler) para validar rutas absolutas antes de instalar.
 5. **Validación offline pre-envío con `--skip-network`:** en equipos preconfigurados que aún no están en la red final del sitio destino, usa `doctor --profile <p> --skip-network --json` (alias `--offline`). Valida `config`, `identity_file`, `agent_token_file` (si existe `agent.token` o `TETHER_AGENT_TOKEN_FILE`) y presencia local de `known_hosts` sin exigir red.
 6. **Prohibido duplicar supervisores `--agent` + `--profile <p>`:** `tetherctl agent` arranca y supervisa automáticamente todo perfil incluido en `[agent].profiles`. Instalar además `install-service --profile <p>` provoca colisión de puertos `remote_bind` y sobrescritura de `state/<p>.json`. Desde `v0.5.0`, `install-service --profile <p>` bloquea esa colisión con código `-32002` + `hint: "install-service --agent --system"` (salvo `--force`), `setup` instala automáticamente solo `--agent` y limpia servicios redundantes, y `run_supervisor` protege cada perfil con `state/<p>.lock`.
@@ -325,6 +325,7 @@ Todo bloque en [`src/config.rs`](../src/config.rs) usa `#[serde(deny_unknown_fie
 | `tetherctl clean [-p P] [--all] [--yes]` | Borra `state/<p>.json`, `state/cloud-<p>.json` y logs antiguos rotados (no toca cloud) | Limpieza al desmontar |
 | `tetherctl repair [-p P] [--reset-known-hosts] [--dry-run] [--yes] [--json]` | Limpia `state/<p>.lock` huérfanos (PID muerto), respalda `.json` corruptos a `.json.bak`, reconcilia PIDs muertos + `agent.json` drift y resetea `known_hosts` opcionalmente | Recuperación local 1-click tras cortes |
 | `tetherctl rotate-log [--json]` | Rota `logs/tetherctl.log` → `.log.1..3` y crea nuevo archivo `0600` | Liberar o rotar log en mantenimiento |
+| `tetherctl update [--check] [--version TAG] [--force] [--from-dir DIR] [--yes] [--json]` | Alias `self-update`. Comprueba última release en GitHub o actualiza el binario **local** validando `SHA256SUMS.txt` en tiempo constante, prueba `--version` previa en archivo temporal y rollback automático (`.bak`/`.exe.old`) | Actualizar binario `tetherctl` en host local o desde USB (`--from-dir`) |
 | `tetherctl install-service [-p P\|--agent] [--watchdog] [--service-name N] [--system] [--dry-run] [--print-xml] [--force] [--yes] [--json]` | Instala unidad `systemd` (`ExecStartPre=-` multi-puerto; activa `loginctl enable-linger $USER` automáticamente si es usuario Linux) o Windows Task Scheduler XML (`S4U` con `--system`). Bloquea `-p P` si `P` está en `[agent].profiles` con `-32002` + `hint` salvo `--force` | Persistencia en endpoint y en controlador |
 | `tetherctl uninstall-service [-p P\|--agent] [--watchdog] [--service-name N] [--system]` | Para, deshabilita y borra servicio/tarea (incluyendo `override.conf` en Linux) | Desmontaje limpio |
 
@@ -338,7 +339,7 @@ Todo bloque en [`src/config.rs`](../src/config.rs) usa `#[serde(deny_unknown_fie
 | `diag import --in <archivo> [--json]` | Verifica todos los hashes `SHA256SUMS.txt` y vuelca `verified_checksums`, `checksum_errors`, `snapshots` |
 | `diag clear [-p P] [--all] [--yes]` | Borra snapshots en `state/diag/` |
 
-### 4.3 Control y remediación remota (`tetherctl agent` y 21 subcomandos `remote ...`)
+### 4.3 Control y remediación remota (`tetherctl agent` y 22 subcomandos `remote ...`)
 
 Si omites `-e/--endpoint` en `remote`, resuelve `profile.remote_agent` (o el único endpoint configurado):
 
@@ -363,6 +364,7 @@ Si omites `-e/--endpoint` en `remote`, resuelve `profile.remote_agent` (o el ún
 | **Admin (`+ --yes`)** | `remote restart-agent [-e E] --yes [--json]` | Recarga config y fuerza reconexión del canal `-R` del agente |
 | **Admin (`+ --yes`)** | `remote install-service / uninstall-service [-e E] [-p P] [--agent] [--system] [--force] --yes [--json]` | Instala (con guardia `-32002` + `hint` salvo `--force`) o desinstala servicio en remoto |
 | **Admin (`+ --yes`)** | `remote forget-host-key [-e E] --host <VPS_IP> --yes [--json]` | Elimina huella vieja en `known_hosts` del remoto |
+| **Admin (`+ --yes` salvo `--check`)** | `remote update [-e E] [--check] [--version TAG] [--force] [--no-restart] [--yes] [--json]` | Actualiza binario remoto desde GitHub Releases (SHA-256 + rollback + exit `75` para recarga vía servicio) |
 | **Cloud (`allow_remote_destroy`)** | `remote destroy-cloud [-e E] [-p P] --yes [--json]` | Destruye instancia cloud del remoto |
 
 ### 4.4 Cloud Vultr y Sesiones (`cloud` y `session`)
@@ -509,6 +511,7 @@ Especificación exacta de [`src/tui.rs`](../src/tui.rs) cuando un agente guía a
 | `install_service` | `{ profile?, agent?, system?, force?, confirmed: true }` | `allow_remote_admin` + `confirmed` + guardia `-32002` + `audit.log` | `{ installed: true, kind, target }` |
 | `uninstall_service` | `{ profile?, agent?, system?, confirmed: true }` | `allow_remote_admin` + `confirmed` + `audit.log` | `{ uninstalled: true, kind, target }` |
 | `forget_host_key` | `{ host, confirmed: true }` | `allow_remote_admin` + `confirmed` + `audit.log` | `{ removed: true, host }` |
+| `self_update` | `{ check?, version?, force?, no_restart?, confirmed? }` | Solo Releases oficiales `Trsitamskull/tether-ctl` + `SHA256SUMS.txt` (sin `from_dir` ni URL libre); `!check` exige `allow_remote_admin` + `confirmed` + `audit.log` | `{ updated, installed_version, sha256, restart_scheduled }` |
 | `destroy_cloud` | `{ profile?, confirmed: true }` | `allow_remote_destroy = true` + `confirmed` + `audit.log` | `{ destroyed: true, instance_id }` |
 
 ### 6.3 Contratos en disco (`TETHER_DATA_DIR`, `TETHER_STATE_DIR` o local data dir; escritura atómica `.tmp` + `rename`, `0600`)
@@ -692,14 +695,14 @@ sudo scripts/validate_deployment.sh --service-name tetherctl-lab1 --json
 
 1. **Nivel 1 — Canal de control vivo (`remote status` responde):**
    - Ejecuta `remote doctor`, `remote probe-target`, `remote network`, `remote logs --tail 80`.
-   - Aplica remediación exacta con `allow_remote_admin = true` y `--yes` (`set-local-bind`, `set-profile-option`, `reload-config`, `forget-host-key`, `restart-profile`, `restart-agent`, `install-service`).
+   - Aplica remediación exacta con `allow_remote_admin = true` y `--yes` (`set-local-bind`, `set-profile-option`, `reload-config`, `forget-host-key`, `restart-profile`, `restart-agent`, `install-service`, `remote update`).
 2. **Nivel 2 — Canal caído, acceso SSH administrativo al VPS disponible:**
    - En el VPS: `ss -tlnp | grep -E '9000|9010'` y `sshd -T | grep -i clientalive`. Si hay sesión zombi reteniendo puertos, matar ese `sshd-session` puntual y corregir `ClientAliveInterval 15`.
 3. **Nivel 2B — Acceso de mantenimiento acotado al estado de conexión (`maint` en Linux / JEA en Windows):**
    - **Instalación en Linux Mint:** `sudo bash scripts/setup_maint_ssh.sh --service-name <N> [--authorized-key <pub>]`. Crea usuario `maint` sin shell root, `/etc/sudoers.d/tether-maint` (`0440`, validado con `visudo -c`), `98-tether-maint.conf` (`sshd`) y wrapper `/usr/local/bin/tetherctl-edit-config`. Desinstalación: `--uninstall [--remove-user]`.
    - **Contratos para agentes operando vía `maint`:**
      - Inspección: `sudo ls -la /var/lib/<N>/state/` | `logs/` | `keys/`, `sudo stat ...`, `sudo du -sh ...`, `sudo journalctl -u <N>.service -n 100 --no-pager`.
-     - Reparación atómica nativa: `sudo tetherctl --config /var/lib/<N>/tether.toml repair [--reset-known-hosts] --yes` (o `--dry-run --json`), `sudo tetherctl --config /var/lib/<N>/tether.toml rotate-log` (cubre también `*.lock` y `*.json` dinámicos por perfil sin necesitar comodines en `sudoers`).
+     - Reparación y actualización atómica nativa: `sudo tetherctl --config /var/lib/<N>/tether.toml repair [--reset-known-hosts] --yes` (o `--dry-run --json`), `sudo tetherctl --config /var/lib/<N>/tether.toml rotate-log`, `sudo tetherctl update --check --json` / `sudo tetherctl update --yes`.
      - Backup/borrado manual acotado (sin wildcards `*`, compatible con `sudo` y `sudo-rs`): `sudo mv /var/lib/<N>/known_hosts ...bak`, `sudo mv /var/lib/<N>/state/agent.json ...bak`, `sudo rm -f /var/lib/<N>/logs/tetherctl.log.1`.
      - Edición de `tether.toml` / `override.conf`: **únicamente** `sudo tetherctl-edit-config <ruta>` (valida con `doctor --skip-network --json` y revierte si falla). Nunca intentar `nano`/`vim` directos ni rutas fuera de `${DATA_DIR}/tether.toml`.
    - **Equivalente Windows:** priorizar RPC `tetherctl remote *`; como fallback de archivos usar JEA (`scripts/setup_maint_jea.ps1 -ServiceName TetherCtl-Agent`, modo `ConstrainedLanguage`).

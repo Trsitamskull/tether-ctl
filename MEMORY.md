@@ -5,8 +5,8 @@
 ---
 
 ## 1. Estado actual del proyecto
-- **Versión activa:** `0.5.6` ("Acceso de mantenimiento acotado a la conexión en Linux/Windows, `repair` y `rotate-log`").
-- **Releases publicados verificados en GitHub:** `v0.3.0`, `v0.3.1`, `v0.3.2`, `v0.4.0`, `v0.5.0`, `v0.5.1`, `v0.5.2`, `v0.5.3`, `v0.5.4`, `v0.5.5` (run `50336370928` 5/5 jobs en verde en `ubuntu-latest` y `windows-latest`, 65/65 tests).
+- **Versión activa:** `0.5.7` ("Actualizador seguro local desde GitHub Releases `tetherctl update` / `self-update`").
+- **Releases publicados verificados en GitHub:** `v0.3.0`, `v0.3.1`, `v0.3.2`, `v0.4.0`, `v0.5.0`, `v0.5.1`, `v0.5.2`, `v0.5.3`, `v0.5.4`, `v0.5.5`, `v0.5.6` (run `50350878009` 5/5 jobs en verde en `ubuntu-latest` y `windows-latest`, 68/68 tests).
 - **CI verificado en `v0.4.0` (`0bd584c`, run `49980686947`):** verde 5/5 jobs en `ubuntu-latest` y `windows-latest` (`cargo fmt --check`, `clippy -D warnings`, `cargo test --locked`, builds estáticos, empaquetado `.deb`/`.rpm` y smoke tests de `scripts/install.sh` y `scripts/install.ps1`).
 - **Instaladores endurecidos:** `scripts/install.ps1` en ASCII puro (compatible PS 5.1 + PS 7, TLS 1.2, retry, reemplazo `.old` en caliente, `Unblock-File`, PATH Machine/User + sesión actual, test negativo de SHA-256) y `scripts/install.sh` con reemplazo atómico (`.new` + `mv -f`) y test negativo en CI.
 - **Manual autocontenido para agentes:** `docs/09-guia-para-agentes-ia.md` ampliado en profundidad con instalación Linux/Windows/USB, esquemas `tether.toml`/CLI (todos los subcomandos + `remote` + `cloud` + `diag`), guía completa de TUI (27 comandos de paleta y modales), JSON-RPC/disco y todos los playbooks de laboratorio (`2×2` OS + `PRU-005` + Apéndice).
@@ -22,12 +22,12 @@
 5. **Funcionalidades evaluadas y descartadas por el momento (no implementar salvo petición expresa):**
    - **Túnel SSH envuelto en TLS (`wss://`):** `russh` ya cifra todo; doble cifrado y mantener dominio/proxy/certificados en el VPS reducen velocidad y añaden complejidad innecesaria mientras `:8080`/`:443` directo funcione. (Solo reconsiderar si un firewall corporativo aplica DPI bloqueando el banner `SSH-2.0`).
    - **Rotación automática remota de `TETHER_AGENT_TOKEN`:** descartada por considerarse innecesaria y riesgosa en entornos pequeños.
-   - **Auto-actualización remota del binario (`remote self-update`):** descartada por no aportar valor operativo frente a riesgo de rollback.
+   - **Auto-actualización (`tetherctl update` + `remote update`):** en `v0.5.7` se implementó actualización segura tanto local (`tetherctl update`, `--from-dir` USB) como remota (`tetherctl remote update` / RPC `self_update`), **únicamente** desde Releases oficiales `Trsitamskull/tether-ctl` con `SHA256SUMS.txt` en tiempo constante, prueba `--version` previa, rollback automático (`.bak`/`.exe.old`), compuerta `allow_remote_admin = true` + `--yes` + `audit.log` y salida controlada con código `75` para reinicio vía `systemd`/Task Scheduler.
 
 ---
 
-## 3. Mapa rápido de arquitectura (`v0.5.6`)
-- **`src/main.rs` + `src/cli.rs`:** entrada CLI/TUI; arranque zero-config en TUI si falta `tether.toml`; `setup [--standard-paths] [--service-name <n>] [--force]`, `setup-controller [--web-only]`, `repair`, `rotate-log`, `up --system`, `install-service --service-name/--dry-run/--print-xml/--force`, `uninstall-service --service-name`, y `StatusJsonEntry` con campos clave primero.
+## 3. Mapa rápido de arquitectura (`v0.5.7`)
+- **`src/main.rs` + `src/cli.rs` + `src/update.rs`:** entrada CLI/TUI; arranque zero-config en TUI si falta `tether.toml`; `update` (`self-update`, descarga HTTPS + `SHA256SUMS.txt` + `--from-dir` offline + smoke-test + rollback), `setup [--standard-paths] [--service-name <n>] [--force]`, `setup-controller [--web-only]`, `repair`, `rotate-log`, `up --system`, `install-service --service-name/--dry-run/--print-xml/--force`, `uninstall-service --service-name`, y `StatusJsonEntry` con campos clave primero.
 - **`src/setup.rs`:** flujo idempotente `tetherctl setup` (clásico y `--standard-paths` en `/var/lib/<service-name>/` o `C:\ProgramData\<service-name>\` con protección contra contenido ajeno salvo `--force`, `agent.token` `0600`/ACL, `TETHER_DATA_DIR`, `TETHER_AGENT_TOKEN_FILE` y defaults operativos `15s`/`60s`/`[443, 8080, 22]`), `tetherctl setup-controller [--web-only] [--install-service] [--system]`, y `format_vps_authorized_keys_line` (`permitopen` aislado por rol Admin vs Solo Web).
 - **`src/config.rs`:** parser estricto TOML (`deny_unknown_fields`), expansión `~`, validación de `remote_admin_allowlist`, `[agent].tunnel_ports` con herencia de `[agent].profiles`, soporte hostname en `local_bind`.
 - **`src/ssh.rs`:** sesiones `russh` `-N` + soporte `ssh-agent`, jitter en keepalive, timeouts en handshake (20 s) y `tcpip_forward` (15 s), diagnóstico explícito de sesiones `sshd` zombis en `ExitOnForwardFailure`, `ProxyCommand` opcional y selección por fallback de `tunnel_ports`.
